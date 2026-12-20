@@ -34,7 +34,7 @@ ask2clip is intended for content you have the right to use. Respect copyright an
 
 ### Design documents
 
-Design documents are written in Korean. Until they are merged into `main`, they are drafted on the [`work/v0.1.0`](../../tree/work/v0.1.0/docs) branch.
+Design documents are written in Korean.
 
 | Document | Contents |
 | --- | --- |
