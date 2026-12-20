@@ -1,0 +1,168 @@
+# ask2clip .gitignore
+# Public repository: never track secrets, session data, user media,
+# third-party binaries, build output, or local agent/editor state.
+
+# --- Secrets & credentials -------------------------------------------------
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.keystore
+*.jks
+*.kdbx
+*.keychain
+*.keychain-db
+*.secret
+*.secrets
+secrets/
+credentials*.json
+service-account*.json
+token*.json
+oauth*.json
+auth.json
+.netrc
+_netrc
+
+# --- Cookies & browser session data ---------------------------------------
+cookies.txt
+*cookies*.txt
+*.cookies
+*.cookiejar
+*.binarycookies
+cookies.sqlite*
+Cookies
+Cookies-journal
+Login Data*
+Local State
+Web Data*
+
+# --- Local databases, user data & app runtime state -----------------------
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+/data/
+/userdata/
+/appdata/
+# Clip EDL project files created while developing (fixtures stay tracked)
+*.ask2clip.json
+!/schemas/**/*.ask2clip.json
+!/tests/fixtures/**/*.ask2clip.json
+
+# --- Logs, caches & temporary files ---------------------------------------
+*.log
+logs/
+.cache/
+/cache/
+/tmp/
+/temp/
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+
+# --- Downloaded / generated media & partial downloads ---------------------
+*.part
+*.part-Frag*
+*.ytdl
+*.frag
+*.mp4
+*.m4v
+*.mkv
+*.webm
+*.mov
+*.avi
+*.flv
+*.m4a
+*.mp3
+*.aac
+*.opus
+*.ogg
+*.wav
+*.flac
+*.m3u8
+*.vtt
+*.srt
+*.json3
+*.info.json
+!/tests/fixtures/**/*.vtt
+!/tests/fixtures/**/*.srt
+/media/
+/clips/
+/exports/
+/downloads/
+
+# --- External binaries (installed by the user, never bundled) -------------
+*.exe
+*.dll
+*.dylib
+*.so
+*.msi
+*.msix
+*.dmg
+*.pkg
+*.app/
+/yt-dlp
+/yt-dlp_*
+/ffmpeg
+/ffprobe
+/ffplay
+/deno
+/node
+/bin/
+/tools/
+**/src-tauri/binaries/
+**/sidecars/
+
+# --- Build output & dependencies ------------------------------------------
+node_modules/
+dist/
+build/
+out/
+target/
+coverage/
+.vite/
+*.tsbuildinfo
+*.pdb
+**/src-tauri/gen/schemas/
+playwright-report/
+test-results/
+blob-report/
+
+# --- Local agent, IDE & OS files ------------------------------------------
+.claude/
+CLAUDE.md
+CLAUDE.local.md
+AGENTS.md
+GEMINI.md
+.codex/
+.cursor/
+.cursorrules
+.windsurf/
+.kiro/
+.opencode/
+.gemini/
+.aider*
+.continue/
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.code-workspace
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- Personal notes & scratch files ---------------------------------------
+*.local.md
+scratch/
+_scratch/
+notes/
+_notes/
+memo/
