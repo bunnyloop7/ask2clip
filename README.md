@@ -2,6 +2,8 @@
 
 [English](#english) · [中文](#中文) · [日本語](#日本語) · [한국어](#한국어)
 
+You can support ask2clip's development on [Buy Me a Coffee](https://buymeacoffee.com/bunnyloop).
+
 > Cut the moment you need from an online video with one hotkey — or ask in plain language, review the full source, fine-tune, and combine clips into one export.
 
 > [!IMPORTANT]
