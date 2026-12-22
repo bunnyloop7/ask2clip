@@ -117,11 +117,12 @@ EDITING → EXPORTING(job_id) → DONE
 ```
 
 - 세션마다 `session_id`와 세대 번호를 둔다. URL이 바뀌거나 다시 조회하면 세대가 올라가고, 늦게 도착한 이전 세대의 조회·AI 응답은 버린다.
+- `Esc`로 닫을 때 남기는 5분 초안은 Rust 메모리 세션에만 두고 디스크에 쓰지 않으며, 쿠키·비밀값은 담지 않는다. 앱 종료 시 즉시 폐기한다.
 
 ### 2.3 Job 상태 머신 (다운로드·컷·정규화·합본·프록시 공통)
 
 ```text
-QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZING → COMPLETED
+QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZING → COMPLETED | PARTIALLY_COMPLETED
            │            │           │               │               │
            └────────────┴─── 취소 ──┴───────────────┴───────────────┴─▶ CANCELLING → ROLLING_BACK → CANCELLED
            └────────────┴─── 오류 ──┴───────────────┴───────────────┴─▶ ROLLING_BACK → FAILED
@@ -130,14 +131,20 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
 
 | 단계 | 내용 |
 | --- | --- |
-| `PREPARING` | `job_id`(ULID) 발급, 소유자 전용 임시 폴더 `jobs/<job_id>/` 생성, `.owner.lock`을 OS 배타 잠금으로 열어 Job이 끝날 때까지 유지, 실행 설정 스냅샷 기록, 예상 크기의 2.5배 여유 공간 확인(크기를 모르면 고정 하한 2 GB를 초기값으로 쓰고 진행 중 다시 확인) |
+| `PREPARING` | `job_id`(ULID) 발급, 소유자 전용 임시 폴더 `jobs/<job_id>/` 생성, `.owner.lock`을 OS 커널 배타·비차단 잠금(Windows `LockFileEx`, macOS `flock`)으로 열어 Job이 끝날 때까지 유지, 실행 설정 스냅샷 기록, 예상 크기의 2.5배 여유 공간 확인(크기를 모르면 고정 하한 2 GB를 초기값으로 쓰고 진행 중 다시 확인) |
 | `FETCHING` | `yt-dlp` 실행. 진행률·속도·ETA를 이벤트로 보낸다 |
 | `PROCESSING` | FFmpeg 컷·정규화 |
 | `CONCATENATING` | 합본일 때만 |
-| `FINALIZING` | 출력 검증(§6.3) 후 결과를 대상 폴더에 `<이름>.ask2clip-partial`로 쓰고 이름 변경으로 확정. 기존 파일은 덮어쓰지 않는다 |
+| `FINALIZING` | 출력 검증(§6.3) 후 결과를 대상 폴더에 `<이름>.ask2clip-partial`로 쓰고 이름 변경으로 확정. 기존 파일은 덮어쓰지 않으며 출력 경로가 입력·캐시 경로와 같으면 거부한다 |
 
-- **취소**: 프로세스 트리 종료(§2.4) → 임시 폴더 삭제 → 대상 폴더의 `.ask2clip-partial` 삭제 → 삭제 결과 확인.
-- **확정 시점**: 이름 변경이 성공한 순간 Job은 `COMPLETED`다. 그 뒤 도착한 취소는 무시하고 완성된 파일을 지우지 않는다. 확정 뒤 임시 폴더 정리만 실패하면 `COMPLETED`를 유지하고 남은 폴더를 정리기가 맡는다.
+- **개별 일괄 저장의 항목별 상태·부분 완료·재시도 수명주기**: `individual` 일괄 내보내기는 클립 항목마다 상태(`pending` | `completed` | `failed` | `cancelled`)를 따로 기록한다.
+  - 일부 클립이 실패해도 이미 확정된 출력 파일은 유지하고 실패·미완료 항목의 임시·partial 파일만 롤백한 뒤 Job을 `PARTIALLY_COMPLETED`로 마감한다.
+  - 취소 시에도 이미 확정된 파일은 지우지 않고 나머지 항목을 `cancelled`, Job을 `CANCELLED`로 마감한다.
+  - `PARTIALLY_COMPLETED` Job의 스냅샷은 앱 메모리 세션에만 보관한다(앱 종료 시 폐기, 재시작 후에는 보드에서 다시 내보내기).
+  - `job_retry_failed`는 기존 종단 Job을 변조하지 않고 `parent_job_id`를 연결한 **새 `job_id`**를 만들어 원래 스냅샷의 `failed` 항목만 재실행한다(`cancelled` 항목은 명시적 취소 의사이므로 재시도 대상에서 제외). 그사이 S 등급 캐시가 축출됐다면 스냅샷에 고정된 `(platform, url, format_id)`로 다시 받고, 대상 폴더에 같은 파일명이 이미 생겼으면 문서 01 §4.3 규칙대로 덮어쓰지 않고 번호를 붙인다.
+- **내보내기 멱등성 (`idempotency_key`)**: `quick_export`·`export_board`·`job_retry_failed`의 `idempotency_key`는 앱 메모리 세션에 보관하며(종단 후 10분 TTL), 같은 키와 같은 요청 정규화 해시가 들어오면 기존 `job_id`를 반환하고 같은 키에 다른 요청 해시가 들어오면 `IDEMPOTENCY_KEY_CONFLICT`로 거부한다.
+- **취소**: 프로세스 트리 종료(§2.4) → 임시 폴더 삭제 → 미확정 대상 폴더의 `.ask2clip-partial` 삭제 → 삭제 결과 확인.
+- **확정 시점**: 이름 변경이 성공한 순간 단일 Job은 `COMPLETED`(일괄 Job은 해당 항목 `completed`)다. 그 뒤 도착한 취소는 무시하고 완성된 파일을 지우지 않는다. 확정 뒤 임시 폴더 정리만 실패하면 완료 상태를 유지하고 남은 폴더를 정리기가 맡는다.
 - **실행 스냅샷**: Job은 시작할 때 EDL 리비전, 클립 목록, 계산이 끝난 출력 설정, 선택한 형식 ID, 도구 버전을 고정한다. 실행 중 EDL이나 설정이 바뀌어도 다시 읽지 않는다.
 - **정체 감시**: 일정 시간(기본 120초) 진행 바이트·프레임이 변하지 않으면 `JOB_STALLED`로 실패 처리한다. 전체량을 모르는 단계는 백분율을 만들지 않고 단계 이름과 경과 시간만 보낸다.
 - **정리 실패**는 `ROLLBACK_INCOMPLETE`로 따로 보고하고, 남은 경로를 Job 저널에 기록해 정리기가 다시 시도한다.
@@ -146,7 +153,7 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
 
 ### 2.4 자식 프로세스 트리 소유
 
-- **Windows**: 프로세스를 일시 정지 상태로 만든 뒤 `Job Object`(`KILL_ON_JOB_CLOSE`)에 넣고 재개한다. `yt-dlp`가 띄우는 FFmpeg·JS 런타임까지 같은 Job에 묶인다. 핸들 상속은 표준 입출력에 필요한 것만 허용한다.
+- **Windows**: 프로세스를 일시 정지 상태로 만든 뒤 `Job Object`(`KILL_ON_JOB_CLOSE`, `BREAKAWAY_OK` 미설정으로 자식 이탈 차단)에 넣고 재개한다. `yt-dlp`가 띄우는 FFmpeg·JS 런타임까지 같은 Job에 묶인다. 핸들 상속은 표준 입출력에 필요한 것만 허용한다.
 - **macOS**: 새 프로세스 그룹으로 실행한다. 취소 시 `SIGTERM`(그룹) → 2초 유예 → `SIGKILL`(그룹) → 회수 확인 순서로 처리한다.
 - **앱이 비정상 종료된 경우**: Windows는 Job Object 핸들이 닫히면서 자식이 함께 끝난다. macOS에는 같은 기능이 없어 자식이 남을 수 있다. Job 폴더에 프로세스 그룹 ID·시작 시각·실행 파일 경로를 기록해 두고, 다음 시작 때 세 값이 모두 일치하는 프로세스만 종료한다. 하나라도 다르면 종료하지 않고 기록만 한다.
 - Windows에서는 콘솔 창이 뜨지 않게 `CREATE_NO_WINDOW`로 실행한다.
@@ -159,13 +166,13 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
 
 ```text
 IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PROPOSED
-오류 분기: GATE_LOCKED, REJECTED(스키마), TIMED_OUT, CANCELLED, FAILED, TRUNCATED, PREVIEW_EXPIRED
+오류 분기: GATE_LOCKED, DLP_BLOCKED, REJECTED(스키마), TIMED_OUT, CANCELLED, FAILED, TRUNCATED, PREVIEW_EXPIRED
 수락 시점: PROPOSED → ACCEPTED | STALE(근거가 된 소스·자막이 바뀜)
 ```
 
 - 실패 시 다른 제공사로 자동 전환하지 않는다. Mode 0 대안(로컬 자막 키워드 탐색)만 제안한다.
 - 자동 재시도 루프를 두지 않는다. 사용자가 누른 재시도만 1회 실행한다.
-- 취소와 시간 초과는 앱이 기다리기를 멈췄다는 뜻이다. 제공사 쪽 처리와 과금이 이미 일어났을 수 있음을 안내한다.
+- 취소와 시간 초과는 앱이 기다리기를 멈췄다는 뜻이다. 이벤트에 `outcome_uncertain: true`를 함께 실어 제공사 쪽 처리와 과금이 이미 일어났을 수 있음을 안내한다.
 
 ---
 
@@ -248,7 +255,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `edl_id`, `source_id`, `clip_id` | `^(edl\|src\|clp)_[A-Za-z0-9]{1,32}$`에서 필드에 맞는 접두어. 문서 안에서 중복 없음. `clips[].source_id`는 `sources`에 있어야 한다 |
 | `rev` | 0 이상의 정수. 저장된 보드의 리비전이며, 불러온 파일의 값은 쓰지 않고 새로 매긴다 |
 | `platform` | `youtube` \| `tiktok` \| `x` \| `threads` (열거형) |
-| `url` | `https`만 허용. 플랫폼별 호스트 허용 목록과 표준 형태 패턴에 맞아야 한다. 사용자 정보·프래그먼트 금지 |
+| `url` | `https`만 허용. 플랫폼별 호스트 허용 목록과 표준 형태 패턴에 맞고 허용 쿼리 파라미터 외의 쿼리를 제거한 정규화 URL이어야 한다. 사용자 정보·프래그먼트 금지 |
 | `in_ms`, `out_ms` | 정수. `0 ≤ in_ms < out_ms ≤ duration_ms`, 최소 길이 500ms, 클립 1개 최대 30분(초기값) |
 | `origin` | `ai` \| `user`. AI 구간을 사용자가 조정하면 `user`로 바뀌고 `ai` 근거는 보존한다 |
 | `title`, `label`, `reason` | 최대 300 / 120 / 300자. 제어 문자·양방향(bidi) 제어 문자 제거. 화면에는 일반 텍스트로만 표시 |
@@ -264,25 +271,25 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | 전체 | 모든 객체 `additionalProperties: false`. 문서 크기 최대 1 MiB, 클립 최대 200개 |
 
 - **EDL에 담지 않는 것**: 로컬 경로, 캐시 위치, 쿠키, 계정·키 정보, 계산된 출력 설정, 화면 상태(확대·재생 위치·선택). 로컬 캐시는 `source_id`가 아닌 `(platform, media_id, 형식 ID, 구간)` 키로 로컬 전용 인덱스가 따로 관리한다(문서 03 §7).
-- **`match_first_clip` 해석**: 내보내기를 시작할 때 `sequence` 첫 클립의 표시 화면비(회전·픽셀 비율 적용)와 프레임레이트로 실제 값을 계산해 Job 스냅샷에 고정한다. 프레임레이트는 허용 값 중 가장 가까운 것을 고르고 최대 60이다. EDL에는 요청 값만 남긴다.
-- **시간 → 프레임 변환은 내보내기 경계에서 한 번만 한다.**
+- **`match_first_clip` 해석**: 내보내기를 시작할 때 `sequence` 첫 클립의 표시 화면비(회전·픽셀 비율 적용)와 프레임레이트로 실제 값을 계산해 Job 스냅샷에 고정한다. 가변 프레임레이트(VFR) 소스의 `r_frame_rate`는 `1000/1`·`90000/1` 같은 타임베이스를 돌려줄 수 있으므로 `avg_frame_rate`를 우선 쓰고, `0/0` 등 미확정이면 실제 프레임 수/길이로 계산한 뒤 허용 유리수 프레임레이트 중 가장 가까운 값(최대 60)을 고른다. EDL에는 요청 값만 남긴다.
+- **시간 → 프레임 변환은 내보내기 경계에서 한 번만 하며 부동소수점을 쓰지 않는다.**
   - 개별 정밀 컷: 소스 프레임 중 시각이 `in_ms` 이상인 첫 프레임부터 `out_ms` 미만인 마지막 프레임까지.
-  - 합본: 클립 길이를 `N = round((out_ms - in_ms) × num / (den × 1000))` 프레임으로 정하고(최소 1) 이후 계산은 프레임 수로만 한다. 전체 길이는 `N`의 합이며 클립 수가 늘어도 오차가 쌓이지 않는다.
-  - 미리보기의 시각 표시와 내보내기는 같은 변환 함수를 쓴다.
+  - 합본: 클립 길이를 정확한 정수 산술(Rust `u128` / TS `BigInt`, 반올림 고정) `N = max(1, ((out_ms - in_ms) × num × 2 + den × 1000) / (2 × den × 1000))` 프레임으로 정하고 이후 계산은 프레임 수로만 한다. 전체 길이는 `N`의 합이며 클립 수가 늘어도 오차가 쌓이지 않고, `24000/1001`·`30000/1001` 같은 유리수 프레임레이트에서도 Rust와 TS 결과가 완전히 같다(공유 골든 벡터로 양쪽 검증).
+  - 미리보기의 시각 표시와 내보내기는 같은 정수 변환 함수를 쓰며, 최종 내보내기 프레임 수의 정본 계산 주체는 Rust다.
 
 ### 3.3 편집 연산
 
 - 창은 `edl_apply_ops { base_rev, ops[] }`로 편집을 요청한다. Rust는 `base_rev`가 현재 리비전과 다르면 `EDL_REVISION_CONFLICT`를 돌려주고, 창은 최신 문서를 다시 받는다.
 - 연산 종류: `add_source`, `add_clip`, `update_clip_range`, `set_clip_label`, `remove_clip`, `move_clip`, `accept_proposal`, `set_export`.
 - 한 요청의 `ops[]`는 모두 적용되거나 하나도 적용되지 않으며, 실행 취소 1회로 함께 되돌아간다. UI와 AI 제안 수락은 같은 연산을 쓴다.
-- `accept_proposal { request_id, proposal_ids[] }`은 Rust가 보관한 검증 완료 제안만 가리킨다. 창이 구간 값을 다시 보내지 않는다. 제안을 만들 때 쓴 소스와 자막의 지문이 현재와 다르면 `AI_PROPOSAL_STALE`로 거부한다. 제안은 메모리에만 두고 앱 종료 시 버린다.
+- `accept_proposal { request_id, proposal_ids[] }`은 Rust가 보관한 검증 완료 제안만 가리킨다. 창이 구간 값을 다시 보내지 않는다. 제안을 만들 때 쓴 소스와 자막의 지문이 현재와 다르면 `AI_PROPOSAL_STALE`로 거부한다. 수락 시 Rust가 `evidence_at_ms`를 요청 당시 로컬 챕터·자막 인덱스와 대조해 `ai.evidence[].kind`(`chapter` | `transcript`)를 결정적으로 채운다. 제안은 메모리에만 두고 앱 종료 시 버린다.
 - `edl_import_file`은 보드 전체를 바꾸는 연산 1건으로 기록한다. 교체 전 보드를 백업한 뒤 적용하며 실행 취소 1회로 되돌아간다.
 - 모든 연산 적용 뒤 문서 전체를 §3.2 규칙으로 다시 검증한다. 실패하면 적용하지 않는다.
 - Undo/Redo는 Rust 연산 로그(최근 200건, 메모리)로 처리한다. 되돌리기도 새 `rev`를 만든다. 변경이 확정되면 `edl://changed { rev }` 이벤트를 모든 창에 보낸다.
 
 ### 3.4 저장과 버전 이관
 
-- 저장은 같은 폴더의 임시 파일에 쓰기 → 디스크 동기화 → 이름 변경 순서로 한다. 직전 정상본 1개를 백업으로 유지하고, 정본을 읽지 못하면 백업으로 열지 사용자에게 묻는다. 손상된 파일은 지우지 않는다.
+- 저장은 같은 폴더의 임시 파일에 쓰기 → 파일 디스크 동기화(`fsync`) → 이름 변경 → (macOS/POSIX) 부모 폴더 동기화 순서로 한다. Windows에서 백신·인덱서의 일시적 공유 위반으로 이름 변경이 막히면 짧은 상한(최대 3회, 수십 ms 백오프)으로만 재시도한다. 직전 정상본 1개를 백업으로 유지하고, 정본을 읽지 못하면 백업으로 열지 사용자에게 묻는다. 손상된 파일은 지우지 않는다.
 - 버전을 올리는 이관은 한 단계씩(`v1 → v2 → …`) 하고, 배포한 단계는 고치지 않는다. 단계마다 이전 버전 예시를 픽스처로 남긴다.
 - 이전 앱이 **읽을 수는 있지만 저장하면서 새 필드를 잃게 되는 변경**에도 `schema_version`을 올린다.
 - 이관한 문서를 처음 저장할 때 원본을 `<이름>.v<이전 버전>.bak`으로 남긴다.
@@ -298,11 +305,11 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | 명령 | 호출 창 | 입력 → 출력 | 비고 |
 | --- | --- | --- | --- |
 | `app_get_status` | 공통 | → 앱·도구·단축키·AI 게이트 요약 | |
-| `detect_source_url` | quick | → `{ url?, via: clipboard \| accessibility \| none, skipped?: protected \| denied }` | 단축키 시점 1회 |
+| `detect_source_url` | quick | → `{ url?, via: clipboard \| accessibility \| none, skipped?: protected \| denied \| busy }` | 단축키 시점 1회 |
 | `codec_probe_report` | 공통 | `{ webview_version, supported[] }` | §5.2 프로브 결과 전달 |
 | `probe_source` | 공통 | `{ request_id, url }` → `SourceInfo { source_key, platform, media_id, title, duration_ms, thumb_token, subtitle_langs[], chapters, short_edges[], has_hdr, preview_tier }` | 라이브·DRM이면 오류. 제한 시간 30초(초기값) |
 | `prepare_preview` | 공통 | `{ source_key, window? }` → `job_id` | 완료 시 `preview://ready` |
-| `quick_export` | quick | `{ source_key, range?, quality, cut }` → `job_id` | |
+| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut }` → `job_id` | 연타 중복 제출 방지 |
 | `edl_get_board` | 공통 | → `{ rev, edl }` | |
 | `edl_apply_ops` | 공통 | `{ base_rev, ops[] }` → `{ rev }` | 충돌 시 `EDL_REVISION_CONFLICT` |
 | `edl_undo` / `edl_redo` | 공통 | → `{ rev }` | |
@@ -317,14 +324,15 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `ai_submit` | 공통 | `{ preview_id, consent_token? }` → `request_id` | 게이트 재검사. `preview_id`는 1회용(문서 03 §5.6) |
 | `ai_get_result` | 공통 | `{ request_id }` → `{ kind, plan? \| proposals[], dropped_count, coverage }` | 검증을 통과한 결과만 |
 | `ai_cancel` | 공통 | `{ request_id }` | |
-| `export_board` | workbench | `{ base_rev }` → `{ job_id, resolved_export }` | 설정은 EDL `export`가 정본. `base_rev`가 다르면 `EDL_REVISION_CONFLICT` |
+| `export_board` | workbench | `{ idempotency_key, base_rev }` → `{ job_id, resolved_export }` | 설정은 EDL `export`가 정본. `base_rev`가 다르면 `EDL_REVISION_CONFLICT`, 빈 `sequence`는 `RANGE_INVALID` |
 | `job_list` | 공통 | → `JobSummary[]` | 창을 다시 열었을 때 상태 복원. `quick`은 자기 Job만 |
+| `job_retry_failed` | workbench | `{ idempotency_key, job_id }` → `{ job_id, parent_job_id }` | `PARTIALLY_COMPLETED` 개별 일괄 Job의 `failed` 항목만 원래 스냅샷으로 새 Job 생성(메모리 세션 범위) |
 | `job_cancel` | 공통 | `{ job_id }` | |
 | `job_reveal_output` | 공통 | `{ job_id }` | 결과 폴더 열기. 경로는 WebView에 주지 않음 |
 | `cache_get_usage` / `cache_clear` | workbench | `{ kind? }` → 사용량 | 사용 중인 파일은 지우지 않음 |
 | `doctor_scan` | workbench | → `ToolReport[]` | 네트워크 없음 |
 | `doctor_install_plan` | workbench | `{ tool }` → `{ plan_id, manager, command_preview }` | 실행하지 않음 |
-| `doctor_run_plan` | workbench | `{ plan_id, approval }` → `job_id` | 사용자 명시 승인 필요 |
+| `doctor_run_plan` | workbench | `{ plan_id, approval }` → `job_id` | 사용자 명시 승인 필요. `plan_id`는 인자 해시·도구 지문에 결속된 1회용(10분 만료), 진행 중 Job 있으면 거부 |
 | `doctor_update` / `doctor_rollback` | workbench | `{ tool, target? }` → `job_id` | |
 | `settings_get` / `settings_update` | workbench | | 출력 폴더는 Rust 대화상자로 고른다 |
 | `quick_prefs_update` | quick | `{ cut, quality }` | 마지막 컷 방식·화질 기억 |
@@ -336,18 +344,18 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 
 | 이벤트 | 내용 |
 | --- | --- |
-| `job://state` | `{ job_id, state, error? }` |
+| `job://state` | `{ job_id, state, items?, error? }` (일괄 저장 시 `items[]`에 클립별 상태 포함) |
 | `job://progress` | `{ job_id, stage, pct?, bytes?, eta_s? }` (초당 최대 10회) |
 | `edl://changed` | `{ rev }` |
 | `preview://ready` | `{ source_key, media_token, path: native \| proxy, window?, media_origin_ms }`. `media_origin_ms`는 미디어 0초에 해당하는 원본 시각이며, UI는 이 값으로만 원본 시각을 계산한다 |
-| `ai://state` | `{ request_id, state, dropped_count? }` |
+| `ai://state` | `{ request_id, state, dropped_count?, outcome_uncertain? }` |
 | `doctor://changed` | 도구 상태 변경 |
 | `shortcut://failed` | 등록 실패 사유 |
 
 ### 4.3 오류 계약
 
 - 모든 명령은 `AppError { code, retryable, detail_redacted }`로 실패한다. `detail_redacted`에서는 홈 경로·쿠키 경로·키·URL 쿼리 토큰을 지운다.
-- 대표 `ErrorCode`: `TOOL_NOT_FOUND`, `TOOL_UNSUPPORTED_VERSION`, `TOOL_REJECTED_SHIM`, `JS_RUNTIME_MISSING`, `URL_UNSUPPORTED`, `URL_NOT_DETECTED`, `SOURCE_UNAVAILABLE`, `SOURCE_RATE_LIMITED`, `SOURCE_BOT_CHECK`, `SOURCE_LOGIN_REQUIRED`, `SOURCE_LIVE_UNSUPPORTED`, `SOURCE_DRM_PROTECTED`, `SOURCE_GEO_BLOCKED`, `EXTRACTOR_FAILED`, `NETWORK_UNAVAILABLE`, `REQUEST_TIMED_OUT`, `REQUEST_CANCELLED`, `TOOL_OUTPUT_INVALID`, `TRANSCRIPT_UNAVAILABLE`, `RANGE_INVALID`, `DISK_SPACE_LOW`, `ENCODER_UNAVAILABLE`, `PREVIEW_CODEC_UNSUPPORTED`, `JOB_CANCELLED`, `JOB_STALLED`, `PROCESS_KILL_FAILED`, `ROLLBACK_INCOMPLETE`, `OUTPUT_VERIFY_FAILED`, `OUTPUT_WRITE_FAILED`, `EDL_INVALID`, `EDL_VERSION_UNSUPPORTED`, `EDL_REVISION_CONFLICT`, `AI_GATE_LOCKED`, `AI_CONSENT_REQUIRED`, `AI_PREVIEW_EXPIRED`, `AI_SCHEMA_REJECTED`, `AI_TRUNCATED`, `AI_PROPOSAL_STALE`, `AI_PROVIDER_ERROR`, `COOKIE_FILE_INVALID`, `SHORTCUT_REGISTRATION_FAILED`, `WINDOW_NOT_ALLOWED`, `INTERNAL_STATE_ERROR`.
+- 대표 `ErrorCode`: `TOOL_NOT_FOUND`, `TOOL_UNSUPPORTED_VERSION`, `TOOL_REJECTED_SHIM`, `JS_RUNTIME_MISSING`, `URL_UNSUPPORTED`, `URL_NOT_DETECTED`, `SOURCE_UNAVAILABLE`, `SOURCE_RATE_LIMITED`, `SOURCE_BOT_CHECK`, `SOURCE_LOGIN_REQUIRED`, `SOURCE_LIVE_UNSUPPORTED`, `SOURCE_DRM_PROTECTED`, `SOURCE_GEO_BLOCKED`, `EXTRACTOR_FAILED`, `NETWORK_UNAVAILABLE`, `REQUEST_TIMED_OUT`, `REQUEST_CANCELLED`, `TOOL_OUTPUT_INVALID`, `TRANSCRIPT_UNAVAILABLE`, `RANGE_INVALID`, `DISK_SPACE_LOW`, `ENCODER_UNAVAILABLE`, `PREVIEW_CODEC_UNSUPPORTED`, `JOB_CANCELLED`, `JOB_STALLED`, `INPUT_CHANGED_DURING_JOB`, `IDEMPOTENCY_KEY_CONFLICT`, `PROCESS_KILL_FAILED`, `ROLLBACK_INCOMPLETE`, `OUTPUT_VERIFY_FAILED`, `OUTPUT_WRITE_FAILED`, `EDL_INVALID`, `EDL_VERSION_UNSUPPORTED`, `EDL_REVISION_CONFLICT`, `AI_GATE_LOCKED`, `AI_CONSENT_REQUIRED`, `AI_DLP_BLOCKED`, `AI_PREVIEW_EXPIRED`, `AI_SCHEMA_REJECTED`, `AI_TRUNCATED`, `AI_PROPOSAL_STALE`, `AI_PROVIDER_ERROR`, `COOKIE_FILE_INVALID`, `SHORTCUT_REGISTRATION_FAILED`, `WINDOW_NOT_ALLOWED`, `INTERNAL_STATE_ERROR`.
 - `yt-dlp`·FFmpeg의 원문 오류는 Rust가 위 코드로 분류한다. 분류하지 못한 `yt-dlp` 오류는 `EXTRACTOR_FAILED` + 마스킹된 요약으로 보이고, 도구 업데이트를 다음 행동으로 안내한다. 영상이 없다는 근거가 없으면 `SOURCE_UNAVAILABLE`로 표시하지 않는다.
 - 요청 제한(`SOURCE_RATE_LIMITED`)과 봇 확인(`SOURCE_BOT_CHECK`)은 자동으로 재시도하지 않는다. 우회 수단을 제공하지 않고 잠시 뒤 다시 시도하도록 안내한다.
 
@@ -376,11 +384,16 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 - 재생 중 `<video>` 오류(`MEDIA_ERR_SRC_NOT_SUPPORTED`, `MEDIA_ERR_DECODE`)가 나면 즉시 프록시 경로로 전환한다.
 - 프록시는 미리보기 전용이다. 내보내기는 항상 원본 형식 또는 사용자가 고른 화질에서 만든다.
 
-### 5.3 미디어 제공 경로
+### 5.3 미디어 제공 경로와 썸네일 수신 방어
 
 - Rust가 비동기 커스텀 URI 스킴(예: `a2cmedia`)을 등록해 캐시 파일을 제공한다. Windows에서는 `http://a2cmedia.localhost/…`, macOS에서는 `a2cmedia://localhost/…` 형태다.
-- URL에는 파일 경로 대신 세션 범위의 불투명 토큰만 담는다. 토큰은 창 세션이 끝나면 무효화한다.
-- 탐색을 위해 HTTP `Range` 요청(206 응답)을 지원한다.
+- URL에는 파일 경로 대신 세션 범위의 **128비트 이상 암호학적 난수(CSPRNG) 불투명 토큰**만 담고, 토큰 조회는 상수 시간 비교를 쓴다. 토큰은 창 세션이 끝나면 무효화한다.
+- 스킴 핸들러는 `GET`·`HEAD` 읽기 전용만 허용하고, HTTP `Range` 요청(206 응답)의 경계를 엄격 검증(범위 이탈 시 416)하며, 허용 `Content-Type`(`video/mp4`, `video/webm`, `image/jpeg`, `image/png`, `image/webp`)과 `X-Content-Type-Options: nosniff`를 고정하고 앱 출처 외 CORS 와일드카드(`*`)를 열지 않는다.
+- **썸네일·스토리보드 원격 수신 SSRF 방어**: `yt-dlp -J`가 돌려준 이미지 URL은 비신뢰 메타데이터로 다룬다. Rust가 받을 때는 다음을 모두 강제한다.
+  - `https`만 허용하고, **시스템·환경변수 프록시를 거치지 않는다**(프록시 경유 시 IP 차단이 우회됨; 프록시 환경에서 썸네일 수신이 실패해도 기본 자리표시자로 대체하며 내보내기는 막지 않는다).
+  - **DNS 재바인딩 차단**: 커스텀 리졸버로 DNS를 해석한 뒤 차단 대역이 아닌 IP를 검증하고, HTTP 클라이언트가 **그 검증된 IP로만 직접 연결**하도록 고정한다(TLS SNI·`Host` 헤더는 원래 호스트 유지). 리다이렉트(최대 3회) hop마다 동일 검증을 반복한다.
+  - **차단 IP 대역(고정 목록)**: IPv4 `0.0.0.0/8`, `10.0.0.0/8`, `100.64.0.0/10`, `127.0.0.0/8`, `169.254.0.0/16`, `172.16.0.0/12`, `192.168.0.0/16`, `224.0.0.0/4`, `240.0.0.0/4`; IPv6 `::/128`, `::1/128`, `fc00::/7`, `fe80::/10`, `ff00::/8`, `64:ff9b::/96`(NAT64), `::ffff:0:0/96`(IPv4 매핑 주소는 IPv4 대역으로 재검사).
+  - 파일 크기 상한(5 MiB)과 이미지 매직 바이트(`JPEG`/`PNG`/`WebP`) 검사를 통과한 것만 캐시해 토큰으로 노출한다.
 
 ---
 
@@ -402,10 +415,11 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 - **구간 확보**: `yt-dlp --download-sections "*<시작>-<끝>"`로 재인코딩 없이 받는다.
   - `--force-keyframes-at-cuts`는 쓰지 않는다. 이 옵션은 앱이 고르지 않은 인코더와 화질로 재인코딩하므로, 뒤이은 로컬 처리까지 합치면 두 번 인코딩하게 된다.
   - 스트림 복사로 받은 구간은 직전 키프레임부터 담긴다. 컨테이너에 따라 로컬 0초가 요청한 시작이 아니라 그 키프레임일 수 있다. 0초를 요청 시작으로 가정하면 컷이 최대 GOP 1개만큼 어긋난다.
-  - 그래서 `--downloader-args "ffmpeg_o:-copyts"`로 원본 시각을 보존하고, `ffprobe`로 읽은 `start_time`을 기준으로 로컬 탐색 위치를 `in - start_time`으로 계산한다. 원본 시각이 0에서 시작하지 않는 스트림은 그 차이도 뺀다. 시작 시각을 읽을 수 없거나 요청 구간을 덮지 않으면 추정하지 않고 실패로 처리한다.
+  - 그래서 `--downloader-args "ffmpeg_o:-copyts"`로 원본 시각을 보존하고, `ffprobe`로 읽은 컨테이너 및 스트림별(영상·오디오 분리 DASH 포함) `start_time`을 확인해 로컬 탐색 위치를 `in - start_time`으로 계산한다. 원본 시각이 0에서 시작하지 않는 스트림은 그 차이도 뺀다. 시작 시각을 읽을 수 없거나 요청 구간을 덮지 않으면 추정하지 않고 실패로 처리한다.
 - **빠른 컷 결과는 등급과 관계없이 같다.** 앞당겨진 부분을 편집 목록으로 숨기지 않고 0초부터 그대로 보이게 저장한다. 실제 시작 시각은 결과 파일에서 읽어 표시한다.
-- **정밀 컷의 프레임 수**: `ffprobe`로 읽은 소스 프레임 시각 중 `in_ms` 이상 `out_ms` 미만인 것을 세어 `-frames:v`에 넣고, 오디오는 `atrim`으로 요청 길이에 맞춘다. `-t`만 쓰면 요청 시각이 프레임 경계와 어긋날 때 마지막 프레임이 빠질 수 있다.
+- **정밀 컷의 프레임 수·무음·홀수 변**: `ffprobe`로 읽은 소스 프레임 시각 중 `in_ms` 이상 `out_ms` 미만인 것을 세어 `-frames:v`에 넣는다. `-ss` 입력 탐색 뒤 시각이 0으로 재설정되므로 오디오는 `atrim=duration=<길이>,asetpts=PTS-STARTPTS`로 맞추며, 오디오 스트림이 없는 무음 소스는 오디오 필터를 생략하고 영상 전용으로 저장한다. 홀수 해상도 소스는 `yuv420p` 호환을 위해 `pad=ceil(iw/2)*2:ceil(ih/2)*2`로 짝수 크기에 맞춘다. `-t`만 쓰면 요청 시각이 프레임 경계와 어긋날 때 마지막 프레임이 빠질 수 있다.
 - **정밀 컷의 색**: 합본과 같은 규칙으로 SDR BT.709 8비트로 저장한다(§6.2). 처리하지 않고 재인코딩하면 10비트 H.264(High 10)·HDR 태그 파일이 되어 재생되지 않는 기기가 많다.
+- **실행 전 입력 지문·경로 검증**: 캐시 저장 시 `(크기, 수정 시각, SHA-256)`을 기록한다. 실행 직전에는 먼저 `(크기, 수정 시각)`을 빠르게 대조하고 불일치할 때만 전체 SHA-256을 다시 계산해 대용량 캐시의 불필요한 재해시 비용을 피한다. 최종 해시가 스냅샷 기록과 다르면 `INPUT_CHANGED_DURING_JOB`으로 중단한다. 출력 정규화 경로가 입력·캐시 경로와 같으면 실행 전에 거부한다.
 - 시간 인수는 Rust가 검증된 정수 ms에서 만들며 소수 초(`615.250`)로 쓴다.
 
 ### 6.2 합본 정규화 파이프라인
@@ -419,22 +433,28 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
 - 한 번의 거대한 `filter_complex` 대신 클립별 정규화를 택했다. 클립 단위 진행률·취소·재시도가 가능하고 메모리 사용이 클립 수에 비례해 늘지 않는다. 최종 연결에서 영상은 스트림 복사다. 영상 인코딩은 Stage B 1회, AAC 인코딩은 Stage C 1회뿐이다.
 - 클립마다 AAC로 인코딩해 이어 붙이지 않는다. AAC는 클립마다 앞뒤 여백이 붙어 이음매에 짧은 무음과 시각 어긋남이 생긴다(문서 04 §6 실측).
 
-**Stage B 비디오 필터** (`W`, `H`, `NUM`, `DEN`, `N`, `SAMPLES`는 Rust가 검증된 정수로, `COLOR`는 아래 색 규칙의 고정 문자열로 채운다):
+**Stage B 비디오 필터** (`W`, `H`, `NUM`, `DEN`, `N`, `SAMPLES`와 아래 짝수 정수 치수·오프셋·블러 반경 `R`은 모두 Rust가 `ffprobe`의 회전·픽셀 비율(SAR) 적용 표시 크기에서 계산해 채우고, `COLOR`는 아래 색 규칙의 **명명 옵션(`key=value`) 문자열**로만 채운다 — `scale`의 위치 인자 `flags`로 오해석되지 않게 위치 인자는 쓰지 않는다):
 
-| `fit` | 필터 그래프 |
+- **회전·SAR·짝수화 불변식**:
+  - FFmpeg 자동 회전은 ±90°(90°/270°) 회전 시 가로·세로와 함께 `SAR`도 역수(`sar_den/sar_num`)로 바꾼다. Rust는 `displaymatrix`(음수 각도·반전 포함) 및 `rotate` 태그에서 회전 각도를 읽어 ±90°이면 `iw↔ih`와 `sar_num↔sar_den`을 동일하게 반영해 표시 크기를 계산한다(Slice 0/2에서 0/90/180/270° × 정방/비정방 SAR × 홀수 변 픽스처로 일치 검증).
+  - 짝수화 경계 고정: `letterbox`와 `blur_pad`의 `[fg]`(축소 맞춤)는 **짝수 내림(floor-to-even)** 후 `2 ≤ SW ≤ W`, `2 ≤ SH ≤ H`로 고정해 `OX = (W - SW) / 2 ≥ 0`, `OY = (H - SH) / 2 ≥ 0`을 보장한다(화면비 짝수화 오차 ≤ 2px). `crop_center`와 `blur_pad`의 `[bg]`(채움 맞춤)는 **짝수 올림(ceil-to-even)** 후 `SW ≥ W`, `SH ≥ H`로 고정해 `OX = (SW - W) / 2 ≥ 0`, `OY = (SH - H) / 2 ≥ 0`을 보장한다.
+  - 스트림 도중 해상도가 바뀌는 소스가 감지되면 고정 `(SW, SH)`로 왜곡하지 않고 거부(또는 경고 후 명시 실패)한다.
+- `blur_pad`의 블러 반경은 캔버스 크기에 비례한 정수 `R = clamp(round(min(W, H) × 0.02), 2, 24)`로 고정해 480p~4K에서 시각 일관성과 `yuv420p` 크로마 평면 반경 상한을 동시에 지킨다.
+
+| `fit` | 필터 그래프 (`SW`/`SH`는 Rust 계산 짝수 정수) |
 | --- | --- |
-| `letterbox` | `scale=W:H:force_original_aspect_ratio=decrease:COLOR,pad=W:H:(ow-iw)/2:(oh-ih)/2:color=black` |
-| `crop_center` | `scale=W:H:force_original_aspect_ratio=increase:COLOR,crop=W:H` |
-| `blur_pad` | `split=2[bg][fg];[bg]scale=W:H:force_original_aspect_ratio=increase:COLOR,crop=W:H,boxblur=20:2[bgb];[fg]scale=W:H:force_original_aspect_ratio=decrease:COLOR[fgs];[bgb][fgs]overlay=(W-w)/2:(H-h)/2` |
+| `letterbox` | `scale=SW:SH:COLOR,setsar=1,pad=W:H:OX:OY:color=black` |
+| `crop_center` | `scale=SW:SH:COLOR,setsar=1,crop=W:H:OX:OY` |
+| `blur_pad` | `split=2[bg][fg];[bg]scale=SW_BG:SH_BG:COLOR,setsar=1,crop=W:H:OX_BG:OY_BG,boxblur=R:2[bgb];[fg]scale=SW_FG:SH_FG:COLOR,setsar=1[fgs];[bgb][fgs]overlay=OX_FG:OY_FG` |
 
-- 공통 후처리: `fps=NUM/DEN,tpad=stop_mode=clone:stop=5,trim=end_frame=N,setsar=1,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv`. 가변 프레임레이트는 `fps`로 고정하고, 끝이 몇 프레임 모자라면 마지막 프레임으로 채운 뒤 정확히 `N`프레임에서 자른다. 5프레임보다 많이 모자라면 소스 구간이 덜 받아진 것으로 보고 실패로 처리한다.
-- **회전**: 회전 정보는 FFmpeg의 자동 회전에 맡기고(`-noautorotate` 금지) 화면비 계산에도 회전 적용 후 크기를 쓴다.
+- 공통 후처리: `fps=NUM/DEN,tpad=stop_mode=clone:stop=5,trim=end_frame=N,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv`. 가변 프레임레이트는 `fps`로 고정하고, 끝이 몇 프레임 모자라면 마지막 프레임으로 채운 뒤 정확히 `N`프레임에서 자른다. 5프레임보다 많이 모자라면 소스 구간이 덜 받아진 것으로 보고 실패로 처리한다.
+- **회전**: 회전 정보는 FFmpeg의 자동 회전에 맡기고(`-noautorotate` 금지) 표시 크기 계산에도 회전·SAR 적용 후 크기를 쓴다.
 - **색**: 출력은 SDR BT.709 제한 범위로 통일한다.
   - `COLOR`는 `out_color_matrix=bt709:out_range=tv`다. 태그만 바꾸면 BT.601 소스의 색이 틀어지므로 실제로 변환한다. 소스에 색 규격 태그가 없으면 `in_color_matrix`를 함께 명시한다(짧은 변 720 이상 `bt709`, 미만 `bt601`). 명시하지 않으면 FFmpeg가 태그 없는 HD 영상을 BT.601로 해석해 색이 바뀐다.
   - 색 태그는 후처리의 `setparams`로 기록한다. FFmpeg 9.0에서 `-color_primaries`·`-color_trc` 출력 옵션만으로는 기록되지 않았다.
   - 합본용 소스는 정렬 `-S "hdr:SDR,res:<짧은 변>"`로 SDR 형식을 우선 받는다.
   - HDR만 있으면 `fit` 필터 앞에 `zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p`를 넣는다. 전송 특성(PQ·HLG)이나 원색 태그가 없는 HDR 소스는 이 변환이 실패한다. 이때와 필요한 필터가 없는 FFmpeg에서는 색이 틀어진 결과를 만들지 않고 사유를 보여 주며 거부한다.
-- 오디오: `aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo,apad,atrim=end_sample=SAMPLES`. `SAMPLES`는 누적 프레임 위치를 48 kHz 표본 위치로 반올림한 값의 차이로 구해 반올림 오차가 쌓이지 않게 한다. 오디오가 없는 클립은 `anullsrc=channel_layout=stereo:sample_rate=48000`에 같은 `atrim`을 적용한다.
+- 오디오: `aresample=48000,aformat=sample_fmts=s16:channel_layouts=stereo,apad,atrim=end_sample=SAMPLES`. `SAMPLES`는 누적 프레임 위치를 48 kHz 표본 위치로 정수 산술(`((cum_frames × 48000 × den × 2) + num) / (2 × num)`) 반올림한 값의 차이로 구해 반올림 오차가 쌓이지 않게 한다. 오디오가 없는 클립은 `anullsrc=channel_layout=stereo:sample_rate=48000`에 같은 `atrim`을 적용한다.
 - 중간 파일: MOV 컨테이너, H.264(High) 고품질, GOP 2초, 고정 타임스케일, PCM 16비트. 모든 클립이 같은 인코더와 파라미터를 써야 Stage C에서 영상 스트림 복사가 가능하다. 인코더는 합본 시작 때 하나로 고정하고 중간에 바꾸지 않는다.
 - Stage C: 작업 폴더 안의 상대 파일명만 담은 목록 파일로 concat demuxer를 실행하고 `-c:v copy -c:a aac -b:a 192k -movflags +faststart`로 마무리한다.
 - **인코더 선택**: `libx264`를 우선 쓰고, 없으면 OS 하드웨어·시스템 인코더(macOS `h264_videotoolbox`, Windows `h264_nvenc`/`h264_qsv`/`h264_amf`/`h264_mf`)로 폴백한다. 모두 없으면 `ENCODER_UNAVAILABLE`.
@@ -451,8 +471,9 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
 | 모든 출력 | `ffprobe`로 열림, 영상·오디오 스트림 수가 기대와 같음, 길이 > 0 | — |
 | 빠른 컷 | 요청 구간을 모두 덮음 | 실제 시작이 요청보다 앞섬(시각 표시) |
 | 정밀 컷 | 전체를 디코딩해 오류 0건, 프레임 수가 계획과 같음 | — |
-| 합본 | 위 항목 + 해상도·fps·SAR·픽셀 형식·색 태그·오디오 규격 일치, 총 프레임 수 = `N`의 합, 오디오와 영상 길이 차이 ≤ AAC 1프레임(1024표본, 약 21ms) | 한 클립 구간 전체가 검은 화면이거나, 소스에 소리가 있는데 전체가 무음 |
+| 합본 | 위 항목 + 해상도·fps·SAR·픽셀 형식·색 태그·오디오 규격 일치, 총 프레임 수 = `N`의 합, 오디오와 영상 길이 차이 ≤ AAC 1프레임(1024표본, 약 21ms) | 한 클립 구간 전체가 검은 화면·정지 프레임(`freezedetect`), `tpad` 복제 프레임 발생, 또는 소스에 소리가 있는데 전체가 무음 |
 
+- 검증 결과는 항목마다 `pass` | `warn` | `fail` | `skipped(사유)`로 기록한다. 예를 들어 무음 소스의 개별 내보내기에서는 오디오 검사를 `pass`로 위장하지 않고 `skipped(no_audio_stream)`으로 남긴다.
 - 경고는 원본이 그런 장면일 수 있으므로 실패로 다루지 않고 해당 클립을 표시한다.
 
 ---
