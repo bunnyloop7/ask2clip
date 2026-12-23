@@ -87,10 +87,10 @@
 | --- | --- |
 | `npm run check` | 아래 `check:*` 전부. 커밋 전에 실행 |
 | `npm run check:ts` | 타입 검사, Biome, Vitest |
-| `npm run check:rust` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace` |
+| `npm run check:rust` | `media:gen`, `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace` |
 | `npm run check:repo` | `scripts/check-repo.mjs` (§2.4) |
 | `npm run gen:types` | Rust 타입에서 `packages/core/src/generated/contracts.ts`를 다시 만든다. Rust DTO·EDL 타입을 바꾼 뒤 실행 |
-| `npm run media:gen` | FFmpeg로 테스트 미디어를 `target/test-media/`에 생성. 이미 있으면 재사용 (WU 0-6에서 추가) |
+| `npm run media:gen` | FFmpeg로 테스트 미디어를 `target/test-media/`에 생성. 만드는 방법과 FFmpeg가 그대로면 재사용한다. FFmpeg가 없으면 실패한다 |
 | `npm run spike -- <번호>` | `scripts/spikes/<번호>-*.mjs` 하나 실행. 원시 결과는 `tmp/spikes/`에 저장(Git 제외) |
 
 설정 파일: `tsconfig.base.json`(strict, DOM 타입 없음), `biome.json`(Markdown과 생성된 타입은 서식 대상에서 제외), `.gitattributes`(모든 OS에서 LF).

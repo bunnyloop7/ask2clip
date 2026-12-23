@@ -111,7 +111,7 @@
 | `--cache-dir <앱 캐시>/yt-dlp` | 앱 전용 캐시 폴더로 격리 |
 | `--no-playlist` | URL 1건만 처리 |
 | `--use-extractors <이름>` | 플랫폼 자체 추출기만 허용한다. YouTube `youtube`, TikTok `tiktok,vm.tiktok`, X `twitter`, 검색 `youtube:search`. 없으면 영상 없이 링크만 있는 X 게시물에서 `yt-dlp`가 그 링크를 따라가 다른 사이트에 접속한다 |
-| `-P <Job 임시 폴더>`, `-o "<고정 이름>.%(ext)s"` | 출력 위치·이름을 Rust가 고정 (`.%(ext)s`로 끝나는 템플릿만 사용) |
+| `-P <Job 임시 폴더>`, `-o "<고정 이름>.%(ext)s"` | 출력 위치·이름을 Rust가 고정 (`.%(ext)s`로 끝나는 템플릿만 사용). 파일을 쓰는 명령(자막·받기)에만 넣는다 |
 | `--ffmpeg-location <절대 경로>` | Tool Doctor가 확인한 FFmpeg만 사용 |
 | `--newline`, `--progress`, `--progress-template` | 기계 판독 가능한 진행률(§3.3). 다운로드에만 쓴다 |
 | `--encoding utf-8` | Windows 코드 페이지와 무관하게 출력을 읽는다. 빼면 한·일·중 글자가 깨진다(문서 04 §6.3) |
@@ -121,7 +121,7 @@
 
 ### 3.3 명령 템플릿
 
-이 절이 인자의 정본이다. 인자 생성기는 `crates/core`에 두고, 아래 표의 각 행을 스냅샷 테스트로 고정한다. `[ ]`는 조건부 인자이고, 표시 폭 때문에 따옴표를 쓴 값도 실제로는 배열의 원소 하나다.
+이 절이 인자의 정본이다. 인자 생성기는 `crates/core`에 두고, 아래 표의 각 행을 스냅샷 테스트(`tests/fixtures/arguments/`)로 고정한다. `[ ]`는 조건부 인자이고, 표시 폭 때문에 따옴표를 쓴 값도 실제로는 배열의 원소 하나다.
 
 #### `yt-dlp` (§3.2의 고정 옵션 생략)
 
@@ -156,7 +156,7 @@
 | 용도 | 인자 |
 | --- | --- |
 | 소스·결과 정보 | `-show_format -show_streams <파일>` |
-| 영상 프레임 목록 | `-select_streams v:0 -show_entries packet=pts,flags -of csv=p=0 [-read_intervals "<시작-15>%<끝+15>"] <파일>` |
+| 영상 프레임 목록 | `-select_streams v:0 -show_entries packet=pts,duration,flags -of csv=p=0 [-read_intervals "<시작-15>%<끝+15>"] <파일>` |
 | MKV의 스트림별 범위 | `-select_streams <v:0 또는 a:0> -show_entries packet=pts,duration -of csv=p=0 <파일>` |
 
 - 프레임 목록은 `flags`에 `D`가 든 줄을 빼고 `pts`로 정렬한다. 경계 비교는 소수로 바꾸지 않고 정수로 한다: `pts × tb_num × 1000 ≥ in_ms × tb_den`.
@@ -164,13 +164,13 @@
 
 #### `ffmpeg` (공통 `-nostdin -hide_banner -v error -y -progress pipe:1`)
 
-공통 출력 인자 `MAP` = `-map 0:v:0 -map 0:a:0? -sn -dn -map_metadata -1 -map_chapters -1`. 모든 시각은 컨테이너 시작 시각을 뺀 값이다. 표의 인자는 모두 FFmpeg 9.0에서 합성 영상으로 실행해 확인했다(문서 04 §6).
+공통 출력 인자 `MAP` = `-map 0:v:0 -map 0:a:0? -sn -dn -map_metadata -1 -map_chapters -1`. 모든 시각은 컨테이너 시작 시각을 뺀 값이다. 표의 인자는 모두 FFmpeg 9.0에서 합성 영상으로 실행해 확인했고, 같은 확인을 CI가 반복한다(문서 04 §6.5).
 
 | 용도 | 인자 |
 | --- | --- |
 | 구간 없는 저장 | `-i <소스> MAP -c copy [-movflags +faststart] <결과>` |
 | 빠른 컷 | `-ss <in> -i <소스> -t <out - in> MAP -c copy -avoid_negative_ts make_zero [-movflags +faststart] <결과>` |
-| 정밀 컷 | `-ss <첫 프레임 시각> -i <소스> MAP -frames:v <N> -fps_mode passthrough -enc_time_base:v 1:120000 -vf <VF> -af <AF> <인코더 인자> -c:a aac -b:a 192k -movflags +faststart <결과>` |
+| 정밀 컷 | `-ss <첫 프레임 시각> -i <소스> MAP -fps_mode passthrough -enc_time_base:v 1:120000 -vf "trim=end_frame=<N>,<VF>" -af <AF> <인코더 인자> -c:a aac -b:a 192k -movflags +faststart <결과>` |
 | 정밀 컷 (프레임 간격이 넓은 소스) | `-ss <앞 프레임 시각> -i <소스> MAP -enc_time_base:v 1:120000 -vf <VF-S> -af <AF-S> <인코더 인자> -c:a aac -b:a 192k -movflags +faststart <결과>` |
 | 합본 Stage B | `-ss <첫 프레임 시각> -i <소스> -filter_complex "[0:v:0]<FIT>,<POST>[v];[0:a:0]<AUD>[a]" -map [v] -map [a] -map_metadata -1 -map_chapters -1 <인코더 인자> -g <GOP> -video_track_timescale 120000 -c:a pcm_s16le clip_NNN.mov` |
 | 합본 Stage B (소리 없는 소스) | 위에 `-f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000`을 두 번째 입력으로 넣고 오디오 그래프를 `[1:a:0]atrim=end_sample=<S>[a]`로 바꿈 |
@@ -178,10 +178,12 @@
 | 디코딩 검사 | `-xerror -i <결과> -map 0:v:0 -map 0:a:0? -f null -` |
 | 미리보기 프록시 | `-i <소스> MAP -vf <COLOR 변환을 포함한 scale=W:H>,setsar=1,format=yuv420p -fps_mode passthrough -enc_time_base:v 1:120000 <프록시 인코더 인자> -g 30 -c:a aac -b:a 128k -ac 2 -movflags +faststart <프록시>` |
 | MKV → WebM 다시 담기 | `-i <소스.mkv> MAP -c copy <미리보기.webm>` |
+| MPEG-TS → MP4 다시 담기 (정밀 컷·합본 전, 문서 02 §6.1) | `-i <소스.ts> MAP -c copy -movflags +faststart <소스.mp4>` |
 
 - `VF` = `[<HDR 변환>,]<색 변환·짝수 맞춤>,format=yuv420p,<setparams>`. 색 변환·`setparams`·HDR 변환 문자열은 문서 02 §6.2가 정본이다.
 - `AF` = `aresample=async=1:first_pts=0,apad=whole_dur=<길이>,atrim=duration=<길이>,asetpts=PTS-STARTPTS`
 - `VF-S` = `setpts=PTS-STARTPTS,fps=<fps>,trim=start=<OFF>,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=5,trim=end_frame=<N>,` + `VF`, `AF-S` = `atrim=start=<OFF>,asetpts=PTS-STARTPTS,` + `AF`
+- `list.txt`에는 클립마다 `file 'clip_NNN.mov'`와 `duration <초, 소수 6자리>` 두 줄을 쓴다.
 - `FIT`·`POST`·`AUD`와 프레임 간격이 넓은 소스의 Stage B 변형은 문서 02 §6.2를 따른다.
 - 소리가 없는 소스의 개별 내보내기에서는 `-af`와 `-c:a` 인자를 뺀다.
 - `-movflags +faststart`는 MP4에만 넣는다. 빠른 컷과 구간 없는 저장의 컨테이너는 소스와 같다.
@@ -192,7 +194,7 @@
 - 조회 결과(`-J`)는 잘리면 안 되는 데이터이므로 로그용 링 버퍼와 분리해 읽는다(문서 02 §2.4).
 - 조회 결과의 라이브 여부(`is_live`, `live_status`)가 진행 중 라이브면 `SOURCE_LIVE_UNSUPPORTED`로 거부한다.
 - 스토리보드는 조회 결과의 `format_note`가 `storyboard`인 형식에서 `rows`·`columns`·`width`·`height`와 `fragments[].url`·`duration`을 읽어 만든다. 이미지는 `yt-dlp`가 아니라 Rust가 문서 02 §5.3의 SSRF 방어를 거쳐 받는다. 창이 필요로 하는 시트만 받고 동시에 2개까지 요청한다.
-- 로그에 남길 때는 홈 경로를 `~`로, 쿠키 경로와 URL 쿼리 토큰을 마스킹한다.
+- 로그에 남길 때는 홈 경로를 `~`로, 쿠키 경로를 `<cookies>`로 바꾸고 URL은 호스트까지만 남긴다. 서명이 쿼리가 아니라 경로에 든 미디어 주소도 있고, 프록시 주소에는 비밀번호가 들 수 있다.
 
 ### 3.4 오류 분류표
 
@@ -220,7 +222,7 @@
 - `Private video`, `Video unavailable`, `has been removed`는 `yt-dlp`가 아니라 플랫폼이 돌려주는 문구다. 언어나 문구가 달라질 수 있어 Slice 1 실측에서 다시 확인한다.
 - 앱이 스스로 끊은 경우는 표를 쓰지 않는다: 제한 시간 초과 `REQUEST_TIMED_OUT`, 사용자 취소 `REQUEST_CANCELLED`·`JOB_CANCELLED`, 정체 `JOB_STALLED`.
 - 종료 코드가 0이지만 JSON이 깨졌거나 필수 필드(`id`, `title`, `duration`)가 없으면 `TOOL_OUTPUT_INVALID`다. `duration`만 없으면 라이브 여부를 먼저 확인하고, 라이브가 아니면 `SOURCE_FORMAT_UNAVAILABLE`이다(X의 GIF 게시물). 영상 형식이 하나도 없을 때도 같다(TikTok 사진 게시물은 소리만 나온다).
-- FFmpeg는 원문을 해석하지 않고 **단계**로 분류한다: 디스크 부족(`No space left`)은 `DISK_SPACE_LOW`, 구간 확보·컷·정규화 실패는 `OUTPUT_WRITE_FAILED`, 검사 실패는 `OUTPUT_VERIFY_FAILED`. 원문 마지막 줄은 마스킹해 `detail_redacted`에 넣는다.
+- FFmpeg는 원문을 해석하지 않고 **단계**로 분류한다: 디스크 부족(`No space left`)은 `DISK_SPACE_LOW`, 구간 확보·컷·정규화 실패는 `OUTPUT_WRITE_FAILED`, 검사 실패는 `OUTPUT_VERIFY_FAILED`. 재시도 버튼은 모두 있다. 원문 마지막 줄은 마스킹해 `detail_redacted`에 넣는다.
 - 분류 함수는 `crates/core`에 두고 표의 모든 문자열을 픽스처로 둔다. 실제로 만난 새 오류는 마스킹한 원문을 픽스처로 추가하고 표를 고친다.
 
 ---

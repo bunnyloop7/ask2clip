@@ -1,0 +1,464 @@
+//! docs/03 §3.3 and docs/02 §6.2, `ffmpeg`. Filter graphs consist of fixed text and numbers only.
+
+use std::path::Path;
+
+use super::ffprobe::{ColorTags, MediaInfo};
+use super::{Args, from_us as seconds};
+use crate::edl::Fit;
+use crate::geometry::{Ratio, blur_radius, contain, cover, display_ratio, output_size};
+use crate::time::{FrameRate, HeldFrame, PreciseCut};
+
+/// A tick that fits all allowed frame rates.
+const TIME_BASE: &str = "1:120000";
+const TIME_SCALE: &str = "120000";
+/// Untagged video is BT.709 from this short edge on.
+const HD_EDGE: u32 = 720;
+const PROXY_EDGE: (u32, u32) = (144, 720);
+
+const TO_BT709: &str = "out_color_matrix=bt709:out_range=tv";
+const BT709_TAGS: &str =
+    "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+const HDR_TO_SDR: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
+    tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,";
+const RESTART: &str = "setpts=PTS-STARTPTS";
+const RESTART_AUDIO: &str = "asetpts=PTS-STARTPTS";
+/// Repeats the last frame up to five times. If more are missing, the source is incomplete and the
+/// output has too few frames.
+const HOLD_END: &str = "tpad=stop_mode=clone:stop=5";
+
+/// How the colours of a source become BT.709.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Color {
+    Tagged,
+    AssumeBt601,
+    AssumeBt709,
+    /// Needs `zscale` and `tonemap`.
+    Hdr,
+}
+
+impl Color {
+    /// `None` for HDR video that does not say how to convert it.
+    pub fn of(tags: &ColorTags, short_edge: u32) -> Option<Self> {
+        let is_wide = |tag: &Option<String>| tag.as_ref().is_some_and(|t| t.starts_with("bt2020"));
+        match tags.transfer.as_deref() {
+            Some("smpte2084" | "arib-std-b67") => {
+                (tags.matrix.is_some() && tags.primaries.is_some()).then_some(Self::Hdr)
+            }
+            None if is_wide(&tags.matrix) || is_wide(&tags.primaries) => None,
+            _ if tags.matrix.is_some() => Some(Self::Tagged),
+            _ if short_edge >= HD_EDGE => Some(Self::AssumeBt709),
+            _ => Some(Self::AssumeBt601),
+        }
+    }
+
+    /// Goes in front of all other filters.
+    fn first(self) -> &'static str {
+        if self == Self::Hdr { HDR_TO_SDR } else { "" }
+    }
+
+    /// Options for `scale`, always with their names.
+    fn options(self) -> String {
+        match self {
+            Self::Tagged | Self::Hdr => TO_BT709.to_owned(),
+            Self::AssumeBt601 => format!("in_color_matrix=bt601:{TO_BT709}"),
+            Self::AssumeBt709 => format!("in_color_matrix=bt709:{TO_BT709}"),
+        }
+    }
+}
+
+/// A file that is encoded again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Source<'a> {
+    pub file: &'a Path,
+    /// As shown on screen.
+    pub shape: Ratio,
+    pub short_edge: u32,
+    pub color: Color,
+    pub has_audio: bool,
+}
+
+impl<'a> Source<'a> {
+    /// `None` if there is no picture or its colours are unknown.
+    pub fn new(file: &'a Path, info: &MediaInfo) -> Option<Self> {
+        let video = info.video.first()?;
+        let short_edge = video.size.0.min(video.size.1);
+        Some(Self {
+            file,
+            shape: display_ratio(video.size, video.pixel_ratio, video.rotation)?,
+            short_edge,
+            color: Color::of(&video.colors, short_edge)?,
+            has_audio: !info.audio.is_empty(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Encoder {
+    Libx264,
+    Nvenc,
+    Qsv,
+    Amf,
+    MediaFoundation,
+    VideoToolbox,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Export,
+    /// A part of a composite. The picture is not encoded again after this.
+    Clip,
+    Proxy,
+}
+
+impl Encoder {
+    pub const ALL: [Self; 6] = [
+        Self::Libx264,
+        Self::Nvenc,
+        Self::Qsv,
+        Self::Amf,
+        Self::MediaFoundation,
+        Self::VideoToolbox,
+    ];
+
+    /// The name that FFmpeg uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Libx264 => "libx264",
+            Self::Nvenc => "h264_nvenc",
+            Self::Qsv => "h264_qsv",
+            Self::Amf => "h264_amf",
+            Self::MediaFoundation => "h264_mf",
+            Self::VideoToolbox => "h264_videotoolbox",
+        }
+    }
+
+    fn options(self, purpose: Purpose) -> &'static str {
+        let is_proxy = purpose == Purpose::Proxy;
+        match self {
+            Self::Libx264 => match purpose {
+                Purpose::Export => "-preset veryfast -crf 18",
+                Purpose::Clip => "-preset veryfast -crf 16",
+                Purpose::Proxy => "-preset ultrafast -crf 26",
+            },
+            Self::Nvenc if is_proxy => "-preset p1 -rc vbr -cq 28 -b:v 0",
+            Self::Nvenc => "-preset p5 -rc vbr -cq 19 -b:v 0",
+            Self::Qsv if is_proxy => "-global_quality 28",
+            Self::Qsv => "-global_quality 20",
+            Self::Amf if is_proxy => "-rc cqp -qp_i 28 -qp_p 30",
+            Self::Amf => "-rc cqp -qp_i 18 -qp_p 20",
+            Self::MediaFoundation if is_proxy => "-rate_control quality -quality 60",
+            Self::MediaFoundation => "-rate_control quality -quality 80",
+            Self::VideoToolbox if is_proxy => "-q:v 45",
+            Self::VideoToolbox => "-q:v 65",
+        }
+    }
+}
+
+/// Copies the streams into another container without the title, chapters and tags. For saving a
+/// whole video, for playing an MKV file as WebM and for turning an MPEG-TS file into MP4.
+pub fn copy(source: &Path, output: &Path) -> Args {
+    first_streams(common().option("-i", source))
+        .with(["-c", "copy"])
+        .output(output)
+}
+
+/// Copies the streams from the key frame before `from_us`, which counts from the start of the file.
+pub fn fast_cut(source: &Path, from_us: u64, length_us: u64, output: &Path) -> Args {
+    let input = common()
+        .option("-ss", seconds(from_us))
+        .option("-i", source)
+        .option("-t", seconds(length_us));
+    first_streams(input)
+        .with(["-c", "copy", "-avoid_negative_ts", "make_zero"])
+        .output(output)
+}
+
+pub fn precise_cut(source: &Source, cut: &PreciseCut, encoder: Encoder, output: &Path) -> Args {
+    let length = seconds(cut.length_us);
+    let mut audio = format!(
+        "aresample=async=1:first_pts=0,apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}"
+    );
+    let mut video = format!(
+        "{}scale={},pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p,{BT709_TAGS}",
+        source.color.first(),
+        source.color.options(),
+    );
+    let mut args = first_streams(seek(source.file, cut));
+    match cut.held {
+        // Not `-frames:v`: that would also end the audio, before the time of the last frame is up.
+        None => {
+            video = format!("trim=end_frame={},{video}", cut.frames);
+            args = args.with(["-fps_mode", "passthrough"]);
+        }
+        Some(HeldFrame { skip_us, rate }) => {
+            let (skip, frames) = (seconds(skip_us), cut.frames);
+            video = format!(
+                "{RESTART},{},trim=start={skip},{RESTART},{HOLD_END},trim=end_frame={frames},{video}",
+                fps(rate)
+            );
+            audio = format!("atrim=start={skip},{RESTART_AUDIO},{audio}");
+        }
+    }
+    args = args.with(["-enc_time_base:v", TIME_BASE, "-vf", &video]);
+    if source.has_audio {
+        args = args.with(["-af", &audio]);
+    }
+    args = args.encoder(encoder, Purpose::Export);
+    if source.has_audio {
+        args = args.with(["-c:a", "aac", "-b:a", "192k"]);
+    }
+    args.output(output)
+}
+
+/// What all clips of a composite have in common.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Canvas {
+    pub size: (u32, u32),
+    pub fit: Fit,
+    pub rate: FrameRate,
+}
+
+/// The exact length of one clip of a composite.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipLength {
+    pub frames: u64,
+    /// At 48 kHz.
+    pub samples: u64,
+}
+
+/// Stage B: one clip of a composite. All clips must use the same encoder. `None` if the picture
+/// cannot be placed on the canvas.
+pub fn composite_clip(
+    source: &Source,
+    cut: &PreciseCut,
+    length: ClipLength,
+    canvas: &Canvas,
+    encoder: Encoder,
+    output: &Path,
+) -> Option<Args> {
+    let ClipLength { frames, samples } = length;
+    let (skip_video, skip_audio) = match cut.held {
+        None => Default::default(),
+        Some(HeldFrame { skip_us, .. }) => {
+            let skip = seconds(skip_us);
+            (
+                format!("trim=start={skip},{RESTART},"),
+                format!("atrim=start={skip},{RESTART_AUDIO},"),
+            )
+        }
+    };
+    let video = format!(
+        "{}{},{RESTART},{},{skip_video}{HOLD_END},trim=end_frame={frames},format=yuv420p,{BT709_TAGS}",
+        source.color.first(),
+        place(source, canvas)?,
+        fps(canvas.rate),
+    );
+    let mut args = seek(source.file, cut);
+    let audio = if source.has_audio {
+        format!(
+            "[0:a:0]{skip_audio}aresample=48000:async=1:first_pts=0,\
+             aformat=sample_fmts=s16:channel_layouts=stereo,\
+             apad=whole_len={samples},atrim=end_sample={samples}"
+        )
+    } else {
+        let silence = "anullsrc=channel_layout=stereo:sample_rate=48000";
+        args = args.with(["-f", "lavfi", "-i", silence]);
+        format!("[1:a:0]atrim=end_sample={samples}")
+    };
+    let key_frames = (4 * canvas.rate.num() + canvas.rate.den()) / (2 * canvas.rate.den());
+    Some(
+        args.option("-filter_complex", format!("[0:v:0]{video}[v];{audio}[a]"))
+            .with(["-map", "[v]", "-map", "[a]"])
+            .without_tags()
+            .encoder(encoder, Purpose::Clip)
+            .option("-g", key_frames.to_string())
+            .with(["-video_track_timescale", TIME_SCALE, "-c:a", "pcm_s16le"])
+            .output(output),
+    )
+}
+
+/// The file name of a clip in [`clip_list`].
+pub fn clip_name(index: usize) -> String {
+    format!("clip_{index:03}.mov")
+}
+
+/// The list for [`join_clips`], from the number of frames of every clip. It has to lie in the same
+/// folder as the clips.
+///
+/// Without a length FFmpeg takes that of the longer stream. The audio can be up to one sample longer
+/// than the video, and all later frames would move by that.
+pub fn clip_list(rate: FrameRate, clips: &[u64]) -> String {
+    let (num, den) = (u64::from(rate.num()), u64::from(rate.den()));
+    let end_us = |frames: u64| (2 * frames * den * 1_000_000 + num) / (2 * num);
+    let mut list = String::new();
+    let mut total = 0;
+    for (index, frames) in clips.iter().enumerate() {
+        let length = seconds(end_us(total + frames) - end_us(total));
+        list += &format!("file '{}'\nduration {length}\n", clip_name(index));
+        total += frames;
+    }
+    list
+}
+
+/// Stage C: joins the clips of a composite.
+pub fn join_clips(list: &Path, output: &Path) -> Args {
+    common()
+        .with(["-f", "concat", "-safe", "1"])
+        .option("-i", list)
+        .with(["-map", "0:v:0", "-map", "0:a:0"])
+        .without_tags()
+        .with(["-c:v", "copy", "-video_track_timescale", TIME_SCALE])
+        .with(["-c:a", "aac", "-b:a", "192k"])
+        .output(output)
+}
+
+/// Decodes everything and fails at the first damaged frame.
+pub fn decode_check(file: &Path) -> Args {
+    common()
+        .with(["-xerror"])
+        .option("-i", file)
+        .with(["-map", "0:v:0", "-map", "0:a:0?", "-f", "null", "-"])
+}
+
+/// A small copy for the player. `None` if the picture is too narrow.
+pub fn proxy(source: &Source, encoder: Encoder, output: &Path) -> Option<Args> {
+    let short_edge = (source.short_edge / 2 * 2).clamp(PROXY_EDGE.0, PROXY_EDGE.1);
+    let (width, height) = output_size(source.shape, short_edge)?;
+    let video = format!(
+        "{}scale={width}:{height}:{},setsar=1,format=yuv420p",
+        source.color.first(),
+        source.color.options(),
+    );
+    let mut args = first_streams(common().option("-i", source.file))
+        .with(["-vf", &video, "-fps_mode", "passthrough"])
+        .with(["-enc_time_base:v", TIME_BASE])
+        .encoder(encoder, Purpose::Proxy)
+        .with(["-g", "30"]);
+    if source.has_audio {
+        args = args.with(["-c:a", "aac", "-b:a", "128k", "-ac", "2"]);
+    }
+    Some(args.output(output))
+}
+
+/// Scales the picture and puts it on the canvas.
+fn place(source: &Source, canvas: &Canvas) -> Option<String> {
+    let (width, height) = canvas.size;
+    let color = source.color.options();
+    let scale = |w, h| format!("scale={w}:{h}:{color},format=yuv420p,setsar=1");
+    let filled = || {
+        let picture = cover(source.shape, canvas.size)?;
+        let scale = scale(picture.width, picture.height);
+        Some(format!(
+            "{scale},crop={width}:{height}:{}:{}",
+            picture.x, picture.y
+        ))
+    };
+    let whole = || {
+        let picture = contain(source.shape, canvas.size)?;
+        Some((scale(picture.width, picture.height), picture.x, picture.y))
+    };
+    Some(match canvas.fit {
+        Fit::Letterbox => {
+            let (scale, x, y) = whole()?;
+            format!("{scale},pad={width}:{height}:{x}:{y}:color=black")
+        }
+        Fit::CropCenter => filled()?,
+        Fit::BlurPad => {
+            let (scale, x, y) = whole()?;
+            let blur = blur_radius(canvas.size);
+            format!(
+                "split=2[bg][fg];[bg]{},boxblur=luma_radius={blur}:luma_power=2:\
+                 chroma_radius={blur}:chroma_power=2[bgb];[fg]{scale}[fgs];\
+                 [bgb][fgs]overlay={x}:{y}",
+                filled()?
+            )
+        }
+    })
+}
+
+fn common() -> Args {
+    Args::new(["-nostdin", "-hide_banner", "-v", "error", "-y"]).with(["-progress", "pipe:1"])
+}
+
+fn seek(file: &Path, cut: &PreciseCut) -> Args {
+    common()
+        .option("-ss", seconds(cut.seek_us))
+        .option("-i", file)
+}
+
+fn first_streams(args: Args) -> Args {
+    args.with(["-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn"])
+        .without_tags()
+}
+
+fn fps(rate: FrameRate) -> String {
+    format!("fps={}/{}", rate.num(), rate.den())
+}
+
+impl Args {
+    fn without_tags(self) -> Self {
+        self.with(["-map_metadata", "-1", "-map_chapters", "-1"])
+    }
+
+    fn encoder(mut self, encoder: Encoder, purpose: Purpose) -> Self {
+        let profile = match encoder {
+            // Does not know the name, and falls back to Baseline without a profile.
+            Encoder::MediaFoundation => "100",
+            _ => "high",
+        };
+        self = self.with(["-c:v", encoder.name(), "-profile:v", profile]);
+        self = self.with(["-pix_fmt", "yuv420p"]);
+        for option in encoder.options(purpose).split(' ') {
+            self = self.with([option]);
+        }
+        self
+    }
+
+    /// FFmpeg takes the container from the extension.
+    fn output(mut self, file: &Path) -> Self {
+        if file.extension().is_some_and(|extension| extension == "mp4") {
+            self = self.with(["-movflags", "+faststart"]);
+        }
+        self.value(file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colors() {
+        let color = |matrix: &str, transfer: &str, primaries: &str, short_edge| {
+            let tag = |text: &str| (!text.is_empty()).then(|| text.to_owned());
+            let tags = ColorTags {
+                matrix: tag(matrix),
+                transfer: tag(transfer),
+                primaries: tag(primaries),
+                range: None,
+            };
+            Color::of(&tags, short_edge)
+        };
+        assert_eq!(color("bt709", "bt709", "bt709", 480), Some(Color::Tagged));
+        assert_eq!(color("smpte170m", "", "", 1080), Some(Color::Tagged));
+        assert_eq!(color("", "", "", 720), Some(Color::AssumeBt709));
+        assert_eq!(color("", "bt709", "bt709", 719), Some(Color::AssumeBt601));
+        assert_eq!(
+            color("bt2020nc", "smpte2084", "bt2020", 2160),
+            Some(Color::Hdr)
+        );
+        assert_eq!(
+            color("bt2020nc", "arib-std-b67", "bt2020", 720),
+            Some(Color::Hdr)
+        );
+        assert_eq!(
+            color("bt2020nc", "bt2020-10", "bt2020", 720),
+            Some(Color::Tagged)
+        );
+        // HDR without all the tags that the conversion needs.
+        assert_eq!(color("", "smpte2084", "bt2020", 2160), None);
+        assert_eq!(color("bt2020nc", "arib-std-b67", "", 2160), None);
+        assert_eq!(color("bt2020nc", "", "bt2020", 2160), None);
+        assert_eq!(color("", "", "bt2020", 2160), None);
+    }
+}

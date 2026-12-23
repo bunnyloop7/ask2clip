@@ -1,0 +1,207 @@
+//! docs/03 §3.2 and §3.3, `yt-dlp`.
+
+use std::ffi::OsString;
+use std::path::Path;
+
+use super::{Args, from_ms as seconds};
+use crate::dto::{JsRuntime, Platform, Quality};
+use crate::source::SourceUrl;
+
+/// YouTube marks formats that it enlarged with AI by `-sr`. They are not the original.
+const FORMAT: &str = "bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]";
+const CONTAINERS: &str = "mp4/mkv";
+/// Read by [`super::progress`].
+const PROGRESS: &str = "download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s \
+    %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s";
+const FINISHED: &str = "after_move:A2CF %(format_id)s %(ext)s";
+const SEARCH_RESULTS: u32 = 10;
+
+/// What all runs of `yt-dlp` have in common.
+#[derive(Debug, Clone, Copy)]
+pub struct YtDlp<'a> {
+    /// Without one, YouTube offers fewer formats.
+    pub js_runtime: Option<(JsRuntime, &'a Path)>,
+    pub allow_remote_components: bool,
+    /// The folder with `ffmpeg` and `ffprobe`.
+    pub ffmpeg_dir: Option<&'a Path>,
+    pub cache_dir: &'a Path,
+    pub job_dir: &'a Path,
+    /// Pauses between requests, for work that goes through several videos.
+    pub paced: bool,
+}
+
+/// Which of the formats of a video to take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pick {
+    /// For files that keep their streams.
+    Copy(Quality),
+    /// For files that are encoded again. Prefers SDR over a larger HDR picture.
+    Encode(Quality),
+    Preview,
+}
+
+impl Pick {
+    fn sort(self) -> String {
+        let size = |quality| match quality {
+            Quality::Original => "res".to_owned(),
+            Quality::MaxShortEdge(edge) => format!("res:{}", u32::from(edge)),
+        };
+        // Plain HTTPS before HLS at the same size: the video in HLS files starts up to two frames
+        // late.
+        match self {
+            Self::Copy(quality) => format!("{},fps,proto", size(quality)),
+            Self::Encode(quality) => format!("hdr:SDR,{},fps,proto", size(quality)),
+            Self::Preview => "hdr:SDR,res:480,fps,proto".to_owned(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fetch<'a> {
+    Whole {
+        /// Output of a recent lookup of the same video, to skip looking it up again.
+        lookup: Option<&'a Path>,
+    },
+    Section {
+        from_ms: u64,
+        to_ms: u64,
+        lookup: Option<&'a Path>,
+    },
+    /// Always the whole file: for a section `yt-dlp` would put the cookies on the command line of
+    /// FFmpeg, where other programs can read them.
+    WithCookies(&'a Path),
+}
+
+impl YtDlp<'_> {
+    /// Prints everything known about the video as JSON.
+    pub fn lookup(&self, url: &SourceUrl, cookies: Option<&Path>) -> Args {
+        let mut args = self
+            .common(extractors(url.platform()))
+            .with(["-J", "-f", FORMAT, "-S"])
+            .value(Pick::Copy(Quality::Original).sort())
+            .with(["--merge-output-format", CONTAINERS]);
+        if let Some(file) = cookies {
+            args = args.option("--cookies", file);
+        }
+        args.option("--", url.as_str())
+    }
+
+    /// `None` if the text holds nothing to search for.
+    pub fn search(&self, text: &str) -> Option<Args> {
+        let words: Vec<_> = text
+            .split(|c: char| c.is_whitespace() || c.is_control())
+            .filter(|word| !word.is_empty())
+            .collect();
+        if words.is_empty() {
+            return None;
+        }
+        // Starts with `ytsearch`, so it is never read as an option.
+        let query = format!("ytsearch{SEARCH_RESULTS}:{}", words.join(" "));
+        let args = self.common("youtube:search");
+        Some(args.with(["-J", "--flat-playlist"]).value(query))
+    }
+
+    /// Writes `subs.<language>.vtt`. `None` if `language` is not a plain tag: `yt-dlp` reads the
+    /// value as a pattern.
+    pub fn subtitles(&self, url: &SourceUrl, language: &str) -> Option<Args> {
+        let is_tag = language.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && language != "all"
+            && language
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        is_tag.then(|| {
+            self.common(extractors(url.platform()))
+                .with(["--skip-download", "--write-subs", "--write-auto-subs"])
+                .with(["--sub-langs", language, "--sub-format", "vtt"])
+                .with(["--extractor-args", "youtube:skip=translated_subs"])
+                .option("-P", self.job_dir)
+                .with(["-o", "subs.%(ext)s"])
+                .option("--", url.as_str())
+        })
+    }
+
+    /// Writes `source.<extension>`.
+    pub fn download(&self, url: &SourceUrl, pick: Pick, fetch: Fetch) -> Args {
+        let mut args = self
+            .common(extractors(url.platform()))
+            .with(["-f", FORMAT, "-S"])
+            .value(pick.sort())
+            .option("-P", self.job_dir)
+            .with(["-o", "source.%(ext)s", "--merge-output-format", CONTAINERS])
+            .with(["--newline", "--progress", "--progress-template", PROGRESS])
+            .with(["--print", FINISHED]);
+        let lookup = match fetch {
+            Fetch::Whole { lookup } => lookup,
+            Fetch::Section {
+                from_ms,
+                to_ms,
+                lookup,
+            } => {
+                let section = format!("*{}-{}", seconds(from_ms), seconds(to_ms));
+                args = args
+                    .option("--download-sections", section)
+                    .with(["--downloader-args", "ffmpeg_o:-copyts"]);
+                lookup
+            }
+            Fetch::WithCookies(file) => {
+                args = args
+                    .option("--cookies", file)
+                    .with(["--downloader", "dash,m3u8:native"]);
+                None
+            }
+        };
+        match lookup {
+            Some(file) => args.option("--load-info-json", file),
+            None => args.option("--", url.as_str()),
+        }
+    }
+
+    fn common(&self, extractors: &str) -> Args {
+        let mut args = Args::new([
+            "--ignore-config",
+            "--no-plugin-dirs",
+            "--no-exec",
+            "--no-cookies-from-browser",
+            "--no-js-runtimes",
+        ]);
+        if let Some((runtime, program)) = self.js_runtime {
+            let mut value = OsString::from(match runtime {
+                JsRuntime::Deno => "deno:",
+                JsRuntime::Node => "node:",
+            });
+            value.push(program);
+            args = args.option("--js-runtimes", value);
+        }
+        if !self.allow_remote_components {
+            args = args.with(["--no-remote-components"]);
+        }
+        args = args.option("--cache-dir", self.cache_dir).with([
+            "--no-playlist",
+            "--use-extractors",
+            extractors,
+        ]);
+        if let Some(folder) = self.ffmpeg_dir {
+            args = args.option("--ffmpeg-location", folder);
+        }
+        args = args
+            .with(["--encoding", "utf-8", "--no-mtime"])
+            .with(["--socket-timeout", "15", "--retries", "3"])
+            .with(["--fragment-retries", "3", "--extractor-retries", "1"]);
+        if self.paced {
+            args = args.with(["--sleep-requests", "1", "--sleep-subtitles", "2"]);
+        }
+        args
+    }
+}
+
+/// Only the extractors of the platform itself. Otherwise a post that just links somewhere else
+/// would send `yt-dlp` there.
+fn extractors(platform: Platform) -> &'static str {
+    match platform {
+        Platform::Youtube => "youtube",
+        Platform::Tiktok => "tiktok,vm.tiktok",
+        Platform::X => "twitter",
+        // No Threads address is a `SourceUrl` until OQ-1 is settled.
+        Platform::Threads => "threads",
+    }
+}

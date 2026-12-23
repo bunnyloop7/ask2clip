@@ -3,6 +3,7 @@
 pub mod ai;
 pub mod dto;
 pub mod edl;
+pub mod engine;
 pub mod geometry;
 pub mod schema;
 pub mod source;

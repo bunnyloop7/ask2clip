@@ -214,7 +214,7 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
 | 출처 | 형식 | 계산 |
 | --- | --- | --- |
 | `yt-dlp` 내장 다운로더 | `--progress-template`이 만든 `A2CP `로 시작하는 줄(문서 03 §3.3). `NA`는 값 없음이고, 모든 숫자는 소수일 수 있다 | 받은 바이트 ÷ 전체(또는 추정) 바이트. 영상·오디오를 따로 받으면 두 번째 파일에서 0%로 되돌아가지 않게 예상 크기로 합산한다 |
-| FFmpeg 재인코딩 | `-nostats -progress pipe:1`의 `key=value` 묶음(`progress=continue` 또는 `end`로 끝남) | `out_time_us` ÷ 계획 길이 |
+| FFmpeg 재인코딩 | `-progress pipe:1`의 `key=value` 묶음(`progress=continue` 또는 `end`로 끝남) | `out_time_us` ÷ 계획 길이 |
 | FFmpeg 스트림 복사, 구간 다운로드 | 위와 같음 | `out_time_us`가 0으로 남을 수 있어(문서 04 §6 실측) 백분율을 만들지 않는다. `total_size` 변화나 Job 폴더 안 파일 크기 합의 변화(1초마다 확인)로 정체만 판정한다. 구간 다운로드의 `A2CP` 줄은 끝날 때 한 번만 나온다 |
 
 ### 2.5 AI 요청 상태
@@ -477,7 +477,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 
 ### 4.3 오류 계약
 
-- 모든 명령은 `AppError { code, retryable, detail_redacted }`로 실패한다. `detail_redacted`에서는 홈 경로·쿠키 경로·키·URL 쿼리 토큰을 지운다.
+- 모든 명령은 `AppError { code, retryable, detail_redacted }`로 실패한다. `detail_redacted`에서는 홈 경로·쿠키 경로·키를 지우고 URL은 호스트까지만 남긴다.
 - 대표 `ErrorCode`: `TOOL_NOT_FOUND`, `TOOL_UNSUPPORTED_VERSION`, `TOOL_REJECTED_SHIM`, `JS_RUNTIME_MISSING`, `DOCTOR_PLAN_EXPIRED`, `DOCTOR_BUSY`, `DOCTOR_COMMAND_FAILED`, `URL_UNSUPPORTED`, `URL_NOT_DETECTED`, `SOURCE_NOT_PROBED`, `SOURCE_UNAVAILABLE`, `SOURCE_FORMAT_UNAVAILABLE`, `SOURCE_RATE_LIMITED`, `SOURCE_BOT_CHECK`, `SOURCE_LOGIN_REQUIRED`, `SOURCE_LIVE_UNSUPPORTED`, `SOURCE_DRM_PROTECTED`, `SOURCE_GEO_BLOCKED`, `EXTRACTOR_FAILED`, `NETWORK_UNAVAILABLE`, `REQUEST_TIMED_OUT`, `REQUEST_CANCELLED`, `TOOL_OUTPUT_INVALID`, `TRANSCRIPT_UNAVAILABLE`, `RANGE_INVALID`, `DISK_SPACE_LOW`, `ENCODER_UNAVAILABLE`, `HDR_CONVERSION_UNAVAILABLE`, `PREVIEW_CODEC_UNSUPPORTED`, `JOB_CANCELLED`, `JOB_STALLED`, `INPUT_CHANGED_DURING_JOB`, `IDEMPOTENCY_KEY_CONFLICT`, `PROCESS_KILL_FAILED`, `ROLLBACK_INCOMPLETE`, `OUTPUT_VERIFY_FAILED`, `OUTPUT_WRITE_FAILED`, `EDL_INVALID`, `EDL_CORRUPTED`, `EDL_VERSION_UNSUPPORTED`, `EDL_REVISION_CONFLICT`, `AI_GATE_LOCKED`, `AI_CONSENT_REQUIRED`, `AI_DLP_BLOCKED`, `AI_PREVIEW_EXPIRED`, `AI_SCHEMA_REJECTED`, `AI_TRUNCATED`, `AI_PROPOSAL_STALE`, `AI_CONTEXT_TOO_SMALL`, `AI_PROVIDER_ERROR`, `KEYCHAIN_UNAVAILABLE`, `COOKIE_FILE_INVALID`, `SETTINGS_UNREADABLE`, `ONBOARDING_REQUIRED`, `SHORTCUT_REGISTRATION_FAILED`, `WINDOW_NOT_ALLOWED`, `INTERNAL_STATE_ERROR`.
 - `yt-dlp`·FFmpeg의 원문 오류는 Rust가 위 코드로 분류한다(분류표는 문서 03 §3.4). 분류하지 못한 `yt-dlp` 오류는 `EXTRACTOR_FAILED` + 마스킹된 요약으로 보이고, 도구 업데이트를 다음 행동으로 안내한다. 영상이 없다는 근거가 없으면 `SOURCE_UNAVAILABLE`로 표시하지 않는다.
 - 요청 제한(`SOURCE_RATE_LIMITED`)과 봇 확인(`SOURCE_BOT_CHECK`)은 자동으로 재시도하지 않는다. 우회 수단을 제공하지 않고 잠시 뒤 다시 시도하도록 안내한다.
@@ -625,7 +625,7 @@ interface AiResult {
 | --- | --- |
 | 구간 없음 | 고른 화질의 전체 파일을 재인코딩 없이 한 번 재다중화해 확정(메타데이터 제거). S 등급이고 캐시된 형식이 같으면 다시 받지 않는다 |
 | S 등급, 빠른 컷 | 로컬 소스 → FFmpeg 입력 탐색 + 스트림 복사 |
-| S 등급, 정밀 컷 | 로컬 소스 → 실제 첫 프레임 시각으로 입력 탐색 + 재인코딩. 프레임 수는 `-frames:v`로 고정 |
+| S 등급, 정밀 컷 | 로컬 소스 → 실제 첫 프레임 시각으로 입력 탐색 + 재인코딩. 프레임 수는 `trim=end_frame`으로 고정 |
 | L 등급, 빠른 컷 | 구간 확보(**앞 10초** 여유, 초기값) → S 등급과 같은 스트림 복사 |
 | L 등급, 정밀 컷 | 구간 확보(앞뒤 2초 여유, 초기값) → S 등급과 같은 재인코딩 |
 | 원본 화질 | 형식 선택자 `bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`, 정렬 `-S "res,fps,proto"`, `--merge-output-format mp4/mkv` |
@@ -643,7 +643,7 @@ interface AiResult {
   - **빠른 컷은 앞을 10초 더 받는다.** 영상과 오디오를 따로 받는 소스에서 여유 없이 받으면 영상은 직전 키프레임부터, 오디오는 요청 시각부터 담겨 결과 앞부분이 무음이 된다(문서 04 §6 실측: 3.0초 무음 → 10초 여유로 해소). 키프레임 간격이 10초를 넘어 앞부분 무음이 100ms를 넘으면 저장하되 `audio_lead_gap` 경고와 초를 표시한다.
 - **빠른 컷 결과는 등급과 관계없이 같다.** 앞당겨진 부분을 편집 목록으로 숨기지 않고 0초부터 그대로 보이게 저장한다. 실제 시작 시각은 결과 파일에서 읽어 표시한다.
 - **정밀 컷의 탐색 위치와 프레임 수**: `ffprobe`로 영상 패킷의 `pts`와 `flags`를 읽어(버림 표시 `D`가 든 패킷은 제외) `in_ms` 이상 `out_ms` 미만인 프레임을 정한다.
-  - 프레임 수를 `-frames:v`에 넣는다. `-t`만 쓰면 요청 시각이 프레임 경계와 어긋날 때 마지막 프레임이 빠질 수 있다.
+  - 프레임 수를 영상 필터 맨 앞의 `trim=end_frame`에 넣는다. `-t`만 쓰면 요청 시각이 프레임 경계와 어긋날 때 마지막 프레임이 빠질 수 있다. `-frames:v`는 영상이 끝나는 순간 소리 쓰기도 끝내, 마지막 프레임이 긴 가변 프레임레이트 영상에서 소리가 짧아진다(문서 04 §6.5).
   - `-ss`에는 `in_ms`가 아니라 **첫 프레임의 실제 시각**(컨테이너 시작 기준, 정수 `pts`에서 계산해 마이크로초로 버림)을 넣는다. `ffprobe`의 `pts_time`은 반올림된 값이라 쓰지 않는다. X 파일에서 이 값으로 탐색하면 첫 프레임을 건너뛰었다(문서 04 §6.3). `in_ms`를 넣으면 프레임은 맞지만 영상이 0초가 아닌 시각(최대 1프레임 뒤)에서 시작해 오디오와 어긋난다(문서 04 §6 실측).
   - 요청 구간에 보이는 프레임이 없으면(영상이 이미 끝난 뒤) 실패로 처리한다. 버림한 탐색 위치가 컨테이너 시작보다 앞서면 0으로 한다.
   - **MPEG-TS 파일에는 이 방식을 쓰지 않는다.** FFmpeg의 입력 탐색이 요청 시각이 아니라 다음 키프레임으로 건너뛰어 다른 장면이 저장된다(문서 04 §6.4). 컨테이너가 `mpegts`면 MP4로 재인코딩 없이 다시 담은 뒤 자른다.
@@ -690,16 +690,16 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
   - HDR만 있으면 `fit` 필터 앞에 `zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p`를 넣는다. 전송 특성(PQ·HLG)이나 원색 태그가 없는 HDR 소스는 이 변환이 실패한다. 이때와 필요한 필터가 없는 FFmpeg에서는 색이 틀어진 결과를 만들지 않고 사유를 보여 주며 거부한다.
 - 오디오: `aresample=48000:async=1:first_pts=0,aformat=sample_fmts=s16:channel_layouts=stereo,apad=whole_len=SAMPLES,atrim=end_sample=SAMPLES`. `async=1:first_pts=0`으로 웹 스트림의 초기 오디오 지연·PTS 틈을 0초 기준에 정렬하고, `apad=whole_len=SAMPLES`로 오디오가 영상보다 짧은 클립의 끝단 부족분까지 정확한 정수 표본 수로 채운다. `SAMPLES`는 Stage A 완료 후 확정된 누적 프레임 위치(`N_final`)를 48 kHz 표본 위치로 정수 산술(`((cum_frames × 48000 × den × 2) + num) / (2 × num)`) 반올림한 값의 차이로 구해 반올림 오차가 쌓이지 않게 한다. 오디오가 없는 클립은 `anullsrc=channel_layout=stereo:sample_rate=48000`에 같은 `atrim=end_sample=SAMPLES`을 적용한다.
 - 중간 파일: MOV 컨테이너, H.264(High) 고품질, GOP `round(2 × NUM / DEN)`프레임, **`-video_track_timescale 120000`**(허용 프레임레이트 8종 `24000/1001`·`24`·`25`·`30000/1001`·`30`·`50`·`60000/1001`·`60` 모두의 프레임 길이가 정확한 정수 틱 `5005`·`5000`·`4800`·`4004`·`4000`·`2400`·`2002`·`2000`으로 나눠지는 최소 공통 타임스케일, 문서 04 §6 실측), PCM 16비트. 모든 클립이 같은 인코더와 파라미터를 써야 Stage C에서 영상 스트림 복사가 가능하다. 인코더는 합본 시작 때 하나로 고정하고 중간에 바꾸지 않는다.
-- Stage C: 작업 폴더 안의 상대 파일명(`clip_000.mov` 형식)만 담은 목록 파일로 concat demuxer(`-safe 1`)를 실행하고 `-c:v copy -video_track_timescale 120000 -c:a aac -b:a 192k -movflags +faststart`로 마무리한다.
+- Stage C: 작업 폴더 안의 상대 파일명(`clip_000.mov` 형식)과 클립마다 `duration <초>`를 담은 목록 파일로 concat demuxer(`-safe 1`)를 실행하고 `-c:v copy -video_track_timescale 120000 -c:a aac -b:a 192k -movflags +faststart`로 마무리한다. `duration`은 누적 프레임 위치를 소수 6자리 초로 반올림한 값의 차이다. 빼면 FFmpeg가 영상보다 최대 1표본 긴 소리를 클립 길이로 써서 다음 클립의 프레임 간격이 1틱 어긋난다(문서 04 §6.5).
 - **인코더 선택**: `libx264`를 우선 쓰고, 없으면 OS 하드웨어·시스템 인코더(macOS `h264_videotoolbox`, Windows `h264_nvenc`/`h264_qsv`/`h264_amf`/`h264_mf`)로 폴백한다. 모두 없으면 `ENCODER_UNAVAILABLE`.
   - 목록에 있다고 동작하는 것은 아니다. `ffmpeg -encoders`에 보여도 GPU나 드라이버가 없으면 실패하므로, Tool Doctor가 0.5초짜리 합성 영상을 실제로 인코딩해 성공한 것만 후보로 쓴다.
-  - 화질 옵션은 인코더마다 다르다. `-crf`는 `libx264`용이며 하드웨어 인코더에서는 경고만 내고 무시될 수 있다. 아래 표를 인자의 정본으로 두고 각각 스냅샷 테스트로 고정한다. 공통으로 `-profile:v high -pix_fmt yuv420p`를 붙인다.
+  - 화질 옵션은 인코더마다 다르다. `-crf`는 `libx264`용이며 하드웨어 인코더에서는 경고만 내고 무시될 수 있다. 아래 표를 인자의 정본으로 두고 각각 스냅샷 테스트로 고정한다. 공통으로 `-profile:v high -pix_fmt yuv420p`를 붙인다. `h264_mf`는 `high`라는 이름을 몰라 실패하므로 숫자 `100`을 쓴다. 프로필을 빼면 Baseline으로 저장된다.
 
 | 인코더 | 정밀 컷·합본 | 미리보기 프록시 | 확인 상태(2026-12-23) |
 | --- | --- | --- | --- |
-| `libx264` | `-preset veryfast -crf 18` (합본 중간 파일은 `-crf 16`) | `-preset ultrafast -crf 26` | 정밀 컷·합본 인자 실행 확인 |
-| `h264_nvenc` | `-preset p5 -rc vbr -cq 19 -b:v 0` | `-preset p1 -rc vbr -cq 28 -b:v 0` | 정밀 컷 인자 실행 확인 |
-| `h264_mf` | `-rate_control quality -quality 80` | `-rate_control quality -quality 60` | 정밀 컷 인자 실행 확인 |
+| `libx264` | `-preset veryfast -crf 18` (합본 중간 파일은 `-crf 16`) | `-preset ultrafast -crf 26` | 세 용도 모두 실행 확인 |
+| `h264_nvenc` | `-preset p5 -rc vbr -cq 19 -b:v 0` | `-preset p1 -rc vbr -cq 28 -b:v 0` | 세 용도 모두 실행 확인 |
+| `h264_mf` | `-rate_control quality -quality 80` | `-rate_control quality -quality 60` | 세 용도 모두 실행 확인 |
 | `h264_qsv` | `-global_quality 20` | `-global_quality 28` | 미확인(장치 없음) |
 | `h264_amf` | `-rc cqp -qp_i 18 -qp_p 20` | `-rc cqp -qp_i 28 -qp_p 30` | 미확인(장치 없음) |
 | `h264_videotoolbox` | `-q:v 65` | `-q:v 45` | 미확인(macOS). 지원하지 않는 기기면 `-b:v`로 바꾼다 |

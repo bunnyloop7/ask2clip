@@ -2,6 +2,30 @@
 
 use crate::dto::Platform;
 
+/// The canonical address of a video. No other kind of address reaches an external tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceUrl {
+    platform: Platform,
+    url: String,
+}
+
+impl SourceUrl {
+    pub fn new(platform: Platform, media_id: &str, url: &str) -> Option<Self> {
+        is_canonical_url(platform, media_id, url).then(|| Self {
+            platform,
+            url: url.to_owned(),
+        })
+    }
+
+    pub fn platform(&self) -> Platform {
+        self.platform
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.url
+    }
+}
+
 /// Whether `url` is exactly the canonical address of `media_id` (docs/02 §3.5).
 pub fn is_canonical_url(platform: Platform, media_id: &str, url: &str) -> bool {
     match platform {
