@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::dto::{AppError, Cut, ErrorCode, EvidenceKind, Platform, Quality, ShortEdge};
-use crate::geometry::output_size;
+use crate::geometry::{Ratio, output_size};
 use crate::schema::{Contract, Violation, read};
 use crate::source::is_canonical_url;
 
@@ -125,7 +125,7 @@ pub enum Aspect {
 }
 
 impl Aspect {
-    pub fn ratio(self) -> (u32, u32) {
+    pub fn ratio(self) -> Ratio {
         match self {
             Self::Wide => (16, 9),
             Self::Tall => (9, 16),

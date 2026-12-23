@@ -57,7 +57,7 @@
 | `ts-rs` | 12.0.1 | MIT | DTO → TS 타입 생성 | 0-4 |
 | `jsonschema` | 0.67.0 | MIT. 하위 의존성 `foldhash`(Zlib)와 `borrow-or-share`(MIT-0)를 `deny.toml`에 예외로 등록함 | EDL·AI 출력 스키마 검증. 기본 기능(원격·파일 스키마 읽기)은 끔 | 0-4 |
 | `ulid`, `sha2` | 3.0.0, 0.11.3 | MIT, MIT OR Apache-2.0 | ID, 지문 | 0-8 |
-| `proptest` (개발) | 도입 시 확인 | MIT OR Apache-2.0 | 속성 기반 테스트 | 0-5 |
+| `proptest` (개발) | 1.12.0 | MIT OR Apache-2.0 | 속성 기반 테스트. 기본 기능(별도 프로세스 실행 등)은 끔 | 0-5 |
 | `tokio` | 1.55.0 | MIT | 비동기 실행, 자식 프로세스 | 0-7 |
 | `process-wrap` | 11.1.0 | Apache-2.0 OR MIT | Job Object·프로세스 그룹. 문서 02 §2.4의 "일시 정지 후 등록"과 이탈 차단을 만족하는지 0-7에서 확인하고, 아니면 `windows`·`rustix`로 직접 구현 | 0-7 |
 | `windows` / `rustix` | 0.101.0 / 1.1.7 | MIT OR Apache-2.0 / Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | OS API | 0-7 |

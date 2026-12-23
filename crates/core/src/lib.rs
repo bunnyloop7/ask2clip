@@ -6,5 +6,6 @@ pub mod edl;
 pub mod geometry;
 pub mod schema;
 pub mod source;
+pub mod time;
 #[cfg(test)]
 mod typescript;
