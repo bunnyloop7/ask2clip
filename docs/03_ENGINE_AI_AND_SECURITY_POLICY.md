@@ -34,7 +34,7 @@
 
 - 현재 작업 폴더나 앱 폴더의 실행 파일은 사용자가 고정하지 않는 한 실행하지 않는다.
 - `ffmpeg`와 `ffprobe`는 **같은 폴더에 있는 한 쌍**으로만 쓴다. `yt-dlp`에도 이 폴더를 넘긴다. macOS에서 두 FFmpeg가 모두 있으면 `zscale`이 있는 쪽을 고른다.
-- 방금 설치한 도구는 실행 중인 앱의 `PATH`에 나타나지 않는다. 설치 뒤 진단은 3번 경로를 직접 확인하고, Windows에서는 레지스트리의 최신 사용자·시스템 `PATH`도 다시 읽는다.
+- 방금 설치한 도구는 실행 중인 앱의 `PATH`에 나타나지 않는다. 설치 뒤 진단은 3번 경로를 직접 확인하고, Windows에서는 레지스트리의 최신 사용자·시스템 `PATH`도 다시 읽는다. 심볼릭 링크를 만들 권한이 없는 PC에서는 WinGet 링크 폴더가 비어 있고 패키지 폴더가 사용자 `PATH`에 추가되므로(문서 04 §6.3), 레지스트리 확인을 생략하지 않는다.
 - 찾은 경로는 항상 절대 경로로 실행한다. 이름만으로 실행해 OS 검색 규칙에 맡기지 않는다.
 
 ### 2.2 무료 진단 (네트워크 없음)
@@ -93,8 +93,8 @@
 
 1. **인자 배열로만 실행**: `Command::new(<절대 경로>).args([...])`. `cmd /c`, `sh -c`, 문자열 연결로 만든 명령은 저장소 전체에서 금지하고 CI 검사로 막는다.
 2. **값은 Rust가 만든다**: URL은 문서 02 §3.2 규칙을 통과한 표준 URL만, 시간은 정수 ms에서 변환한 문자열만, 형식 선택자·필터 그래프는 열거형과 정수로만 조립한다. AI·사용자 텍스트를 옵션 값에 그대로 넣지 않는다(검색어 예외는 §5.3).
-3. **URL은 옵션으로 해석될 수 없다**: `https://`로 시작하는 URL만 허용하므로 `-`로 시작하는 값이 위치 인자로 들어가지 않는다. 옵션 종료 구분자(`--`)는 실측으로 지원이 확인될 때 추가한다.
-4. **환경 변수 허용 목록**: 실행에 필요한 최소 변수(Windows `SYSTEMROOT`, macOS `HOME`, 로캘, 사용자 프록시 변수, `NO_COLOR=1`, Windows 비ASCII 출력 깨짐 방지용 `PYTHONUTF8=1`·`PYTHONIOENCODING=utf-8`)만 넘긴다. 임시 폴더 변수(`TEMP`·`TMP`·`TMPDIR`)는 Job 임시 폴더로 바꿔 넘겨, 도구가 만든 임시 파일도 롤백 때 함께 지운다. 단일 실행 파일형 `yt-dlp`는 강제 종료되면 압축 해제 폴더를 남길 수 있다(Slice 0 실측). API 키·토큰 변수는 외부 도구 프로세스에 절대 넘기지 않는다.
+3. **URL은 옵션으로 해석될 수 없다**: `https://`로 시작하는 URL만 허용하므로 `-`로 시작하는 값이 위치 인자로 들어가지 않는다. URL 바로 앞에는 옵션 종료 구분자(`--`)도 넣는다.
+4. **환경 변수 허용 목록**: 실행에 필요한 최소 변수(Windows `SYSTEMROOT`, macOS `HOME`, 로캘, 사용자 프록시 변수, `NO_COLOR=1`, Windows 비ASCII 출력 깨짐 방지용 `PYTHONUTF8=1`·`PYTHONIOENCODING=utf-8`)만 넘긴다. 임시 폴더 변수(`TEMP`·`TMP`·`TMPDIR`)와 Deno 캐시 변수(`DENO_DIR`)는 Job 임시 폴더 안으로 바꿔 넘겨, 도구가 만든 임시 파일도 롤백 때 함께 지운다. 단일 실행 파일형 `yt-dlp`는 강제 종료되면 압축 해제 폴더(`_MEI…`)를 남기고, `DENO_DIR`이 없으면 Deno가 사용자 프로필에 캐시를 쓴다(문서 04 §6.3). API 키·토큰 변수는 외부 도구 프로세스에 절대 넘기지 않는다.
 5. **작업 폴더 = Job 임시 폴더**, 표준 입력은 닫는다(`ffmpeg`는 `-nostdin`).
 6. **프로세스 트리 소유**: 문서 02 §2.4의 Job Object / 프로세스 그룹 규칙을 따른다.
 
@@ -110,10 +110,11 @@
 | `--no-remote-components` | 실행 중 원격 코드를 받지 않는다. 사용자가 옵트인한 경우에만 뺀다(문서 04 OQ-7) |
 | `--cache-dir <앱 캐시>/yt-dlp` | 앱 전용 캐시 폴더로 격리 |
 | `--no-playlist` | URL 1건만 처리 |
+| `--use-extractors <이름>` | 플랫폼 자체 추출기만 허용한다. YouTube `youtube`, TikTok `tiktok,vm.tiktok`, X `twitter`, 검색 `youtube:search`. 없으면 영상 없이 링크만 있는 X 게시물에서 `yt-dlp`가 그 링크를 따라가 다른 사이트에 접속한다 |
 | `-P <Job 임시 폴더>`, `-o "<고정 이름>.%(ext)s"` | 출력 위치·이름을 Rust가 고정 (`.%(ext)s`로 끝나는 템플릿만 사용) |
 | `--ffmpeg-location <절대 경로>` | Tool Doctor가 확인한 FFmpeg만 사용 |
 | `--newline`, `--progress`, `--progress-template` | 기계 판독 가능한 진행률(§3.3). 다운로드에만 쓴다 |
-| `--encoding utf-8` | Windows 코드 페이지와 무관하게 출력을 읽는다 |
+| `--encoding utf-8` | Windows 코드 페이지와 무관하게 출력을 읽는다. 빼면 한·일·중 글자가 깨진다(문서 04 §6.3) |
 | `--no-mtime` | 결과 파일 시각을 업로드 날짜로 바꾸지 않는다(정리기·캐시가 수정 시각을 쓴다) |
 | `--socket-timeout 15 --retries 3 --fragment-retries 3 --extractor-retries 1` | 기본 재시도(10회)는 취소·제한 시간보다 오래 걸릴 수 있다. 모두 초기값 |
 | `--sleep-requests 1`, `--sleep-subtitles 2` | 조회 요청 사이, 자막 다운로드 사이 지연(초기값). 두 옵션은 적용 대상이 달라 함께 쓴다. **여러 영상을 잇달아 처리하는 작업(자막 일괄, 후보 상세 조회)에만** 넣는다. 사용자가 기다리는 단건 조회에 넣으면 조회 1회가 요청 수만큼 느려진다 |
@@ -126,21 +127,29 @@
 
 | 용도 | 인자 | 제한 시간(초기값) |
 | --- | --- | --- |
-| 메타데이터 조회 | `-J --merge-output-format mp4/mkv <url>` | 30초 |
+| 메타데이터 조회 | `-J -f "<형식 선택자>" -S "res,fps,proto" --merge-output-format mp4/mkv <url>` | 30초 |
 | 검색 | `-J --flat-playlist "ytsearch10:<정제된 검색어>"` | 30초 |
 | 자막 (영상 1개씩) | `--skip-download --write-subs --write-auto-subs --sub-langs "<lang>" --sub-format vtt --extractor-args "youtube:skip=translated_subs" -o "subs.%(ext)s" <url>` | 60초 |
-| 전체 받기 | `<공통 다운로드 인자> [-S "res:<짧은 변>"] <url>` | 정체 감시(문서 02 §2.3) |
-| 구간 확보 (L 등급) | `<공통 다운로드 인자> [-S "res:<짧은 변>"] --download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts" <url>` | 정체 감시 |
-| 미리보기 구간 (L 등급) | 위와 같고 정렬은 `-S "hdr:SDR,res:480"` | 정체 감시 |
+| 전체 받기 | `<공통 다운로드 인자> -S "res[:<짧은 변>],fps,proto" <url>` | 정체 감시(문서 02 §2.3) |
+| 구간 확보 (L 등급) | `<공통 다운로드 인자> -S "res[:<짧은 변>],fps,proto" --download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts" <url>` | 정체 감시 |
+| 미리보기 구간 (L 등급) | 위와 같고 정렬은 `-S "hdr:SDR,res:480,fps,proto"` | 정체 감시 |
 | 쿠키 사용 소스 | 전체 받기 + `--cookies <사본> --downloader "dash,m3u8:native"` (§6) | 정체 감시 |
 
-- **공통 다운로드 인자**: `-f "bv*+ba/b" -o "source.%(ext)s" --merge-output-format mp4/mkv --newline --progress --progress-template "download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s" --print "after_move:A2CF %(format_id)s %(ext)s"`
-  - `--print`는 조용한 모드를 함께 켜므로 `--progress`가 없으면 진행률이 나오지 않는다. 두 옵션을 함께 쓴 실제 출력은 Slice 0 스파이크 ⑪에서 확인한다.
+- `<url>` 자리에는 `-- <표준 URL>`이 들어간다(§3.1).
+- **형식 선택자**: `bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`. YouTube는 AI로 해상도를 키운 형식의 ID 끝에 `-sr`을 붙인다. `yt-dlp` 2026.12.12는 이 형식을 뒤로 미루지 않으므로 직접 뺀다.
+- **정렬**: `proto`는 해상도와 프레임레이트가 같을 때 HTTPS 형식을 HLS보다 먼저 고르게 한다(문서 04 D30). 형식 선택자로 HTTPS만 고르게 하면 큰 화질이 HLS로만 있을 때 화질이 떨어지므로 정렬로 처리한다.
+- **공통 다운로드 인자**: `-f "<형식 선택자>" -o "source.%(ext)s" --merge-output-format mp4/mkv --newline --progress --progress-template "download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s" --print "after_move:A2CF %(format_id)s %(ext)s"`
+  - `--print`는 조용한 모드를 함께 켜므로 `--progress`가 없으면 진행률이 나오지 않는다. 함께 쓰면 표준 출력에는 아래 두 형식의 줄만 나온다(문서 04 §6.3).
   - `A2CF` 줄에서 실제로 고른 형식 ID와 확장자를 읽어 실행 스냅샷에 남긴다. 이 줄이 없으면 받기가 끝나지 않은 것으로 본다.
-  - 구간 확보는 `yt-dlp`가 FFmpeg를 직접 실행하므로 `A2CP` 줄이 나오지 않는다. 진행 상황은 임시 폴더의 파일 크기를 1초마다 읽어 받은 바이트로만 표시한다.
-- **정밀 컷·합본용 소스**는 S·L 등급 모두 정렬을 `-S "hdr:SDR[,res:<짧은 변>]"`로 바꾼다.
-- **컨테이너**: `mp4/mkv`는 코덱이 MP4에 맞으면 MP4, 아니면 MKV를 고른다. 2026.12.12 소스 기준으로 VP9와 Opus는 MP4 호환 목록에 없으므로 **YouTube 최고 화질은 대부분 MKV가 된다.** 조회 결과의 예상 컨테이너를 내보내기 전에 보여 준다(문서 01 §4.3).
-- 조회 결과(`-J`)를 파일로 두고 `--load-info-json`으로 다시 쓰면 다운로드 때 조회를 생략할 수 있다. 서명 URL 만료 문제가 없는지 Slice 0 스파이크 ⑩에서 확인한 뒤에만 쓴다. 그 전까지는 매번 URL로 실행한다.
+  - `A2CP`의 숫자는 소수일 수 있다. HLS 형식은 전체 크기가 `NA`이고 추정 크기만 나온다. 영상과 오디오를 따로 받으면 두 번째 파일에서 처음부터 다시 센다.
+  - 구간 확보는 `yt-dlp`가 FFmpeg를 직접 실행하므로 `A2CP` 줄이 끝날 때 한 번만 나온다. 진행 상황은 임시 폴더의 파일 크기를 1초마다 읽어 받은 바이트로만 표시한다.
+- **정밀 컷·합본용 소스**는 S·L 등급 모두 정렬을 `-S "hdr:SDR,res[:<짧은 변>],fps,proto"`로 바꾼다.
+- **컨테이너**: `mp4/mkv`는 코덱이 MP4에 맞으면 MP4, 아니면 MKV를 고른다. 2026.12.12 소스 기준으로 VP9와 Opus는 MP4 호환 목록에 없으므로 **YouTube 최고 화질은 대부분 MKV가 된다.** TikTok과 X는 실측한 영상이 모두 MP4였다. 조회 결과의 예상 컨테이너를 내보내기 전에 보여 준다(문서 01 §4.3).
+- **조회 결과 재사용**: 10분 안의 조회 결과(문서 02 §3.6)가 있으면 원문 JSON을 Job 폴더에 파일로 쓰고, `-- <표준 URL>` 대신 `--load-info-json <파일>`을 넣어 조회를 생략한다.
+  - `--use-extractors`는 그대로 넣는다. `yt-dlp`가 저장된 결과로 받지 못했을 때 스스로 다시 조회하는 경로가 있기 때문이다.
+  - 파일에는 서명 URL이 들어 있다. 로그에 남기지 않고 Job 폴더와 함께 지운다.
+  - 쿠키를 쓰는 소스는 재사용하지 않고 URL로 실행한다(재사용을 측정하지 않았다).
+- **받기 주소가 거부되면 한 번만 다시 조회한다.** 받는 도중 §3.4의 "받기 주소 거부"가 나오면 저장한 조회 결과를 버리고, 새로 조회해 한 번 더 받는다. 다시 실패하면 `EXTRACTOR_FAILED`다. YouTube에서 정상 영상도 가끔 거부된다(문서 04 §6.3).
 
 #### `ffprobe` (공통 `-v error -of json`)
 
@@ -198,15 +207,19 @@
 | 5 | `confirm your age`, `age-restricted`, `registered users`, `requires authentication`, `not authorized to view`, `do not have permission to view`, `account is private`, `Private video` | `SOURCE_LOGIN_REQUIRED` | 없음 |
 | 6 | `Requested format is not available`, `No video formats found`, `No video could be found`, `is not a video` | `SOURCE_FORMAT_UNAVAILABLE` | 없음 |
 | 7 | `No supported JavaScript runtime` | `JS_RUNTIME_MISSING` | 없음(Tool Doctor 안내) |
-| 8 | `Unsupported URL` | `URL_UNSUPPORTED` | 없음 |
+| 8 | `Unsupported URL`, `No suitable extractor` | `URL_UNSUPPORTED` | 없음 |
 | 9 | `no longer available`, `has been removed`, `Video unavailable` | `SOURCE_UNAVAILABLE` | 없음 |
 | 10 | `getaddrinfo`, `timed out`, `Connection refused`, `Connection reset`, `Network is unreachable` | `NETWORK_UNAVAILABLE` | 있음 |
 | 11 | `No space left` | `DISK_SPACE_LOW` | 있음 |
 | — | 그 밖 전부 | `EXTRACTOR_FAILED` | 있음 + 도구 업데이트 안내 |
 
+- **받기 주소 거부**: 다운로드·구간 확보에서 마지막 줄에 `HTTP Error 403`이나 `HTTP Error 404`가 있거나, 구간 확보가 `ffmpeg exited with code <n>`으로 끝난 경우다. 표보다 먼저 확인하고 §3.3의 규칙대로 한 번만 다시 시도한다.
+  - Windows에서 `<n>`은 FFmpeg의 HTTP 오류 번호다. `3436169992`는 403, `3419392776`은 404다(실측). `3335375624`는 429(계산값)이고 다시 시도하지 않고 `SOURCE_RATE_LIMITED`로 처리한다. 그 밖의 값은 재시도하지 않고 표를 따른다.
+  - macOS는 종료 코드가 8비트라서 위 세 값이 모두 `8`이 될 것으로 예상한다(계산값, 미확인). 실기기에서 확인할 때까지 `8`은 403과 같게 다룬다.
+- 추출기의 언어 인자(`youtube:lang` 등)는 넣지 않는다. 플랫폼 오류 문구가 번역되어 위 표와 맞지 않게 된다.
 - `Private video`, `Video unavailable`, `has been removed`는 `yt-dlp`가 아니라 플랫폼이 돌려주는 문구다. 언어나 문구가 달라질 수 있어 Slice 1 실측에서 다시 확인한다.
 - 앱이 스스로 끊은 경우는 표를 쓰지 않는다: 제한 시간 초과 `REQUEST_TIMED_OUT`, 사용자 취소 `REQUEST_CANCELLED`·`JOB_CANCELLED`, 정체 `JOB_STALLED`.
-- 종료 코드가 0이지만 JSON이 깨졌거나 필수 필드(`id`, `title`, `duration`)가 없으면 `TOOL_OUTPUT_INVALID`다. `duration`만 없으면 라이브 여부를 먼저 확인한다.
+- 종료 코드가 0이지만 JSON이 깨졌거나 필수 필드(`id`, `title`, `duration`)가 없으면 `TOOL_OUTPUT_INVALID`다. `duration`만 없으면 라이브 여부를 먼저 확인하고, 라이브가 아니면 `SOURCE_FORMAT_UNAVAILABLE`이다(X의 GIF 게시물). 영상 형식이 하나도 없을 때도 같다(TikTok 사진 게시물은 소리만 나온다).
 - FFmpeg는 원문을 해석하지 않고 **단계**로 분류한다: 디스크 부족(`No space left`)은 `DISK_SPACE_LOW`, 구간 확보·컷·정규화 실패는 `OUTPUT_WRITE_FAILED`, 검사 실패는 `OUTPUT_VERIFY_FAILED`. 원문 마지막 줄은 마스킹해 `detail_redacted`에 넣는다.
 - 분류 함수는 `crates/core`에 두고 표의 모든 문자열을 픽스처로 둔다. 실제로 만난 새 오류는 마스킹한 원문을 픽스처로 추가하고 표를 고친다.
 
@@ -480,7 +493,7 @@ c1 | duration_ms=754000 | title=… | lang=en
 | S2 | AI 출력은 스키마·화이트리스트 검증을 통과한 숫자·ID만 실행에 쓰인다 | 인젝션 픽스처 회귀 |
 | S3 | WebView에는 `fs`·`shell`·`http` 권한이 없고 네트워크에 직접 접근하지 않는다(공식 임베드 플레이어를 채택하면 IPC 권한 없는 별도 창만 예외로 추가). Rust의 썸네일 원격 수신은 SSRF 차단을 거치고 미디어 URI 스킴은 CSPRNG 토큰·`Host` 일치·존재 시 `Origin` 앱 출처 일치·`Cache-Control: no-store`·상한 206 청크로 격리한다 | Capability 파일 검사, CSP 검사, SSRF·토큰·`Host`/선택적 `Origin`·`no-store` 헤더 단위 테스트 |
 | S4 | Windows 래퍼 스크립트는 실행하지 않으며, 모든 도구 설치·업데이트·채널 전환·롤백은 1회용 해시 결속 `plan_id`와 Rust 네이티브 확인 대화상자 최종 승인을 거친다(JS 자가 승인 불가) | Tool Doctor 단위 테스트 |
-| S5 | `yt-dlp`는 사용자 설정·플러그인·브라우저 쿠키를 불러오지 않는다 | 고정 옵션 스냅샷 테스트 |
+| S5 | `yt-dlp`는 사용자 설정·플러그인·브라우저 쿠키를 불러오지 않고, 요청한 플랫폼의 추출기만 쓴다(게시물 내용이 다른 사이트 접속을 일으킬 수 없다) | 고정 옵션 스냅샷 테스트 |
 | S6 | 쿠키는 옵트인 파일에서 Windows 핸들 고정 리파스·클라우드 속성 검사 및 macOS 조상 디렉터리 단계별 `openat(O_NOFOLLOW)` 검증을 거친 핸들로 직접 읽어 도메인 필터 사본으로만 쓰고 Job 종료 시 지운다. 원본 경로는 `yt-dlp`에 넘기지 않으며 쿠키 값은 어떤 자식 프로세스의 명령 인자에도 나타나지 않는다 | 원본 해시 불변 + Windows 리파스·클라우드 속성·macOS 조상 심볼릭 링크 거부 + 사본 삭제 확인 테스트, 자식 프로세스 명령줄 기록 검사 |
 | S7 | API 키는 OS 키체인에만 있고 설정·로그·인자·환경 변수에 없다. OS 환경 변수의 키를 암묵적으로 읽지 않으며, 요청 조립과 전송 계층 인증 주입을 분리하고 AI API 요청은 리다이렉트를 따라가지 않는다. AI 전송 전 결정적 DLP 검사를 통과해야 한다 | 비밀값 패턴 스캔, 환경 변수 격리·리다이렉트 차단·DLP(키/라벨/Luhn/IBAN) 차단 테스트 |
 | S8 | 취소·실패 시 프로세스 트리를 종료하고 임시 파일을 롤백한다 | 무작위 단계 취소 반복 테스트 |
