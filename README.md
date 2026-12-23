@@ -5,7 +5,7 @@
 > Cut the moment you need from an online video with one hotkey — or ask in plain language, review the full source, fine-tune, and combine clips into one export.
 
 > [!IMPORTANT]
-> **Status: design phase.** This repository currently contains design documents only. There is no application code, build, or release yet, and nothing to install.
+> **Status: design phase.** This repository currently contains design documents and an empty build and CI skeleton. There is no application code or release yet, and nothing to install.
 
 ---
 

@@ -1,6 +1,6 @@
 # 05. Implementation Plan
 
-> **문서 상태**: 구현 순서와 작업 단위의 정본(2026-12-23 작성, 구현 시작 전). 제품 동작은 [문서 01](01_PRODUCT_SPEC.md), 계약은 [문서 02](02_ARCHITECTURE_AND_CONTRACTS.md), 엔진·AI·보안은 [문서 03](03_ENGINE_AI_AND_SECURITY_POLICY.md), 통과 기준과 미결 사항은 [문서 04](04_MVP_MILESTONES_AND_OPEN_QUESTIONS.md)가 정본이다. 이 문서는 같은 내용을 다시 적지 않고 위치만 가리킨다.
+> **문서 상태**: 구현 순서와 작업 단위의 정본(2026-12-23 작성, Slice 0 진행 중. 현재 위치는 §7). 제품 동작은 [문서 01](01_PRODUCT_SPEC.md), 계약은 [문서 02](02_ARCHITECTURE_AND_CONTRACTS.md), 엔진·AI·보안은 [문서 03](03_ENGINE_AI_AND_SECURITY_POLICY.md), 통과 기준과 미결 사항은 [문서 04](04_MVP_MILESTONES_AND_OPEN_QUESTIONS.md)가 정본이다. 이 문서는 같은 내용을 다시 적지 않고 위치만 가리킨다.
 
 ## 1. 사용 방법
 
@@ -53,7 +53,7 @@
 
 | 의존성 | 버전 | 라이선스 | 용도 | 도입 |
 | --- | --- | --- | --- | --- |
-| `serde`, `serde_json`, `thiserror` | 도입 시 확인 | MIT OR Apache-2.0 | 직렬화, 오류 타입 | 0-1 |
+| `serde`, `serde_json`, `thiserror` | 1.0.230, 1.0.157, 2.0.21 | MIT OR Apache-2.0. 빌드에만 쓰는 하위 의존성 `unicode-ident`는 Unicode-3.0도 함께 걸려 있어 `deny.toml` 예외 등록이 필요함 | 직렬화, 오류 타입 | 0-4 |
 | `ts-rs` | 12.0.1 | MIT | DTO → TS 타입 생성 | 0-4 |
 | `jsonschema` | 0.67.0 | MIT | EDL·AI 출력 스키마 검증 | 0-4 |
 | `ulid`, `sha2` | 3.0.0, 0.11.3 | MIT, MIT OR Apache-2.0 | ID, 지문 | 0-4, 0-8 |
@@ -79,7 +79,7 @@
 | `fast-check` (개발) | 5.0.1 | MIT | TS 속성 기반 테스트 | 0-5 |
 | `@biomejs/biome` (개발) | 2.6.12 | MIT OR Apache-2.0 | 린트·포맷 | 0-1 |
 | `@playwright/test` (개발) | 1.66.1 | Apache-2.0 | mock IPC 화면 테스트(headless) | 1-8 |
-| `cargo-deny`, `cargo-about` (CI 도구) | 0.22.3, 0.9.3 | 도입 시 확인 | 라이선스·보안 권고 검사, 고지 생성 | 0-1, 4-2 |
+| `cargo-deny`, `cargo-about` (CI 도구) | 0.22.3, 0.9.3 | MIT OR Apache-2.0 | 라이선스·보안 권고 검사, 고지 생성 | 0-1, 4-2 |
 
 ### 2.3 npm 스크립트
 
@@ -89,14 +89,14 @@
 | `npm run check:ts` | 타입 검사, Biome, Vitest |
 | `npm run check:rust` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace` |
 | `npm run check:repo` | `scripts/check-repo.mjs` (§2.4) |
-| `npm run media:gen` | FFmpeg로 테스트 미디어를 `target/test-media/`에 생성. 이미 있으면 재사용 |
+| `npm run media:gen` | FFmpeg로 테스트 미디어를 `target/test-media/`에 생성. 이미 있으면 재사용 (WU 0-6에서 추가) |
 | `npm run spike -- <번호>` | `scripts/spikes/<번호>-*.mjs` 하나 실행. 원시 결과는 `tmp/spikes/`에 저장(Git 제외) |
 
-설정 파일: `tsconfig.base.json`(strict), `biome.json`, `.cargo/config.toml`(`TS_RS_EXPORT_DIR`는 `packages/core/src/generated`, `TS_RS_LARGE_INT`는 `number`). ms·바이트 값은 `2^53` 안이라 `number`로 안전하다.
+설정 파일: `tsconfig.base.json`(strict, DOM 타입 없음), `biome.json`(Markdown은 서식 대상에서 제외), `.gitattributes`(모든 OS에서 LF), `.cargo/config.toml`(WU 0-4에서 추가. `TS_RS_EXPORT_DIR`는 `packages/core/src/generated`, `TS_RS_LARGE_INT`는 `number`). ms·바이트 값은 `2^53` 안이라 `number`로 안전하다.
 
 ### 2.4 저장소 검사 (`check-repo.mjs`)
 
-하나라도 걸리면 CI가 실패한다.
+하나라도 걸리면 CI가 실패한다. 규칙은 `scripts/lib/repo-checks.mjs`에 있다. 추적 파일과 아직 추가하지 않은 새 파일을 함께 보고, 걸린 내용은 출력하지 않고 파일·줄·규칙 이름만 알린다.
 
 1. 추적 파일에 비밀값 패턴, 사용자 홈 절대 경로, 쿠키·DB·미디어·로그 확장자가 없다.
 2. Rust·TS·스크립트에 셸 실행(`cmd /c`, `sh -c`, `powershell -Command`, `shell: true`, 문자열형 `exec`)이 없다. 문서 03 §2.3의 `winget` 콘솔 실행만 파일과 줄 단위로 예외를 등록한다.
@@ -110,8 +110,8 @@
 
 - Windows·macOS 러너에서 `check`를 실행한다. `push`(`work/**`)와 `pull_request`에서 돈다.
 - `permissions: contents: read`만 주고 비밀값을 쓰지 않는다. 외부 액션은 커밋 SHA로 고정한다.
-- FFmpeg는 러너의 패키지 관리자로 설치한다. 정확한 설치 방법과 `zscale` 포함 여부는 WU 0-1에서 확인한다. FFmpeg나 필수 필터가 없으면 건너뛰지 않고 실패한다.
-- `cargo-deny`로 허용 라이선스(MIT, Apache-2.0, BSD-2/3-Clause, ISC와 그 밖에 하나씩 승인한 것)와 보안 권고를 검사한다.
+- FFmpeg는 러너의 패키지 관리자로 설치한다. Windows는 Chocolatey `ffmpeg-full`(버전 고정), macOS는 Homebrew `ffmpeg-full`이다. `scripts/check-ffmpeg.mjs`가 버전 9.0 이상과 `libx264`·`zscale`·`tonemap`을 확인하고, 없으면 건너뛰지 않고 실패한다.
+- 별도 Linux 작업에서 `cargo-deny`로 허용 라이선스(MIT, Apache-2.0, BSD-2/3-Clause, ISC와 그 밖에 하나씩 승인한 것)와 보안 권고를 검사한다.
 - 저장소가 공개이므로 로그에 로컬 경로나 사용자 정보가 찍히지 않게 한다.
 
 ---

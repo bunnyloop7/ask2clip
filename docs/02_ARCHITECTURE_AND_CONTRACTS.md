@@ -1,6 +1,6 @@
 # 02. Architecture, Ownership & Contracts
 
-> **문서 상태**: 설계 단계(구현 전). 아래 디렉터리 구조와 명령 이름은 계획이며 아직 코드로 존재하지 않는다. 구현 중 바뀌면 이 문서를 함께 고친다.
+> **문서 상태**: 설계 단계(구현 전). 아래 디렉터리 구조와 명령 이름은 계획이다. 지금까지 만든 부분은 문서 05 §7에 있다. 구현 중 바뀌면 이 문서를 함께 고친다.
 
 ## 1. 레이어 구조와 소유권 경계 (Tauri v2)
 
@@ -49,7 +49,7 @@ ask2clip/
 │           ├── dialogs/           # 네이티브 파일·확인 대화상자
 │           ├── media_scheme/      # 미디어 URI 스킴 핸들러
 │           └── ipc/               # Tauri 명령 (얇은 층: 창 라벨 확인 → core 호출)
-├── scripts/                       # check-repo.mjs, gen-media.mjs, spikes/
+├── scripts/                       # check-repo.mjs, check-ffmpeg.mjs, spike.mjs, gen-media.mjs, lib/, spikes/
 ├── tests/                         # E2E (mock IPC), 픽스처
 ├── docs/                          # 설계 문서, spikes/ 실측 보고서
 ├── LICENSE
