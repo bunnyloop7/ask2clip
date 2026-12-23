@@ -1,5 +1,3 @@
-// Repository rules from docs/05 §2.4. Messages name the file, line and rule only:
-// CI logs are public, so the matched text is never printed.
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -53,7 +51,6 @@ function findAll(file, text, rules) {
   );
 }
 
-/** Rule 1: no secrets, home paths or private/generated file types. */
 export function checkPrivateData(files) {
   return files.flatMap(({ file, text }) => [
     ...(FORBIDDEN_FILE.test(file) && !FIXTURE_SUBTITLE.test(file)
@@ -63,7 +60,6 @@ export function checkPrivateData(files) {
   ]);
 }
 
-/** Rule 2: external programs are started with an argument array, never through a shell. */
 export function checkShellUse(files) {
   return files
     .filter(({ file }) => CODE_FILE.test(file))
@@ -72,14 +68,12 @@ export function checkShellUse(files) {
     );
 }
 
-/** Rule 3: takes the output of the Rust test that compares the generated TypeScript file. */
 export function checkGeneratedTypes(output) {
   return /\b1 passed; 0 failed\b/.test(output)
     ? []
     : ['generated TypeScript types are out of date or do not build: npm run gen:types'];
 }
 
-/** Rule 5: `crates/core` never depends on `tauri`. Takes `cargo tree --prefix none` output. */
 export function checkCoreTree(tree) {
   const names = tree.split('\n').map((line) => line.trim().split(' ')[0]);
   if (names[0] !== 'ask2clip-core') return ['crates/core dependency tree is unreadable'];
@@ -88,7 +82,6 @@ export function checkCoreTree(tree) {
     .map((name) => `crates/core depends on ${name}`);
 }
 
-/** Rule 7: relative links and `문서 0N §x.y` references in Markdown resolve. */
 export function checkDocs(files, exists) {
   const docs = files.filter(({ file }) => file.endsWith('.md'));
   const numberOf = (file) => /^docs\/(\d\d)_/.exec(file)?.[1];
@@ -124,7 +117,6 @@ export function checkDocs(files, exists) {
   );
 }
 
-/** Tracked files plus new files that are not ignored, so mistakes show up before a commit. */
 export function readRepoFiles(root) {
   return execFileSync('git', ['ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
     cwd: root,

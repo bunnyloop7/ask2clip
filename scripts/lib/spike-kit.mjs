@@ -1,4 +1,3 @@
-// Shared helpers for the yt-dlp spikes (docs/05 §4). Measurement code, not product code.
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -9,7 +8,6 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 export const work = path.join(root, 'tmp', 'spikes');
 export const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 
-/** Folders on PATH, plus the user's registry PATH: this shell may predate the installation. */
 function searchFolders() {
   const folders = (process.env.PATH ?? '').split(path.delimiter);
   if (windows) {
@@ -40,7 +38,6 @@ function locate() {
 }
 export const tools = locate();
 
-/** Builds the launcher once. Node adds PATH, USERPROFILE and more to a child on Windows. */
 function launcher() {
   const source = path.join(root, 'scripts', 'spikes', 'launch.rs');
   const binary = path.join(work, windows ? 'launch.exe' : 'launch');
@@ -52,11 +49,10 @@ function launcher() {
 }
 const launch = launcher();
 
-/** The variables of docs/03 §3.1. `python: false` leaves the two Python variables out. */
 export function toolEnv(job, { python = true } = {}) {
   const temp = path.join(job, 'temp');
   mkdirSync(temp, { recursive: true });
-  const deno = path.join(temp, 'deno'); // otherwise Deno writes its cache to the user's profile
+  const deno = path.join(temp, 'deno');
   const env = { NO_COLOR: '1', TEMP: temp, TMP: temp, TMPDIR: temp, DENO_DIR: deno };
   for (const name of windows ? ['SYSTEMROOT'] : ['HOME', 'LANG']) {
     if (process.env[name]) env[name] = process.env[name];
@@ -64,7 +60,6 @@ export function toolEnv(job, { python = true } = {}) {
   return python ? { ...env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' } : env;
 }
 
-/** Starts a program below the launcher. Killing `child` ends the whole tree on Windows. */
 export function start(job, program, args, env = toolEnv(job)) {
   const variables = Object.entries(env).map(([name, value]) => `${name}=${value}`);
   const child = spawn(launch, [job, ...variables, '--', program, ...args], {
@@ -98,7 +93,6 @@ export async function run(job, program, args, { env, timeout = 90_000 } = {}) {
   return result;
 }
 
-/** docs/03 §3.2 without the download-only options. */
 export const fixedArgs = () => [
   '--ignore-config',
   '--no-plugin-dirs',
@@ -125,17 +119,11 @@ export const fixedArgs = () => [
   '--extractor-retries',
   '1',
 ];
-/** docs/03 §3.3. YouTube marks AI-upscaled formats with `-sr`; they are not the original. */
 export const FORMAT = 'bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]';
-/**
- * Sort order of docs/03 §3.3. `proto` puts plain HTTPS before HLS at the same size: spike ⑦ found
- * video times shifted by 1-2 frames in HLS formats.
- */
 export const sortArgs = (limit, { sdr = false } = {}) => [
   '-S',
   `${sdr ? 'hdr:SDR,' : ''}res${limit ? `:${limit}` : ''},fps,proto`,
 ];
-/** docs/03 §3.3, common download arguments. */
 export const downloadArgs = (job, format = FORMAT) => [
   '-P',
   job,
@@ -159,10 +147,6 @@ export const sectionArgs = (from, to) => [
   'ffmpeg_o:-copyts',
 ];
 
-/**
- * The end of the command line. Only the extractors of the platform itself are allowed, so a post
- * cannot send yt-dlp to another site.
- */
 export function urlArgs(url) {
   const { hostname } = new URL(url);
   const names = /tiktok/.test(hostname) ? 'tiktok,vm.tiktok' : 'youtube';
@@ -191,7 +175,6 @@ export function newJob(name) {
   mkdirSync(job, { recursive: true });
   return job;
 }
-/** Right after a kill the tools' files stay locked for about 0.1 s, so try again for 2 s. */
 export function dropJob(job) {
   for (let left = 40; ; left--) {
     try {
@@ -204,10 +187,6 @@ export function dropJob(job) {
   }
 }
 
-/**
- * Test videos, never committed: [{ id, platform, url, use: ["10", ...] }]. `wanted` is a platform
- * or the id of one video.
- */
 export function videos(spike, wanted) {
   const all = JSON.parse(readFileSync(path.join(work, 'urls.json'), 'utf8'));
   return all.filter(
@@ -215,7 +194,6 @@ export function videos(spike, wanted) {
       video.use.includes(spike) && (!wanted || [video.platform, video.id].includes(wanted)),
   );
 }
-/** One request at a time for each platform, all platforms side by side. */
 export async function perPlatform(list, task) {
   const groups = Object.values(Object.groupBy(list, (video) => video.platform));
   const rows = await Promise.all(
@@ -236,7 +214,6 @@ export function save(name, value) {
 }
 export const load = (name) => JSON.parse(readFileSync(path.join(work, `${name}.json`), 'utf8'));
 
-/** ffprobe with JSON output. */
 export function probe(...args) {
   const output = execFileSync(tools.ffprobe, ['-v', 'error', '-of', 'json', ...args], {
     maxBuffer: 1 << 28,
@@ -244,11 +221,6 @@ export function probe(...args) {
   return JSON.parse(output);
 }
 
-/**
- * Packets in presentation order with times in seconds and a hash of the payload. Times come from
- * the integer `pts`: `pts_time` is rounded to microseconds, and X files use 1/2400000 s ticks, so
- * seeking to the rounded value can skip the frame itself.
- */
 export function packets(file, stream) {
   const { packets: list, streams } = probe(
     '-select_streams',
@@ -271,7 +243,6 @@ export function packets(file, stream) {
     .sort((a, b) => a.at - b.at);
 }
 
-/** `measured - reference` for every packet that both lists hold exactly once, in milliseconds. */
 export function shift(measured, reference) {
   const once = (list) => {
     const seen = Map.groupBy(list, (packet) => packet.hash);

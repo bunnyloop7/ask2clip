@@ -40,7 +40,6 @@ impl FrameRate {
         if num == 0 || den == 0 {
             return None;
         }
-        // Distances are fractions over `den * rate.den`; `den` is the same for all of them.
         Self::ALL.into_iter().min_by(|a, b| {
             let left = a.distance(num, den) * u128::from(b.den);
             left.cmp(&(b.distance(num, den) * u128::from(a.den)))
@@ -141,7 +140,6 @@ pub fn precise_cut(
     let end = last.pts.saturating_add(last.duration);
     let first = frames.partition_point(|frame| base.is_before(frame.pts, in_ms));
     let next = frames.partition_point(|frame| base.is_before(frame.pts, out_ms));
-    // The seek position is rounded down. It must not end up before the start of the file.
     let seek_us = |frame: &SourceFrame| {
         micros((base.micros(frame.pts) - i128::from(container_start_us)).max(0))
     };
@@ -196,7 +194,6 @@ mod tests {
         assert_eq!(nearest(15, 1), Some((24_000, 1001)));
         assert_eq!(nearest(120, 1), Some((60, 1)));
         assert_eq!(nearest(90_000, 1), Some((60, 1)));
-        // Exactly between two rates.
         assert_eq!(nearest(49, 2), Some((24, 1)));
         assert_eq!(nearest(40, 1), Some((30, 1)));
         assert_eq!(nearest(0, 0), None);
@@ -237,21 +234,17 @@ mod tests {
 
     #[test]
     fn precise_cuts_keep_the_frames_in_range() {
-        // On frame borders: the frame at the end belongs to the next clip.
         assert_eq!(cut(steady(), (0, 1000)), direct(0, 30, 1_000_000));
         assert_eq!(
             cut(steady(), (1000, 2000)),
             direct(1_000_000, 30, 1_000_000)
         );
-        // Between borders: the first frame is the one after 510 ms, at 533.3 ms.
         assert_eq!(cut(steady(), (510, 1010)), direct(533_333, 15, 500_000));
-        // Past the end of the video.
         assert_eq!(cut(steady(), (1500, 2500)), direct(1_500_000, 15, 500_000));
         assert_eq!(cut(steady(), (2000, 2500)), None);
         assert_eq!(cut(Vec::new(), (0, 1000)), None);
         assert_eq!(cut(steady(), (1000, 1000)), None);
 
-        // Files list frames in decoding order.
         let mut shuffled = steady();
         shuffled.reverse();
         assert_eq!(cut(shuffled, (510, 1010)), cut(steady(), (510, 1010)));
@@ -262,13 +255,11 @@ mod tests {
         let cut = |start| precise_cut(steady(), BASE, start, (30, 1), (510, 1010)).unwrap();
         assert_eq!(cut(500_000).seek_us, 33_333);
         assert_eq!(cut(-21_333).seek_us, 554_666);
-        // The start was rounded up by the probe.
         assert_eq!(cut(533_334).seek_us, 0);
     }
 
     #[test]
     fn long_still_pictures_are_kept() {
-        // Frames at 0, 1 and 1.5 seconds. The last one stays for half a second.
         let slides = || {
             [(0, 15_360), (15_360, 7680), (23_040, 7680)]
                 .map(|(pts, duration)| SourceFrame { pts, duration })
@@ -285,23 +276,19 @@ mod tests {
             })
         };
         assert_eq!(cut(slides(), (400, 1400)), held(0, 400_000, 30, 1_000_000));
-        // No frame starts inside the range at all.
         assert_eq!(cut(slides(), (100, 700)), held(0, 100_000, 18, 600_000));
         assert_eq!(
             cut(slides(), (1600, 2000)),
             held(1_500_000, 100_000, 12, 400_000)
         );
         assert_eq!(cut(slides(), (2000, 2500)), None);
-        // A wait of exactly 100 ms is short enough.
         assert_eq!(cut(slides(), (900, 1500)), direct(1_000_000, 1, 500_000));
         assert_eq!(cut(slides(), (899, 1500)), held(0, 899_000, 18, 601_000));
 
-        // An allowed rate is kept, any other becomes 30.
         let rate = |average| precise_cut(slides(), BASE, 0, average, (400, 1400)).unwrap();
         assert_eq!(rate((25, 1)).frames, 25);
         assert_eq!(rate((3, 2)).frames, 30);
 
-        // Nothing was on screen before the first frame.
         let late = slides().split_off(1);
         assert_eq!(cut(late, (0, 1500)), direct(1_000_000, 1, 500_000));
     }
@@ -323,7 +310,6 @@ mod tests {
         fn neighbouring_cuts_share_no_frame_and_lose_none(
             steps in prop::collection::vec(1i64..1500, 40..80), split_ms in 200u64..1800,
         ) {
-            // Uneven frames, never more than 100 ms apart, over at least two and a half seconds.
             let mut pts = 0;
             let mut frames = Vec::new();
             for duration in steps.into_iter().cycle() {

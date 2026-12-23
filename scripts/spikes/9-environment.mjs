@@ -1,5 +1,3 @@
-// Spike ⑨: is non-ASCII text intact with the short list of variables from docs/03 §3.1?
-//   npm run spike -- 9
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -25,7 +23,7 @@ const decode = (bytes) => {
   try {
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   } catch {
-    return null; // not UTF-8
+    return null;
   }
 };
 const intact = (text, language) =>
@@ -43,7 +41,6 @@ const VARIANTS = {
 const rows = [];
 const list = videos('9');
 for (const [variant, { env, encoding }] of Object.entries(VARIANTS)) {
-  // The two shorter lists are only compared on one video for each language.
   const chosen =
     variant === 'design list'
       ? list
@@ -78,7 +75,6 @@ for (const [variant, { env, encoding }] of Object.entries(VARIANTS)) {
       { env: env(job) },
     );
     await pause(1200);
-    // An id that does not exist: YouTube answers in the requested language on stderr.
     const missing = 'https://www.youtube.com/watch?v=aaaaaaaaaaa';
     const failed = await run(job, tools.ytdlp, [...fixed, ...ui, '-J', missing], { env: env(job) });
     await pause(1200);

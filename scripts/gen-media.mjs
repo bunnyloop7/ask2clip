@@ -1,8 +1,3 @@
-// Makes the small videos for `crates/core/tests/media.rs` in `target/test-media/`. Files from an
-// earlier run stay if this script and FFmpeg are the same.
-//
-// Every frame is a flat gray whose brightness gives its number, so that a test can tell which
-// frames a cut holds: brightness = 16 + (number * 7) mod 211.
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -26,7 +21,6 @@ const x264 = ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '12', '-sc_thres
 const aac = ['-c:a', 'aac', '-b:a', '96k'];
 const video = (picture) => ['-f', 'lavfi', '-i', picture];
 
-/** Files that need another file come in the second list. */
 const recipes = [
   {
     'cfr.mp4': [
@@ -36,7 +30,6 @@ const recipes = [
       ...['-g', '60', '-bf', '3'],
       ...aac,
     ],
-    // Uneven frame times, no colour tags.
     'vfr.mkv': [
       ...video(`${gray({ size: '320x180' })},select='not(eq(mod(n,7),3)+eq(mod(n,11),5))'`),
       ...tone(),
@@ -51,7 +44,6 @@ const recipes = [
       ...['-c:v', 'libvpx-vp9', '-deadline', 'realtime', '-cpu-used', '8', '-b:v', '1M'],
       ...['-g', '50', '-c:a', 'libopus'],
     ],
-    // The picture changes at 0, 2, 3.5 and 5 seconds.
     'slides.mp4': [
       ...video(`${gray({ size: '320x180' })},select='eq(n,0)+eq(n,60)+eq(n,105)+eq(n,150)'`),
       ...tone(),
@@ -59,7 +51,6 @@ const recipes = [
       ...x264,
       ...aac,
     ],
-    // The sound starts late and ends early.
     'gaps.mp4': [
       ...video(gray({ size: '320x180' }) + bt709),
       ...['-itsoffset', '0.7'],
@@ -83,7 +74,6 @@ const recipes = [
       ...x264,
       ...aac,
     ],
-    // Different kinds of clips for one composite, together with `cfr.mp4`.
     'tall.mp4': [
       ...video(gray({ size: '180x320', rate: '60', seconds: 3 }) + bt709),
       ...tone(3),
@@ -105,10 +95,7 @@ const recipes = [
     ],
   },
   {
-    // Like a download that was put together from two files. The first file has wrong marks for key
-    // frames, which this step corrects.
     'vp9.mkv': ['-i', 'vp9-encoded.webm', '-c', 'copy'],
-    // Like a downloaded section: starts at a key frame, keeps the times of the whole video.
     'section.mkv': ['-ss', '2.5', '-copyts', '-i', 'cfr.mp4', '-c', 'copy'],
   },
 ];
@@ -149,7 +136,6 @@ if (read(stamp) === recipe) {
     };
     await Promise.all(Array.from({ length: 4 }, work));
   }
-  // Written last: a run that was stopped half way does not count.
   writeFileSync(`${stamp}.new`, recipe);
   renameSync(`${stamp}.new`, stamp);
   const count = recipes.flatMap(Object.keys).length;

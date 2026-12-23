@@ -1,5 +1,3 @@
-// Runs every example in `schemas/examples` through the schemas in JavaScript.
-// `crates/core/tests/contracts.rs` runs the same files through the Rust side.
 import { readdirSync, readFileSync } from 'node:fs';
 import { Ajv2020 } from 'ajv/dist/2020.js';
 import { describe, expect, test } from 'vitest';
@@ -16,7 +14,6 @@ const check = (contract, document) => {
   return (validate.errors ?? []).map((error) => ({ at: error.instancePath, rule: error.keyword }));
 };
 
-/** A document example with one thing broken. */
 function broken(contract, { set = {}, repeat = {}, remove }) {
   const document = json(`schemas/examples/valid/${contract}.docs.json`);
   const locate = (pointer) => {
@@ -53,7 +50,6 @@ describe.each(names('invalid/schema'))('structure: %s', (file) => {
   });
 });
 
-// Only Rust decides about these. The schema has to let them through.
 describe.each(names('invalid/semantic'))('meaning: %s', (file) => {
   const contract = file.replace('.json', '');
   test.each(json(`schemas/examples/invalid/semantic/${file}`))('$name', (change) => {

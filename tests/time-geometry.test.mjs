@@ -3,7 +3,6 @@ import * as fc from 'fast-check';
 import { describe, expect, test } from 'vitest';
 import { formatTime, frameCount, outputSize, parseTime, sampleAt } from '../packages/core/src';
 
-// `crates/core/tests/vectors.rs` checks the same files.
 const vectors = (name) =>
   JSON.parse(readFileSync(new URL(`fixtures/vectors/${name}.json`, import.meta.url), 'utf8'));
 const { frames, timelines } = vectors('time');

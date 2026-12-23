@@ -1,4 +1,3 @@
-// Runs one spike script: `npm run spike -- <number>` → scripts/spikes/<number>-*.mjs
 import { existsSync, readdirSync } from 'node:fs';
 
 const number = process.argv[2] ?? '';

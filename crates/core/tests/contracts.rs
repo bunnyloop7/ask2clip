@@ -172,7 +172,6 @@ fn edl_errors_become_app_errors() {
         let error = edl::parse(document.to_string().as_bytes()).unwrap_err();
         AppError::from(error)
     };
-    // A newer document may also hold fields that this version does not know.
     let newer = code(|edl| {
         edl["schema_version"] = json!(2);
         edl["markers"] = json!([]);

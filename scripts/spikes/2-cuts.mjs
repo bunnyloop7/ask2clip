@@ -30,7 +30,6 @@ const timed = (task) => {
   return Math.round(performance.now() - began);
 };
 
-/** Small gray pictures of every frame, for telling frames apart. */
 function pictures(file) {
   const filter = `scale=${W}:${H}:flags=area,format=gray`;
   const args = ['-map', '0:v:0', '-fps_mode', 'passthrough', '-vf', filter, '-f', 'rawvideo', '-'];
@@ -41,7 +40,6 @@ function pictures(file) {
 }
 const distance = (a, b) => a.reduce((sum, value, n) => sum + (value - b[n]) ** 2, 0) / a.length;
 
-/** Offset in frames of the best match around `expected`; ties count as a match. */
 function frameError(picture, source, expected) {
   const near = [];
   for (let n = Math.max(0, expected - 10); n <= Math.min(source.length - 1, expected + 10); n++) {
@@ -219,7 +217,6 @@ const platform = (name) =>
       const args = [...downloadArgs(part), ...sortArgs(480, { sdr: true }), ...extra, video.url];
       let result = await ytdlp(part, args);
       if (result.code !== 0) {
-        // YouTube refuses a media URL now and then (HTTP 403). A fresh lookup gives a new one.
         console.error(`${video.id} ${label}: ${lastError(result)}, trying once more`);
         await pause(2000);
         result = await ytdlp(part, args);

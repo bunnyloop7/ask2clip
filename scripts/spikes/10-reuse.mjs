@@ -1,6 +1,3 @@
-// Spike ⑩: how long does a saved lookup (`-J`) keep working with `--load-info-json`?
-//   npm run spike -- 10 save          look the videos up and store the results
-//   npm run spike -- 10 use <label>   download from the stored results
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {

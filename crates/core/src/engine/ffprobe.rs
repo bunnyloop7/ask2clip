@@ -267,7 +267,6 @@ mod tests {
     #[test]
     fn frame_lists() {
         let frame = |pts, duration| SourceFrame { pts, duration };
-        // Side data adds fields. A frame marked `D` is decoded but never shown.
         let csv = "-1024,512,KD_\r\n0,512,K__,\r\n1024,512,___\r\n512,N/A,___\r\n\r\n";
         let shown = vec![frame(0, 512), frame(1024, 512), frame(512, 0)];
         assert_eq!(read_frames(csv), Some(shown));

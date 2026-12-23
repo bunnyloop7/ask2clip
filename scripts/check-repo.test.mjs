@@ -12,7 +12,6 @@ import {
   checkShellUse,
 } from './lib/repo-checks.mjs';
 
-// Bad samples are assembled at run time so this file passes the checks it tests.
 const join = (...parts) => parts.join('');
 const one = (file, text) => [{ file, text }];
 

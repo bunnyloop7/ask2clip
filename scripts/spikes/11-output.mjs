@@ -1,5 +1,3 @@
-// Spike ⑪: do the progress and result lines have the exact form of docs/03 §3.3?
-//   npm run spike -- 11 [platform]
 import { readdirSync } from 'node:fs';
 import {
   downloadArgs,

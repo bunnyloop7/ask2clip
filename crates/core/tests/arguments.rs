@@ -357,7 +357,6 @@ fn text_that_is_not_an_argument() {
 
 #[test]
 fn clip_lists() {
-    // Rounded together: 7 / 23.976 s is 291958.3 µs, 14 / 23.976 s is 583916.7 µs.
     let rate = FrameRate::new(24_000, 1001).unwrap();
     assert_eq!(
         ffmpeg::clip_list(rate, &[7, 7]),

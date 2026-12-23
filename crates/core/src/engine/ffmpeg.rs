@@ -185,7 +185,6 @@ pub fn precise_cut(source: &Source, cut: &PreciseCut, encoder: Encoder, output: 
     );
     let mut args = first_streams(seek(source.file, cut));
     match cut.held {
-        // Not `-frames:v`: that would also end the audio, before the time of the last frame is up.
         None => {
             video = format!("trim=end_frame={},{video}", cut.frames);
             args = args.with(["-fps_mode", "passthrough"]);
@@ -402,7 +401,6 @@ impl Args {
 
     fn encoder(mut self, encoder: Encoder, purpose: Purpose) -> Self {
         let profile = match encoder {
-            // Does not know the name, and falls back to Baseline without a profile.
             Encoder::MediaFoundation => "100",
             _ => "high",
         };
@@ -455,7 +453,6 @@ mod tests {
             color("bt2020nc", "bt2020-10", "bt2020", 720),
             Some(Color::Tagged)
         );
-        // HDR without all the tags that the conversion needs.
         assert_eq!(color("", "smpte2084", "bt2020", 2160), None);
         assert_eq!(color("bt2020nc", "arib-std-b67", "", 2160), None);
         assert_eq!(color("bt2020nc", "", "bt2020", 2160), None);

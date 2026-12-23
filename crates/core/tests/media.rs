@@ -83,7 +83,6 @@ impl Media {
         decode.args(["-map", "0:v:0", "-vf", "crop=2:2,extractplanes=y"]);
         decode.args(["-fps_mode", "passthrough", "-f", "rawvideo", "-"]);
         let pixels = decode.output().unwrap().stdout;
-        // Two bytes for each pixel of 10-bit video. Those levels are never compared.
         let is_deep = info.video[0].pixel_format.as_deref() == Some("yuv420p10le");
         let frame_size = if is_deep { 8 } else { 4 };
         let levels: Vec<_> = pixels.chunks(frame_size).map(|frame| frame[0]).collect();
@@ -195,7 +194,6 @@ fn check_precise_cuts(source: &Media, name: &str, ranges: &[(u64, u64)]) {
         if source.source().color != Color::Hdr {
             assert_same_pictures(&result.levels, &source.levels[kept.clone()]);
         }
-        // Uneven frame times stay as they are, up to one tick of 1/120000 s.
         for (time, original) in result.times.iter().zip(&source.times[kept.clone()]) {
             assert_near(*time, original - source.times[kept.start], 20, "frame time");
         }
@@ -256,7 +254,6 @@ fn precise_cuts_of_mpeg_ts() {
     ffmpeg_run(ffmpeg::copy(&source.file, &copy));
     let copy = Media::open(copy);
     assert_same_pictures(&copy.levels, &source.levels);
-    // An MP4 file starts at 0.
     check_precise_cuts(&copy, "precise-ts", &RANGES);
 }
 
@@ -264,7 +261,6 @@ fn precise_cuts_of_mpeg_ts() {
 fn precise_cuts_keep_a_picture_that_stays_for_long() {
     let source = Media::test("slides.mp4");
     let job = job("precise-held");
-    // The picture changes at 0, 2, 3.5 and 5 seconds.
     let [first, second, third, last] = source.levels[..] else {
         panic!("{:?}", source.levels)
     };
@@ -299,7 +295,6 @@ fn fast_cuts_cover_the_range() {
             assert_eq!((result.info.video.len(), result.info.audio.len()), (1, 1));
             assert!(result.info.duration_us.unwrap() >= length as i64);
             let wanted = source.within(range);
-            // The copy starts at a key frame. All frames from there on have to be in it.
             let first = (0..=wanted.start)
                 .rev()
                 .find(|&n| source.levels[n].abs_diff(result.levels[0]) <= 1);
@@ -308,7 +303,6 @@ fn fast_cuts_cover_the_range() {
                 kept.end >= wanted.end,
                 "{name} {range:?}: {kept:?} {wanted:?}"
             );
-            // After the end some frames are missing: the copy stops in decoding order.
             let kept = kept.start..wanted.end;
             assert_same_pictures(&result.levels[..kept.len()], &source.levels[kept]);
         }
@@ -347,7 +341,6 @@ fn turned_and_stretched_pictures_keep_their_shape() {
                 let output = job.join(&name);
                 ffmpeg_run(ffmpeg::precise_cut(&source.source(), &cut, X264, &output));
                 let result = check_encoded(output, false, 10, 400_000);
-                // Odd sizes get one more row and column.
                 let extra = source.video().size.0 % 2;
                 let (width, height) = result.video().size;
                 let size = (width - extra, height - extra);
@@ -410,7 +403,6 @@ fn check_composite(name: &str, encoder: Encoder, canvas: Canvas, clips: &[(&str,
             ffmpeg::composite_clip(&source.source(), &cut, length, &canvas, encoder, &output);
         ffmpeg_run(args.unwrap());
 
-        // The `fps` filter moves every frame to the nearest place in the new rate.
         let place = |ticks: i64, num: u32, den: u32| {
             let step = i64::from(num) * i64::from(rate.num());
             let whole = i64::from(den) * i64::from(rate.den());
@@ -526,7 +518,6 @@ fn failures_are_noticed() {
     let code = fail(ffmpeg::copy(&source.file, &nowhere), Stage::Write);
     assert_eq!(code, ErrorCode::OutputWriteFailed);
 
-    // Damage in the middle of the picture data.
     let mut bytes = fs::read(&source.file).unwrap();
     let middle = bytes.len() / 2;
     bytes[middle..middle + 2000].fill(0x55);

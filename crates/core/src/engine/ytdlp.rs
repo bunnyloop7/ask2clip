@@ -46,8 +46,6 @@ impl Pick {
             Quality::Original => "res".to_owned(),
             Quality::MaxShortEdge(edge) => format!("res:{}", u32::from(edge)),
         };
-        // Plain HTTPS before HLS at the same size: the video in HLS files starts up to two frames
-        // late.
         match self {
             Self::Copy(quality) => format!("{},fps,proto", size(quality)),
             Self::Encode(quality) => format!("hdr:SDR,{},fps,proto", size(quality)),
@@ -95,7 +93,6 @@ impl YtDlp<'_> {
         if words.is_empty() {
             return None;
         }
-        // Starts with `ytsearch`, so it is never read as an option.
         let query = format!("ytsearch{SEARCH_RESULTS}:{}", words.join(" "));
         let args = self.common("youtube:search");
         Some(args.with(["-J", "--flat-playlist"]).value(query))

@@ -16,7 +16,6 @@ macro_rules! declarations {
 }
 
 fn render() -> String {
-    // Milliseconds and bytes stay below 2^53, so `number` holds them exactly.
     let config = Config::new().with_large_int("number");
     let declarations = declarations![
         &config,

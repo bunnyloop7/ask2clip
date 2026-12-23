@@ -1,5 +1,3 @@
-// Spike ⑦: do downloaded sections keep the source timestamps, and which lead margin is enough?
-//   npm run spike -- 7 [platform]
 import { writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
@@ -35,7 +33,6 @@ const FORMATS = {
     'H.264 + AAC, HLS': 'bv[protocol^=m3u8]+ba[protocol^=m3u8]',
   },
 };
-// Only some YouTube videos have AV1, so it gets a video of its own.
 const AV1 = { 'AV1 + AAC, DASH': 'bv[vcodec^=av01][protocol=https]+ba[ext=m4a][protocol=https]' };
 const LENGTH = 6;
 const wanted = process.argv[3];
@@ -53,7 +50,6 @@ const describe = (file, start, reference) => {
     audioStart: audio[0]?.at ?? null,
     coversStart: video[0].at <= start + 0.0005 && (audio[0]?.at ?? 0) <= start + 0.1,
     coversEnd: end(video) >= start + LENGTH - 0.05 && end(audio) >= start + LENGTH - 0.1,
-    // Silence at the head of a fast cut: it begins at the key frame, not at the requested time.
     fastCutSilenceMs:
       key && audio[0] ? Math.max(0, Math.round((audio[0].at - key.at) * 1000)) : null,
     keyBeforeStartMs: key ? Math.round((start - key.at) * 1000) : null,

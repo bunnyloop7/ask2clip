@@ -1,10 +1,6 @@
 const MIN_EDGE = 144n;
 const MAX_EDGE = 3840n;
 
-/**
- * Width and height for an aspect ratio and a short edge, both even. Sizes above 3840 shrink to fit.
- * `null` if the short edge would fall below 144. Same rule as `output_size` in Rust.
- */
 export function outputSize(
   [ratioWidth, ratioHeight]: readonly [number, number],
   shortEdge: number,

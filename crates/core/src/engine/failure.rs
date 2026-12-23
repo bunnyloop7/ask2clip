@@ -10,7 +10,6 @@ const YTDLP: &[(ErrorCode, bool, &[&str])] = &[
     (
         ErrorCode::SourceRateLimited,
         true,
-        // The number is how FFmpeg reports HTTP 429 on Windows.
         &[
             "rate-limited",
             "HTTP Error 429",
@@ -155,7 +154,6 @@ pub struct Private<'a> {
 impl Private<'_> {
     pub fn redact(&self, text: &str) -> String {
         let mut text = shorten_addresses(text);
-        // The cookie file may lie in the home folder.
         for (path, name) in [(self.cookies, "<cookies>"), (self.home, "~")] {
             if let Some(path) = path.and_then(Path::to_str) {
                 text = replace_path(&text, path, name);
@@ -218,7 +216,6 @@ fn strip_path<'a>(text: &'a str, path: &str) -> Option<&'a str> {
             is_same.then(|| &rest[found.len_utf8()..])?
         };
     }
-    // `C:\People\me` is not a part of `C:\People\meg`.
     let is_whole = !rest.starts_with(|c: char| c.is_alphanumeric());
     is_whole.then_some(rest)
 }
@@ -392,7 +389,6 @@ mod tests {
                 DiskSpaceLow,
                 true,
             ),
-            // Not in the table. Never guessed.
             (
                 "[youtube] a: Something new went wrong",
                 ExtractorFailed,
@@ -403,7 +399,6 @@ mod tests {
                 ExtractorFailed,
                 true,
             ),
-            // The upper row wins.
             (
                 "[youtube] a: Private video. This video is DRM protected",
                 SourceDrmProtected,

@@ -44,7 +44,6 @@ async function size(platform) {
   console.table(rows);
 }
 
-/** Every path that a tool could write to by default, three levels deep, with size and time. */
 function outside() {
   const home = os.homedir();
   const folders = [
@@ -66,7 +65,7 @@ function outside() {
         const { size: bytes, mtimeMs } = statSync(file);
         seen.set(file, entry.isDirectory() ? 'folder' : `${bytes} ${mtimeMs}`);
       } catch {
-        continue; // removed or locked by another program in the meantime
+        continue;
       }
       if (entry.isDirectory() && depth > 1) walk(file, depth - 1);
     }
@@ -77,7 +76,6 @@ function outside() {
 
 async function kill() {
   const pick = (id) => videos('7').find((video) => video.id === id);
-  // One list per platform; the lists run side by side, the kills in a list one after another.
   const lists = [
     [
       ['lookup', 'yt-s1', () => ['-J']],
@@ -102,7 +100,6 @@ async function kill() {
     await done;
     const left = readdirSync(job, { recursive: true });
     const unpacked = left.filter((name) => /^temp[\\/]_MEI[^\\/]*$/.test(name)).length;
-    // The Job Object has ended every program, so nothing may hold the folder open for long.
     let retries = null;
     try {
       retries = dropJob(job);

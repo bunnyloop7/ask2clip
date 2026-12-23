@@ -28,7 +28,6 @@ impl DownloadLine {
         let line = line.trim_end();
         if let Some(rest) = line.strip_prefix("A2CF ") {
             let (format_id, extension) = rest.rsplit_once(' ')?;
-            // The extension becomes part of a file name.
             let is_plain = extension.bytes().all(|b| b.is_ascii_alphanumeric());
             return (is_plain && !extension.is_empty()).then(|| Self::Finished {
                 format_id: format_id.to_owned(),
@@ -36,7 +35,6 @@ impl DownloadLine {
             });
         }
         let mut fields = line.strip_prefix("A2CP ")?.split(' ').map(|field| {
-            // `NA` for unknown.
             let number = field.parse::<f64>().ok();
             number.filter(|number| number.is_finite() && *number >= 0.0)
         });
@@ -123,7 +121,6 @@ impl EncodeProgress {
     /// Returns a block with its last line.
     pub fn line(&mut self, line: &str) -> Option<Encoded> {
         let (key, value) = line.trim().split_once('=')?;
-        // `N/A` or a negative number before the first frame.
         let number = || value.trim().parse().unwrap_or(0);
         match key {
             "out_time_us" => self.0.out_time_us = number(),
@@ -156,7 +153,6 @@ mod tests {
         assert_eq!(known.estimated_total, None);
         assert_eq!(known.bytes_per_second, Some(512.5));
         assert_eq!(known.seconds_left, Some(2.0));
-        // HLS: no total, decimals everywhere.
         let hls = received("A2CP 262144 NA 4194304.7 1048576.25 0.53");
         assert_eq!((hls.total, hls.estimated_total), (None, Some(4_194_304)));
         assert_eq!(hls.seconds_left, Some(0.53));
@@ -199,7 +195,6 @@ mod tests {
         assert_eq!(share("A2CP 0 900 NA NA NA"), Some(0.0));
         assert_eq!(share("A2CP 450 900 NA NA NA"), Some(0.45));
         assert_eq!(share("A2CP 900 900 NA NA NA"), Some(0.9));
-        // The audio starts at 0 again.
         assert_eq!(share("A2CP 0 100 NA NA NA"), Some(0.9));
         assert_eq!(share("A2CP 50 100 NA NA NA"), Some(0.95));
         assert_eq!(share("A2CP 100 100 NA NA NA"), Some(1.0));
@@ -207,19 +202,16 @@ mod tests {
 
     #[test]
     fn downloads_without_known_sizes() {
-        // The size of the audio is missing until its own lines give it.
         let mut progress = DownloadProgress::new(vec![Some(900), None]);
         assert_eq!(progress.update(&received("A2CP 900 900 NA NA NA")), None);
         let audio = progress.update(&received("A2CP 50 100 NA NA NA"));
         assert_eq!(audio, Some(0.95));
 
-        // A growing estimate does not move the bar back.
         let mut progress = DownloadProgress::new(vec![None]);
         assert_eq!(progress.update(&received("A2CP 50 NA NA NA NA")), None);
         let mut share = |line| progress.update(&received(line));
         assert_eq!(share("A2CP 50 NA 100 NA NA"), Some(0.5));
         assert_eq!(share("A2CP 60 NA 200 NA NA"), Some(0.5));
-        // More than was announced.
         assert_eq!(share("A2CP 250 NA 200 NA NA"), Some(1.0));
     }
 

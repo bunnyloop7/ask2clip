@@ -168,7 +168,6 @@ mod tests {
         assert_eq!(cover((9, 16), tall), at(1080, 1920, 0, 0));
         assert_eq!(contain((9, 16), (1920, 1080)), at(606, 1080, 657, 0));
         assert_eq!(cover((9, 16), (1920, 1080)), at(1920, 3414, 0, 1167));
-        // A picture that is almost a line keeps two rows.
         assert_eq!(contain((10_000, 1), tall), at(1080, 2, 0, 959));
         assert_eq!(contain((0, 1), tall), None);
         assert_eq!(cover((u64::MAX, 1), tall), None);
@@ -195,7 +194,6 @@ mod tests {
         ) {
             let canvas = (canvas.0 * 2, canvas.1 * 2);
             let ratio = display_ratio((width, height), pixel, quarter_turns * 90).unwrap();
-            // How far the free edge is from its exact length.
             let off = |p: Placement| {
                 let (w, h) = (f64::from(p.width), f64::from(p.height));
                 let exact = ratio.0 as f64 / ratio.1 as f64;

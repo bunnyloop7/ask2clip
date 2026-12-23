@@ -49,7 +49,6 @@ pub fn is_canonical_url(platform: Platform, media_id: &str, url: &str) -> bool {
             url.strip_prefix("https://x.com/i/status/")
                 .is_some_and(|rest| match media_id.split_once('_') {
                     None => is_number(media_id) && rest == media_id,
-                    // The first video of a post has no number.
                     Some((post, index)) => {
                         is_number(post)
                             && is_number(index)
@@ -58,7 +57,6 @@ pub fn is_canonical_url(platform: Platform, media_id: &str, url: &str) -> bool {
                     }
                 })
         }
-        // Not supported until OQ-1 is settled.
         Platform::Threads => false,
     }
 }

@@ -1,4 +1,3 @@
-// CI gate: a missing or incomplete FFmpeg fails the build instead of skipping media tests.
 import { execFileSync } from 'node:child_process';
 
 const run = (tool, ...args) => execFileSync(tool, ['-hide_banner', ...args], { encoding: 'utf8' });
