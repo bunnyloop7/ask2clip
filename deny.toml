@@ -11,7 +11,12 @@ yanked = "deny"
 
 [licenses]
 allow = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC"]
-# Approve anything else one crate at a time with `exceptions`, and record it in docs/05 §2.2.
+# Approve anything else one crate at a time, and record it in docs/05 §2.2.
+exceptions = [
+    { crate = "borrow-or-share", allow = ["MIT-0"] },
+    { crate = "foldhash", allow = ["Zlib"] },
+    { crate = "unicode-ident", allow = ["Unicode-3.0"] },
+]
 
 [bans]
 wildcards = "deny"
