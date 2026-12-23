@@ -1,0 +1,230 @@
+[
+  {
+    "name": "integer written as a decimal",
+    "set": { "/clips/0/in_ms": 615000.0 },
+    "at": "",
+    "rule": "type"
+  },
+  {
+    "name": "ends where it starts",
+    "set": { "/clips/0/out_ms": 615000 },
+    "at": "/clips/0/out_ms",
+    "rule": "order"
+  },
+  {
+    "name": "ends before it starts",
+    "set": { "/clips/0/out_ms": 614000 },
+    "at": "/clips/0/out_ms",
+    "rule": "order"
+  },
+  {
+    "name": "ends after the source",
+    "set": { "/clips/1/out_ms": 42001 },
+    "at": "/clips/1/out_ms",
+    "rule": "outside_source"
+  },
+  {
+    "name": "499 ms long",
+    "set": { "/clips/0/out_ms": 615499 },
+    "at": "/clips/0/out_ms",
+    "rule": "too_short"
+  },
+  {
+    "name": "30 minutes and 1 ms long",
+    "set": { "/clips/0/out_ms": 2415001 },
+    "at": "/clips/0/out_ms",
+    "rule": "too_long"
+  },
+  {
+    "name": "two sources share an ID",
+    "set": { "/sources/1/source_id": "src_1" },
+    "at": "/sources/1/source_id",
+    "rule": "duplicate"
+  },
+  {
+    "name": "two clips share an ID",
+    "set": { "/clips/1/clip_id": "clp_1" },
+    "at": "/clips/1/clip_id",
+    "rule": "duplicate"
+  },
+  {
+    "name": "clip of an unknown source",
+    "set": { "/clips/0/source_id": "src_9" },
+    "at": "/clips/0/source_id",
+    "rule": "unknown_source"
+  },
+  {
+    "name": "clip missing from the sequence",
+    "set": { "/sequence": ["clp_1"] },
+    "at": "/sequence",
+    "rule": "not_a_permutation"
+  },
+  {
+    "name": "clip twice in the sequence",
+    "set": { "/sequence": ["clp_1", "clp_1"] },
+    "at": "/sequence",
+    "rule": "not_a_permutation"
+  },
+  {
+    "name": "unknown clip in the sequence",
+    "set": { "/sequence/1": "clp_9" },
+    "at": "/sequence",
+    "rule": "not_a_permutation"
+  },
+  {
+    "name": "evidence after the end of the source",
+    "set": { "/clips/0/ai/evidence/0/at_ms": 3725001 },
+    "at": "/clips/0/ai/evidence/0/at_ms",
+    "rule": "outside_source"
+  },
+  {
+    "name": "size of another aspect",
+    "set": { "/export/composite/frame/height": 1350 },
+    "at": "/export/composite/frame",
+    "rule": "aspect_size"
+  },
+  {
+    "name": "landscape size for a portrait aspect",
+    "set": { "/export/composite/frame/width": 1920, "/export/composite/frame/height": 1080 },
+    "at": "/export/composite/frame",
+    "rule": "aspect_size"
+  },
+  {
+    "name": "two pixels off",
+    "set": { "/export/composite/frame/height": 1922 },
+    "at": "/export/composite/frame",
+    "rule": "aspect_size"
+  },
+  {
+    "name": "unused composite settings are checked too",
+    "set": { "/export/mode": "individual", "/export/composite/frame/height": 1350 },
+    "at": "/export/composite/frame",
+    "rule": "aspect_size"
+  },
+  {
+    "name": "another host",
+    "set": { "/sources/0/url": "https://www.youtube.com.example.com/watch?v=EXAMPLE0001" },
+    "at": "/sources/0/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "user information in the URL",
+    "set": { "/sources/0/url": "https://www.youtube.com@example.com/watch?v=EXAMPLE0001" },
+    "at": "/sources/0/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "short YouTube link",
+    "set": { "/sources/0/url": "https://youtu.be/EXAMPLE0001" },
+    "at": "/sources/0/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "time left in the URL",
+    "set": { "/sources/0/url": "https://www.youtube.com/watch?v=EXAMPLE0001&t=90" },
+    "at": "/sources/0/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "fragment in the URL",
+    "set": { "/sources/0/url": "https://www.youtube.com/watch?v=EXAMPLE0001#t" },
+    "at": "/sources/0/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "URL of another video",
+    "set": { "/sources/0/media_id": "EXAMPLE0002" },
+    "at": "/sources/0/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "YouTube ID of 10 characters",
+    "set": {
+      "/sources/0/media_id": "EXAMPLE001",
+      "/sources/0/url": "https://www.youtube.com/watch?v=EXAMPLE001"
+    },
+    "at": "/sources/0/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "URL of another platform",
+    "set": { "/sources/0/platform": "x" },
+    "at": "/sources/0/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "TikTok user with a path",
+    "set": { "/sources/1/url": "https://www.tiktok.com/@a/b/video/7000000000000000001" },
+    "at": "/sources/1/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "TikTok without a user",
+    "set": { "/sources/1/url": "https://www.tiktok.com/@/video/7000000000000000001" },
+    "at": "/sources/1/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "X post under a user name",
+    "set": {
+      "/sources/0/platform": "x",
+      "/sources/0/media_id": "1000000000000000001",
+      "/sources/0/url": "https://x.com/example/status/1000000000000000001"
+    },
+    "at": "/sources/0/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "number on the first X video",
+    "set": {
+      "/sources/0/platform": "x",
+      "/sources/0/media_id": "1000000000000000001_1",
+      "/sources/0/url": "https://x.com/i/status/1000000000000000001/video/1"
+    },
+    "at": "/sources/0/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "X video number only in the ID",
+    "set": {
+      "/sources/0/platform": "x",
+      "/sources/0/media_id": "1000000000000000001_2",
+      "/sources/0/url": "https://x.com/i/status/1000000000000000001"
+    },
+    "at": "/sources/0/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "Threads before OQ-1 is settled",
+    "set": {
+      "/sources/0/platform": "threads",
+      "/sources/0/url": "https://www.threads.com/@example/post/EXAMPLE0001"
+    },
+    "at": "/sources/0/url",
+    "rule": "not_canonical"
+  },
+  {
+    "name": "control character in the title",
+    "set": { "/sources/0/title": "Example\u0007 talk" },
+    "at": "/sources/0/title",
+    "rule": "unsafe_text"
+  },
+  {
+    "name": "line break in the label",
+    "set": { "/clips/0/label": "Key\nconclusion" },
+    "at": "/clips/0/label",
+    "rule": "unsafe_text"
+  },
+  {
+    "name": "right-to-left override in the label",
+    "set": { "/clips/0/label": "clip\u202e4pm.exe" },
+    "at": "/clips/0/label",
+    "rule": "unsafe_text"
+  },
+  {
+    "name": "bidirectional isolate in the reason",
+    "set": { "/clips/0/ai/reason": "\u2066reason\u2069" },
+    "at": "/clips/0/ai/reason",
+    "rule": "unsafe_text"
+  }
+]

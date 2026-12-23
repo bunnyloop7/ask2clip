@@ -7,6 +7,7 @@ import {
   checkCoreTree,
   checkDocs,
   checkFiles,
+  checkGeneratedTypes,
   checkPrivateData,
   checkShellUse,
 } from './lib/repo-checks.mjs';
@@ -118,4 +119,13 @@ test('scans tracked and new files of a real Git repository, but not ignored ones
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test.each([
+  ['current', 'test result: ok. 1 passed; 0 failed; 0 ignored', 0],
+  ['out of date', 'test result: FAILED. 0 passed; 1 failed; 0 ignored', 1],
+  ['test was renamed', 'test result: ok. 0 passed; 0 failed; 0 ignored', 1],
+  ['did not build', '', 1],
+])('generated types: %s', (_name, output, problems) => {
+  expect(checkGeneratedTypes(output)).toHaveLength(problems);
 });

@@ -1,0 +1,20 @@
+{
+  "schema": "ask2clip/ai-search-plan",
+  "schema_version": 1,
+  "queries": [
+    {
+      "q": "battery recycling explained",
+      "lang": "en"
+    }
+  ],
+  "terms": [
+    {
+      "t": "recycling rate",
+      "lang": "en"
+    },
+    {
+      "t": "재활용률",
+      "lang": "ko"
+    }
+  ]
+}

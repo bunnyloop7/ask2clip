@@ -1,0 +1,15 @@
+{
+  "schema": "ask2clip/ai-segment-proposal",
+  "schema_version": 1,
+  "proposals": [
+    {
+      "candidate_ref": "c3",
+      "in_ms": 615000,
+      "out_ms": 642500,
+      "label": "Key conclusion",
+      "reason": "Speaker summarizes the main result",
+      "confidence": 0.72,
+      "evidence_at_ms": [616200]
+    }
+  ]
+}

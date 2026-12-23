@@ -72,6 +72,13 @@ export function checkShellUse(files) {
     );
 }
 
+/** Rule 3: takes the output of the Rust test that compares the generated TypeScript file. */
+export function checkGeneratedTypes(output) {
+  return /\b1 passed; 0 failed\b/.test(output)
+    ? []
+    : ['generated TypeScript types are out of date or do not build: npm run gen:types'];
+}
+
 /** Rule 5: `crates/core` never depends on `tauri`. Takes `cargo tree --prefix none` output. */
 export function checkCoreTree(tree) {
   const names = tree.split('\n').map((line) => line.trim().split(' ')[0]);

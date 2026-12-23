@@ -1,1 +1,10 @@
 //! Editing, engine, job and validation logic. Must not depend on `tauri`.
+
+pub mod ai;
+pub mod dto;
+pub mod edl;
+pub mod geometry;
+pub mod schema;
+pub mod source;
+#[cfg(test)]
+mod typescript;

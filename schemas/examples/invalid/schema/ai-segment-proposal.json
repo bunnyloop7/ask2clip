@@ -1,0 +1,102 @@
+[
+  { "name": "no proposals field", "remove": "/proposals", "at": "", "rule": "required" },
+  {
+    "name": "null instead of an empty list",
+    "set": { "/proposals": null },
+    "at": "/proposals",
+    "rule": "type"
+  },
+  {
+    "name": "31 proposals",
+    "repeat": {
+      "/proposals": [
+        [
+          {
+            "candidate_ref": "c1",
+            "in_ms": 0,
+            "out_ms": 500,
+            "label": "",
+            "reason": "",
+            "confidence": 0,
+            "evidence_at_ms": [0]
+          }
+        ],
+        31
+      ]
+    },
+    "at": "/proposals",
+    "rule": "maxItems"
+  },
+  {
+    "name": "URL instead of a candidate",
+    "set": { "/proposals/0/candidate_ref": "https://example.com/" },
+    "at": "/proposals/0/candidate_ref",
+    "rule": "pattern"
+  },
+  {
+    "name": "URL next to the candidate",
+    "set": { "/proposals/0/url": "https://example.com/" },
+    "at": "/proposals/0",
+    "rule": "additionalProperties"
+  },
+  {
+    "name": "candidate 0",
+    "set": { "/proposals/0/candidate_ref": "c0" },
+    "at": "/proposals/0/candidate_ref",
+    "rule": "pattern"
+  },
+  {
+    "name": "negative start",
+    "set": { "/proposals/0/in_ms": -500 },
+    "at": "/proposals/0/in_ms",
+    "rule": "minimum"
+  },
+  {
+    "name": "time as text",
+    "set": { "/proposals/0/out_ms": "10:42" },
+    "at": "/proposals/0/out_ms",
+    "rule": "type"
+  },
+  {
+    "name": "huge number",
+    "set": { "/proposals/0/out_ms": 1e300 },
+    "at": "/proposals/0/out_ms",
+    "rule": "maximum"
+  },
+  {
+    "name": "confidence as a percentage",
+    "set": { "/proposals/0/confidence": 72 },
+    "at": "/proposals/0/confidence",
+    "rule": "maximum"
+  },
+  {
+    "name": "negative confidence",
+    "set": { "/proposals/0/confidence": -0.1 },
+    "at": "/proposals/0/confidence",
+    "rule": "minimum"
+  },
+  {
+    "name": "no evidence",
+    "set": { "/proposals/0/evidence_at_ms": [] },
+    "at": "/proposals/0/evidence_at_ms",
+    "rule": "minItems"
+  },
+  {
+    "name": "six pieces of evidence",
+    "repeat": { "/proposals/0/evidence_at_ms": [[616200], 6] },
+    "at": "/proposals/0/evidence_at_ms",
+    "rule": "maxItems"
+  },
+  {
+    "name": "quoted text as evidence",
+    "set": { "/proposals/0/evidence_at_ms/0": "so the result" },
+    "at": "/proposals/0/evidence_at_ms/0",
+    "rule": "type"
+  },
+  {
+    "name": "confidence is missing",
+    "remove": "/proposals/0/confidence",
+    "at": "/proposals/0",
+    "rule": "required"
+  }
+]

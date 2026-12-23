@@ -14,18 +14,19 @@ ask2clip/
 │   ├── clip-edl.v1.schema.json
 │   ├── ai-search-plan.v1.schema.json
 │   ├── ai-segment-proposal.v1.schema.json
-│   └── examples/                  # valid/, invalid/schema/, invalid/semantic/ (§3.2)
+│   └── examples/                  # valid/, invalid/schema/, invalid/semantic/ (§3.2). Rust와 TS가 함께 쓴다
 ├── packages/core/src/             # 순수 TS 코어 (OS·네트워크 API 없음, Vitest)
 │   ├── edl/                       # EDL 뷰 모델, 시간 연산, 연산(op) 생성기
 │   ├── timeline/                  # 타임라인 좌표·스냅·핸들 계산
 │   ├── shortcuts/                 # 명령 레지스트리, IME 가드
 │   ├── i18n/                      # en / zh / ja / ko 문구
 │   ├── errors/                    # ErrorCode → 4언어 오류 카탈로그
-│   └── generated/                 # ts-rs가 만든 DTO (직접 수정 금지, CI가 최신 여부 검사)
+│   └── generated/                 # ts-rs가 만든 DTO·EDL 타입 (직접 수정 금지, CI가 최신 여부 검사)
 ├── crates/
 │   ├── core/src/                  # Tauri에 의존하지 않는 Rust 라이브러리
 │   │   ├── dto/                   # IPC DTO, ErrorCode (ts-rs 원본)
 │   │   ├── edl/                   # Board EDL 정본 저장소, 검증, 연산 로그
+│   │   ├── schema.rs, geometry.rs # JSON Schema 구조 검사, 출력 크기 계산
 │   │   ├── source/                # URL 정규화, 소스 레지스트리, 자막·챕터, 로컬 탐색
 │   │   ├── engine/                # yt-dlp·FFmpeg 인자 배열 생성기, 진행률 파서, 오류 분류
 │   │   ├── jobs/                  # Job 상태 머신, 임시 폴더, 롤백, 정리기
@@ -63,7 +64,7 @@ ask2clip/
 
 | 영역 | 정본 소유 | 이유 |
 | :--- | :--- | :--- |
-| Clip EDL·AI 출력 스키마 | **JSON Schema (`schemas/`)** | 외부 계약(AI·파일 입출력)의 단일 정본. Rust `serde` 타입과 TS 타입은 같은 픽스처로 양쪽에서 검증한다 |
+| Clip EDL·AI 출력 스키마 | **JSON Schema (`schemas/`)** | 외부 계약(AI·파일 입출력)의 단일 정본. Rust와 TS가 같은 픽스처로 검증한다. EDL의 TS 타입은 Rust `serde` 타입에서 만든다 |
 | Board EDL 문서 상태 + 연산 로그(Undo/Redo) | **Rust (`crates/core/src/edl/`)** | Quick Clip과 Workbench 두 창이 동시에 쓰므로 정본이 하나여야 한다. 리비전 번호로 충돌을 판정한다 |
 | 타임라인 드래그·스크럽·재생 위치·미리보기 재생 | **TS (UI + `packages/core`)** | 60fps 포인터 상호작용. 드래그 중에는 로컬 상태로만 그리고, 놓는 순간 연산 1건으로 Rust에 커밋한다 |
 | 시간 형식·i18n·단축키 레지스트리·IME 가드 | **TS (`packages/core`)** | OS 없이 무창 테스트 가능 |
@@ -307,10 +308,10 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `edl_id`, `source_id`, `clip_id` | `^(edl\|src\|clp)_[A-Za-z0-9]{1,32}$`에서 필드에 맞는 접두어. 문서 안에서 중복 없음. `clips[].source_id`는 `sources`에 있어야 한다 |
 | `rev` | 0 이상의 정수. 저장된 보드의 리비전이며, 불러온 파일의 값은 쓰지 않고 새로 매긴다 |
 | `platform` | `youtube` \| `tiktok` \| `x` \| `threads` (열거형) |
-| `url` | `https`만 허용. 플랫폼별 호스트 허용 목록과 표준 형태 패턴에 맞고 허용 쿼리 파라미터 외의 쿼리를 제거한 정규화 URL이어야 한다. 사용자 정보·프래그먼트 금지 |
+| `url` | `https`만 허용. 플랫폼별 호스트 허용 목록과 표준 형태 패턴에 맞고 허용 쿼리 파라미터 외의 쿼리를 제거한 정규화 URL이어야 한다. 사용자 정보·프래그먼트 금지. 최대 200자. `media_id`는 `^[A-Za-z0-9_-]{1,64}$`이고 `url`과 맞아야 한다(§3.5) |
 | `in_ms`, `out_ms` | 정수. `0 ≤ in_ms < out_ms ≤ duration_ms`, 최소 길이 500ms, 클립 1개 최대 30분(초기값) |
 | `origin` | `ai` \| `user`. AI 구간을 사용자가 조정하면 `user`로 바뀌고 `ai` 근거는 보존한다 |
-| `title`, `label`, `reason` | 최대 300 / 120 / 300자. 제어 문자·양방향(bidi) 제어 문자 제거. 화면에는 일반 텍스트로만 표시 |
+| `title`, `label`, `reason` | 최대 300 / 120 / 300자. 제어 문자(줄바꿈 포함)·양방향(bidi) 제어 문자는 앱이 값을 넣을 때 제거하고, 문서에 들어 있으면 거부한다. 화면에는 일반 텍스트로만 표시 |
 | `confidence` | `0.0 ~ 1.0`. AI의 자체 평가이며 확률로 해석하지 않는다 |
 | `ai.evidence[]` | `kind`는 `transcript` \| `chapter`, `at_ms`는 소스 길이 안의 정수. 최대 5개. 자막 원문은 담지 않는다 |
 | `sequence` | `clips`의 모든 `clip_id`가 정확히 한 번씩 |
@@ -327,7 +328,10 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | 층 | 검사 내용 | 실행 | 픽스처 |
 | --- | --- | --- | --- |
 | 구조 (JSON Schema) | 타입, 열거형, 정규식, 길이·숫자 범위, 추가 필드, `composite`이면 `cut: "precise"` | Rust와 TS가 같은 파일로 검사하고 결과가 같아야 한다 | `invalid/schema/` |
-| 의미 (코드) | `in_ms < out_ms ≤ duration_ms`, 최소·최대 길이, ID 중복·참조, `sequence` 순열, `aspect`와 크기 일치, URL 표준 형태, 근거 시각 범위 | **Rust가 정본.** 문서 전체를 받아들일지는 Rust만 정한다. TS는 드래그 중 표시용 범위 계산만 한다 | `invalid/semantic/` (구조 검사는 통과해야 함) |
+| 의미 (코드) | `in_ms < out_ms ≤ duration_ms`, 최소·최대 길이, ID 중복·참조, `sequence` 순열, `aspect`와 크기 일치, URL 표준 형태, 근거 시각 범위, 금지 문자, 소수점으로 쓴 정수(`500.0`) | **Rust가 정본.** 문서 전체를 받아들일지는 Rust만 정한다. TS는 드래그 중 표시용 범위 계산만 한다 | `invalid/semantic/` (구조 검사는 통과해야 함) |
+
+- 음성 픽스처는 계약마다 파일 하나이고, 항목마다 문서 예시에서 **한 곳만 바꾼 값**(`set`·`repeat`·`remove`)과 걸려야 하는 위치·규칙(`at`·`rule`)을 적는다. Rust는 그 위반 하나만 나오는지까지 확인한다. 오류에는 위치와 규칙 이름만 담고 값은 담지 않는다.
+- 편집한 문서도 저장할 바이트로 바꿔 크기 제한까지 같은 검사를 거친다. 저장한 보드를 다음 실행에서 읽지 못하는 일을 막기 위해서다. 클립이 없는 빈 보드는 유효하다.
 
 - **출력 크기 계산**(Rust 정본, TS와 골든 벡터 공유): 화면비 `AW:AH`와 짧은 변 `S`에서 긴 변은 정수 식 `L = 2 × ((S × max(AW,AH) + min(AW,AH)) / (2 × min(AW,AH)))`(나눗셈은 버림)로 가장 가까운 짝수가 된다. 예: 16:9·480 → 854×480, 4:5·1080 → 1080×1350.
   - `match_first_clip`은 `AW:AH`에 첫 클립의 표시 크기를 쓴다. `L`이 3840을 넘으면(예: 21:9·2160) 긴 변을 3840으로 고정하고 짧은 변을 같은 비율의 가장 가까운 짝수로 줄인다. 그 결과 짧은 변이 144보다 작으면 합본을 거부하고 사유를 보여 준다.
@@ -484,7 +488,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 
 ### 4.4 주요 DTO
 
-정본은 `crates/core/src/dto/`의 Rust 타입이고 TS 타입은 `ts-rs`로 만든다. 아래는 구현 기준이 되는 필드 목록이다. 모든 정수는 JSON 숫자로 주고받는다(`ts-rs`가 `u64`를 `bigint`로 바꾸지 않게 `TS_RS_LARGE_INT=number`를 쓴다. ms·바이트 값은 `2^53` 안이다). 아래에 없는 이름은 이미 정한 목록을 그대로 옮긴 타입이다: `Platform`(§3.2), `JobState`(§2.3), `ErrorCode`·`AppError`(§4.3), `Settings`(§8.2), `LinkId`(도구별 홈페이지·앱 릴리스 페이지의 고정 열거형).
+정본은 `crates/core/src/dto/`의 Rust 타입이고 TS 타입은 `npm run gen:types`가 `ts-rs`로 만들어 `packages/core/src/generated/contracts.ts` 한 파일에 쓴다. 아래는 구현 기준이 되는 필드 목록이다. 모든 정수는 JSON 숫자로 주고받는다(`u64`를 `bigint`가 아닌 `number`로 만든다. ms·바이트 값은 `2^53` 안이다). 아래에 없는 이름은 이미 정한 목록을 그대로 옮긴 타입이다: `Platform`(§3.2), `JobState`(§2.3), `ErrorCode`·`AppError`(§4.3), `Settings`(§8.2), `LinkId`(도구별 홈페이지·앱 릴리스 페이지의 고정 열거형).
 
 ```ts
 interface Bootstrap {
@@ -774,6 +778,7 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
 
 - 위 값이 기본값이다. `autostart`는 온보딩에서 사용자가 확정할 때 바뀐다. `shortcut_global`의 macOS 기본값은 `Ctrl+Option+C`다.
 - `cookies.<플랫폼>`은 파일 경로 문자열 또는 `null`이다. 파일을 지정한 플랫폼에만 "로그인 필요 시 쿠키 사용"이 켜진다. `settings_get`은 경로 대신 파일 이름만 마스킹해 돌려준다.
+- `tools.js_runtime`은 `deno` \| `node`, `ai.mode`는 `off` \| `api`(Mode 1) \| `cli`(Mode 2)다.
 - `ai.provider`는 `anthropic` \| `openai` \| `openai_compatible` \| `gemini` \| `ollama` \| `cli:<이름>`이다(문서 03 §4). API 키는 여기에 저장하지 않는다.
 - 정의에 없는 필드는 `schema_version`이 같으면 무시하고 경고 로그를 남긴다. 값이 규칙에 어긋난 필드는 그 필드만 기본값으로 되돌린다.
 - 파일을 읽지 못하거나 더 새로운 버전이면 `SETTINGS_UNREADABLE`로 알리고 **메모리 기본값으로 동작하되 파일을 덮어쓰지 않는다.** 사용자가 [설정 초기화]를 누르면 원본을 `settings.json.corrupt.<타임스탬프>`로 옮긴 뒤 새로 만든다.

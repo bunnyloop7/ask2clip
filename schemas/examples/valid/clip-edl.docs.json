@@ -1,0 +1,80 @@
+{
+  "schema": "ask2clip/clip-edl",
+  "schema_version": 1,
+  "edl_id": "edl_01JEXAMPLE00000000000001",
+  "rev": 7,
+  "sources": [
+    {
+      "source_id": "src_1",
+      "platform": "youtube",
+      "url": "https://www.youtube.com/watch?v=EXAMPLE0001",
+      "media_id": "EXAMPLE0001",
+      "title": "Example talk",
+      "duration_ms": 3725000,
+      "login_required": false
+    },
+    {
+      "source_id": "src_2",
+      "platform": "tiktok",
+      "url": "https://www.tiktok.com/@example/video/7000000000000000001",
+      "media_id": "7000000000000000001",
+      "title": "Example short",
+      "duration_ms": 42000,
+      "login_required": false
+    }
+  ],
+  "clips": [
+    {
+      "clip_id": "clp_1",
+      "source_id": "src_1",
+      "in_ms": 615000,
+      "out_ms": 642500,
+      "origin": "ai",
+      "label": "Key conclusion",
+      "ai": {
+        "reason": "Speaker summarizes the main result",
+        "confidence": 0.72,
+        "evidence": [
+          {
+            "kind": "transcript",
+            "at_ms": 616200
+          }
+        ]
+      }
+    },
+    {
+      "clip_id": "clp_2",
+      "source_id": "src_2",
+      "in_ms": 3000,
+      "out_ms": 18000,
+      "origin": "user",
+      "label": "",
+      "ai": null
+    }
+  ],
+  "sequence": ["clp_1", "clp_2"],
+  "export": {
+    "mode": "composite",
+    "cut": "precise",
+    "quality": {
+      "max_short_edge": 1080
+    },
+    "composite": {
+      "frame": {
+        "kind": "fixed",
+        "aspect": "9:16",
+        "width": 1080,
+        "height": 1920
+      },
+      "fps": {
+        "kind": "fixed",
+        "num": 30,
+        "den": 1
+      },
+      "fit": "blur_pad",
+      "video_codec": "h264",
+      "audio_codec": "aac",
+      "container": "mp4"
+    }
+  }
+}

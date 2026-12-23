@@ -1,0 +1,15 @@
+{
+  "schema": "ask2clip/clip-edl",
+  "schema_version": 1,
+  "edl_id": "edl_1",
+  "rev": 0,
+  "sources": [],
+  "clips": [],
+  "sequence": [],
+  "export": {
+    "mode": "individual",
+    "cut": "fast",
+    "quality": "original",
+    "composite": null
+  }
+}

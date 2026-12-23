@@ -1,0 +1,290 @@
+[
+  { "name": "a required field is missing", "remove": "/export", "at": "", "rule": "required" },
+  {
+    "name": "unknown top-level field",
+    "set": { "/cookies": "cookies" },
+    "at": "",
+    "rule": "additionalProperties"
+  },
+  {
+    "name": "another contract",
+    "set": { "/schema": "ask2clip/ai-search-plan" },
+    "at": "/schema",
+    "rule": "const"
+  },
+  {
+    "name": "version 0",
+    "set": { "/schema_version": 0 },
+    "at": "/schema_version",
+    "rule": "const"
+  },
+  { "name": "wrong ID prefix", "set": { "/edl_id": "clp_1" }, "at": "/edl_id", "rule": "pattern" },
+  {
+    "name": "line break after the ID",
+    "set": { "/edl_id": "edl_1\n" },
+    "at": "/edl_id",
+    "rule": "pattern"
+  },
+  { "name": "negative revision", "set": { "/rev": -1 }, "at": "/rev", "rule": "minimum" },
+  {
+    "name": "revision above 2^53 - 1",
+    "set": { "/rev": 9007199254740992 },
+    "at": "/rev",
+    "rule": "maximum"
+  },
+  {
+    "name": "ID longer than 32 characters",
+    "set": { "/sources/0/source_id": "src_AAAAAAAAAABBBBBBBBBBCCCCCCCCCCDDD" },
+    "at": "/sources/0/source_id",
+    "rule": "pattern"
+  },
+  {
+    "name": "unknown platform",
+    "set": { "/sources/0/platform": "vimeo" },
+    "at": "/sources/0/platform",
+    "rule": "enum"
+  },
+  {
+    "name": "http URL",
+    "set": { "/sources/0/url": "http://www.youtube.com/watch?v=EXAMPLE0001" },
+    "at": "/sources/0/url",
+    "rule": "pattern"
+  },
+  {
+    "name": "file URL",
+    "set": { "/sources/0/url": "file:///D:/clip.webp" },
+    "at": "/sources/0/url",
+    "rule": "pattern"
+  },
+  {
+    "name": "path in the media ID",
+    "set": { "/sources/0/media_id": "../EXAMPLE" },
+    "at": "/sources/0/media_id",
+    "rule": "pattern"
+  },
+  {
+    "name": "title of 301 characters",
+    "repeat": { "/sources/0/title": ["가", 301] },
+    "at": "/sources/0/title",
+    "rule": "maxLength"
+  },
+  {
+    "name": "fractional duration",
+    "set": { "/sources/0/duration_ms": 3725000.5 },
+    "at": "/sources/0/duration_ms",
+    "rule": "type"
+  },
+  {
+    "name": "duration as text",
+    "set": { "/sources/0/duration_ms": "3725000" },
+    "at": "/sources/0/duration_ms",
+    "rule": "type"
+  },
+  {
+    "name": "boolean as text",
+    "set": { "/sources/0/login_required": "false" },
+    "at": "/sources/0/login_required",
+    "rule": "type"
+  },
+  {
+    "name": "local path on a source",
+    "set": { "/sources/0/local_path": "D:/clip" },
+    "at": "/sources/0",
+    "rule": "additionalProperties"
+  },
+  {
+    "name": "negative start",
+    "set": { "/clips/0/in_ms": -1 },
+    "at": "/clips/0/in_ms",
+    "rule": "minimum"
+  },
+  {
+    "name": "huge exponent",
+    "set": { "/clips/0/out_ms": 1e300 },
+    "at": "/clips/0/out_ms",
+    "rule": "maximum"
+  },
+  {
+    "name": "non-ASCII clip ID",
+    "set": { "/clips/0/clip_id": "clp_하나" },
+    "at": "/clips/0/clip_id",
+    "rule": "pattern"
+  },
+  {
+    "name": "unknown origin",
+    "set": { "/clips/0/origin": "model" },
+    "at": "/clips/0/origin",
+    "rule": "enum"
+  },
+  {
+    "name": "label of 121 characters outside the BMP",
+    "repeat": { "/clips/0/label": ["🎬", 121] },
+    "at": "/clips/0/label",
+    "rule": "maxLength"
+  },
+  {
+    "name": "AI note left out instead of null",
+    "remove": "/clips/1/ai",
+    "at": "/clips/1",
+    "rule": "required"
+  },
+  {
+    "name": "reason of 301 characters",
+    "repeat": { "/clips/0/ai/reason": ["a", 301] },
+    "at": "/clips/0/ai/reason",
+    "rule": "maxLength"
+  },
+  {
+    "name": "confidence above 1",
+    "set": { "/clips/0/ai/confidence": 1.01 },
+    "at": "/clips/0/ai/confidence",
+    "rule": "maximum"
+  },
+  {
+    "name": "six pieces of evidence",
+    "repeat": { "/clips/0/ai/evidence": [[{ "kind": "chapter", "at_ms": 616200 }], 6] },
+    "at": "/clips/0/ai/evidence",
+    "rule": "maxItems"
+  },
+  {
+    "name": "unknown evidence kind",
+    "set": { "/clips/0/ai/evidence/0/kind": "comment" },
+    "at": "/clips/0/ai/evidence/0/kind",
+    "rule": "enum"
+  },
+  {
+    "name": "transcript text in the evidence",
+    "set": { "/clips/0/ai/evidence/0/text": "so the result" },
+    "at": "/clips/0/ai/evidence/0",
+    "rule": "additionalProperties"
+  },
+  {
+    "name": "201 clips",
+    "repeat": {
+      "/clips": [
+        [
+          {
+            "clip_id": "clp_1",
+            "source_id": "src_1",
+            "in_ms": 0,
+            "out_ms": 500,
+            "origin": "user",
+            "label": "",
+            "ai": null
+          }
+        ],
+        201
+      ]
+    },
+    "at": "/clips",
+    "rule": "maxItems"
+  },
+  {
+    "name": "201 entries in the sequence",
+    "repeat": { "/sequence": [["clp_1"], 201] },
+    "at": "/sequence",
+    "rule": "maxItems"
+  },
+  {
+    "name": "index instead of a clip ID",
+    "set": { "/sequence/0": 0 },
+    "at": "/sequence/0",
+    "rule": "type"
+  },
+  {
+    "name": "unknown export mode",
+    "set": { "/export/mode": "both" },
+    "at": "/export/mode",
+    "rule": "enum"
+  },
+  {
+    "name": "composite with the fast cut",
+    "set": { "/export/cut": "fast" },
+    "at": "/export/cut",
+    "rule": "const"
+  },
+  {
+    "name": "composite without its settings",
+    "set": { "/export/composite": null },
+    "at": "/export/composite",
+    "rule": "type"
+  },
+  {
+    "name": "quality outside the list",
+    "set": { "/export/quality/max_short_edge": 1000 },
+    "at": "/export/quality",
+    "rule": "anyOf"
+  },
+  {
+    "name": "unknown quality word",
+    "set": { "/export/quality": "best" },
+    "at": "/export/quality",
+    "rule": "anyOf"
+  },
+  {
+    "name": "output path in the export settings",
+    "set": { "/export/output_dir": "D:/clips" },
+    "at": "/export",
+    "rule": "additionalProperties"
+  },
+  {
+    "name": "odd width",
+    "set": { "/export/composite/frame/width": 1081 },
+    "at": "/export/composite/frame",
+    "rule": "anyOf"
+  },
+  {
+    "name": "side below 144",
+    "set": { "/export/composite/frame/width": 142 },
+    "at": "/export/composite/frame",
+    "rule": "anyOf"
+  },
+  {
+    "name": "side above 3840",
+    "set": { "/export/composite/frame/height": 3842 },
+    "at": "/export/composite/frame",
+    "rule": "anyOf"
+  },
+  {
+    "name": "aspect outside the list",
+    "set": { "/export/composite/frame/aspect": "21:9" },
+    "at": "/export/composite/frame",
+    "rule": "anyOf"
+  },
+  {
+    "name": "first clip's shape with a fixed size",
+    "set": { "/export/composite/frame/kind": "match_first_clip" },
+    "at": "/export/composite/frame",
+    "rule": "anyOf"
+  },
+  {
+    "name": "frame rate outside the list",
+    "set": { "/export/composite/fps/num": 29 },
+    "at": "/export/composite/fps",
+    "rule": "enum"
+  },
+  {
+    "name": "decimal frame rate",
+    "set": { "/export/composite/fps/num": 29.97 },
+    "at": "/export/composite/fps",
+    "rule": "enum"
+  },
+  {
+    "name": "unknown fit",
+    "set": { "/export/composite/fit": "stretch" },
+    "at": "/export/composite/fit",
+    "rule": "enum"
+  },
+  {
+    "name": "unsupported video codec",
+    "set": { "/export/composite/video_codec": "hevc" },
+    "at": "/export/composite/video_codec",
+    "rule": "const"
+  },
+  {
+    "name": "unsupported container",
+    "set": { "/export/composite/container": "mkv" },
+    "at": "/export/composite/container",
+    "rule": "const"
+  }
+]

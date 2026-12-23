@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ask2clip AI segment proposal v1",
+  "description": "label and reason have no length limit here: crates/core cuts them to 80 and 300 characters.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "schema_version", "proposals"],
+  "properties": {
+    "schema": { "const": "ask2clip/ai-segment-proposal" },
+    "schema_version": { "const": 1 },
+    "proposals": {
+      "type": "array",
+      "maxItems": 30,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "candidate_ref",
+          "in_ms",
+          "out_ms",
+          "label",
+          "reason",
+          "confidence",
+          "evidence_at_ms"
+        ],
+        "properties": {
+          "candidate_ref": { "type": "string", "pattern": "^c[1-9][0-9]?$" },
+          "in_ms": { "$ref": "#/$defs/ms" },
+          "out_ms": { "$ref": "#/$defs/ms" },
+          "label": { "type": "string" },
+          "reason": { "type": "string" },
+          "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+          "evidence_at_ms": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 5,
+            "items": { "$ref": "#/$defs/ms" }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "ms": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+  }
+}

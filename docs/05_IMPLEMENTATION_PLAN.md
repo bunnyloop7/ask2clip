@@ -53,10 +53,10 @@
 
 | 의존성 | 버전 | 라이선스 | 용도 | 도입 |
 | --- | --- | --- | --- | --- |
-| `serde`, `serde_json`, `thiserror` | 1.0.230, 1.0.157, 2.0.21 | MIT OR Apache-2.0. 빌드에만 쓰는 하위 의존성 `unicode-ident`는 Unicode-3.0도 함께 걸려 있어 `deny.toml` 예외 등록이 필요함 | 직렬화, 오류 타입 | 0-4 |
+| `serde`, `serde_json`, `thiserror` | 1.0.230, 1.0.157, 2.0.21 | MIT OR Apache-2.0. 빌드에만 쓰는 하위 의존성 `unicode-ident`는 Unicode-3.0도 함께 걸려 있어 `deny.toml`에 예외로 등록함 | 직렬화, 오류 타입 | 0-4 |
 | `ts-rs` | 12.0.1 | MIT | DTO → TS 타입 생성 | 0-4 |
-| `jsonschema` | 0.67.0 | MIT | EDL·AI 출력 스키마 검증 | 0-4 |
-| `ulid`, `sha2` | 3.0.0, 0.11.3 | MIT, MIT OR Apache-2.0 | ID, 지문 | 0-4, 0-8 |
+| `jsonschema` | 0.67.0 | MIT. 하위 의존성 `foldhash`(Zlib)와 `borrow-or-share`(MIT-0)를 `deny.toml`에 예외로 등록함 | EDL·AI 출력 스키마 검증. 기본 기능(원격·파일 스키마 읽기)은 끔 | 0-4 |
+| `ulid`, `sha2` | 3.0.0, 0.11.3 | MIT, MIT OR Apache-2.0 | ID, 지문 | 0-8 |
 | `proptest` (개발) | 도입 시 확인 | MIT OR Apache-2.0 | 속성 기반 테스트 | 0-5 |
 | `tokio` | 1.55.0 | MIT | 비동기 실행, 자식 프로세스 | 0-7 |
 | `process-wrap` | 11.1.0 | Apache-2.0 OR MIT | Job Object·프로세스 그룹. 문서 02 §2.4의 "일시 정지 후 등록"과 이탈 차단을 만족하는지 0-7에서 확인하고, 아니면 `windows`·`rustix`로 직접 구현 | 0-7 |
@@ -89,10 +89,11 @@
 | `npm run check:ts` | 타입 검사, Biome, Vitest |
 | `npm run check:rust` | `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test --workspace` |
 | `npm run check:repo` | `scripts/check-repo.mjs` (§2.4) |
+| `npm run gen:types` | Rust 타입에서 `packages/core/src/generated/contracts.ts`를 다시 만든다. Rust DTO·EDL 타입을 바꾼 뒤 실행 |
 | `npm run media:gen` | FFmpeg로 테스트 미디어를 `target/test-media/`에 생성. 이미 있으면 재사용 (WU 0-6에서 추가) |
 | `npm run spike -- <번호>` | `scripts/spikes/<번호>-*.mjs` 하나 실행. 원시 결과는 `tmp/spikes/`에 저장(Git 제외) |
 
-설정 파일: `tsconfig.base.json`(strict, DOM 타입 없음), `biome.json`(Markdown은 서식 대상에서 제외), `.gitattributes`(모든 OS에서 LF), `.cargo/config.toml`(WU 0-4에서 추가. `TS_RS_EXPORT_DIR`는 `packages/core/src/generated`, `TS_RS_LARGE_INT`는 `number`). ms·바이트 값은 `2^53` 안이라 `number`로 안전하다.
+설정 파일: `tsconfig.base.json`(strict, DOM 타입 없음), `biome.json`(Markdown과 생성된 타입은 서식 대상에서 제외), `.gitattributes`(모든 OS에서 LF).
 
 ### 2.4 저장소 검사 (`check-repo.mjs`)
 
@@ -100,7 +101,7 @@
 
 1. 추적 파일에 비밀값 패턴, 사용자 홈 절대 경로, 쿠키·DB·미디어·로그 확장자가 없다.
 2. Rust·TS·스크립트에 셸 실행(`cmd /c`, `sh -c`, `powershell -Command`, `shell: true`, 문자열형 `exec`)이 없다. 문서 03 §2.3의 `winget` 콘솔 실행만 파일과 줄 단위로 예외를 등록한다.
-3. 생성된 TS 타입이 최신이다(다시 만들어 차이 비교).
+3. 생성된 TS 타입이 최신이다(다시 만들어 차이 비교). 비교는 Rust 테스트 `typescript_is_current`가 하고 파일은 바꾸지 않는다.
 4. 명령 이름이 `build.rs`, `invoke_handler`, `permissions/*.toml`, 문서 02 §4.1 표에서 모두 같다(WU 1-1부터).
 5. `crates/core`의 의존성 트리에 `tauri`가 없다.
 6. 4개 언어 문구 파일의 키가 같다(WU 1-9부터).
