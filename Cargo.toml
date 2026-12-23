@@ -8,3 +8,10 @@ edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/bunnyloop7/ask2clip"
 publish = false
+
+[workspace.dependencies]
+jsonschema = { version = "0.67.0", default-features = false }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+ts-rs = "12.0.1"
