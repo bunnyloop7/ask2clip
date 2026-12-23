@@ -41,7 +41,8 @@ Design documents are written in Korean.
 | [01 · Product Spec](docs/01_PRODUCT_SPEC.md) | Goals, Dual View UX, non-destructive EDL behavior, quality/cut/composite defaults, i18n, IME and shortcut rules |
 | [02 · Architecture & Contracts](docs/02_ARCHITECTURE_AND_CONTRACTS.md) | TS/Rust ownership, process lifecycle, job state machine, Clip EDL JSON v1, IPC contracts, hybrid preview, composite FFmpeg pipeline |
 | [03 · Engine, AI & Security Policy](docs/03_ENGINE_AI_AND_SECURITY_POLICY.md) | Tool Doctor and external binary policy, Mode 0/1/2 backends, AI output validation, cookie and temp-file isolation |
-| [04 · MVP Milestones & Open Questions](docs/04_MVP_MILESTONES_AND_OPEN_QUESTIONS.md) | Feasibility verdicts, Slice 0–3 plan, acceptance criteria, risks, open questions |
+| [04 · MVP Milestones & Open Questions](docs/04_MVP_MILESTONES_AND_OPEN_QUESTIONS.md) | Feasibility verdicts, Slice 0–4 plan, acceptance criteria, risks, open questions |
+| [05 · Implementation Plan](docs/05_IMPLEMENTATION_PLAN.md) | Work units in build order, toolchain and dependencies, spike procedure and go/no-go rules, decision deadlines, progress log |
 
 ### License
 
