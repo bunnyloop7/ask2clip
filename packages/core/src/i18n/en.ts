@@ -88,6 +88,17 @@ export const en = {
   cacheSection: 'Local cache',
   cacheClear: 'Clear cache',
   diagnosticsExport: 'Export diagnostics',
+  aiSection: 'AI backend (optional, OFF by default)',
+  aiModeOff: 'Off (Mode 0 only)',
+  aiModeApi: 'BYOK API / Ollama (Mode 1)',
+  aiProviderLabel: 'Provider',
+  aiModelLabel: 'Model ID',
+  aiKeySave: 'Save key to OS keychain',
+  aiKeyClear: 'Clear key',
+  aiConsentLabel: 'I consent to sending previewed transcript text to this provider',
+  aiPreviewBtn: 'Preview AI request',
+  aiSubmitBtn: 'Approve & send',
+  aiAcceptProposal: 'Accept proposal',
 } as const;
 
 export type MessageKey = keyof typeof en;

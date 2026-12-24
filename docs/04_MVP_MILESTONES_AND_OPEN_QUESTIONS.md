@@ -396,3 +396,13 @@ macOS 27.4 (Apple Silicon arm64), `yt-dlp 2026.12.12`, `deno 2.9.10`, `ffmpeg-fu
 | Slice 1 실플랫폼 정밀 컷 스모크(YouTube·TikTok·X 각 1건, `yt-dlp` + `ask2clip-harness cut --mode precise`) | YouTube 8.04초(317 KB)·TikTok 7.88초(4.73 MB)·X 3.73초(238 KB) 모두 정상 생성, 비영상 X 게시물은 `No video could be found`(`SOURCE_FORMAT_UNAVAILABLE`) 확인 | 실행 통과 |
 | Slice 1·2 전체 저장소 검증(`npm run check`) | `check-repo` 0건(IPC 59개 4-way·4개 언어 i18n·S1 셸 금지·S3 권한·S9 규칙), TS 232건(S12 HTML 싱크 0건·IME 가드·계약·시간/기하), Rust 138건(`board` 200클립 리비전·`transcript` CJK/VTT·`cookies` 도메인 필터·`composite` 캔버스 해석·`net` SSRF·`doctor::plan` 1회용 토큰 포함) 통과 | 실행 통과 |
 | Windows 실기기 전용 항목(WebView2 ③④, UIAutomation 주소창, 30회 팝업 지연, 20건/플랫폼 수동 대조, D33/D34/OQ-8/OQ-12 수동 체감 측정) | macOS 단독 환경에서 실행 불가 | `미검증(환경 제한)` |
+
+### 6.11 2026-12-24 (Slice 3 AI 백엔드·DLP·인젝션 회귀·목 서버 검증)
+
+macOS 27.4 (Apple Silicon arm64), Rust 1.100.1, Node 26.8.2 환경에서 실제 유료 API 호출 없이 자동 검증했다.
+
+| 확인 | 결과 | 상태 |
+| --- | --- | --- |
+| 인젝션·DLP·스키마·근거 회귀 스위트(`crates/core/tests/ai_injection.rs`) | 64건 적대적 케이스(프롬프트 인젝션·가짜 URL·셸 플래그·추가 필드·음수/NaN/거대 수·미전송 구간 근거·양방향/제로폭 제어·DLP 키/라벨/Luhn/IBAN/홈 경로·중복 겹침·빈 기권 `[]`) 100% 통과 | 실행 통과 |
+| Mode 1 제공사 5종 봉투 fail-closed + 로컬 목 HTTP 서버 리다이렉트 차단(`crates/core/src/ai_runtime.rs`) | Anthropic/OpenAI/OpenAI-compatible/Gemini/Ollama 정상·잘림(`AI_TRUNCATED`)·거절·도구 호출·Ollama 문맥 부족(`AI_CONTEXT_TOO_SMALL`) 및 302 리다이렉트 차단 통과 | 실행 통과 |
+| 실제 유료 AI API·Mode 2 실호출 재현율·수용률·KPI(`WU 3-8`) | 문서 05 §5에 따라 사용자 API 키 준비·호출 비용 승인 전까지 중단 | `미검증(사용자 승인 필요)` |

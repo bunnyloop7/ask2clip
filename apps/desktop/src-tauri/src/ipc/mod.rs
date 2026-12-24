@@ -2,13 +2,14 @@ use std::fs;
 use std::process::Command;
 use std::time::Duration;
 
+use ask2clip_core::ai_runtime::{BackendGateStatus, execute_mode1_blocking};
 use ask2clip_core::board::{BoardApplyResult, BoardOp, BoardView, RecoverAction};
 use ask2clip_core::composite::{CompositeClipInput, CompositeExportParams, run_composite_export};
 use ask2clip_core::doctor::plan::{DoctorAction, DoctorPlanPreview, filtered_manager_env};
 use ask2clip_core::dto::{
-    AppError, AppStatus, Bootstrap, Candidate, Cue, Cut, ErrorCode, Hit, JobKind, JobState,
-    JobSummary, JsRuntime, LinkId, Platform, Quality, QuickPrefs, Settings, SourceInfo,
-    StoryboardSprite, ToolId, ToolReport,
+    AiPreview, AiRequestKind, AiResult, AppError, AppStatus, Bootstrap, Candidate, Cue, Cut,
+    ErrorCode, Hit, JobKind, JobState, JobSummary, JsRuntime, LinkId, Platform, Quality,
+    QuickPrefs, Settings, SourceInfo, StoryboardSprite, ToolId, ToolReport,
 };
 use ask2clip_core::edl::ExportMode;
 use ask2clip_core::engine::failure::{Private, ytdlp_error};
@@ -124,15 +125,6 @@ pub fn check_window_allowed(window_label: &str, scope: WindowScope) -> Result<()
             detail_redacted: "command is not allowed for this window".into(),
         })
     }
-}
-
-fn not_implemented_yet(window: &WebviewWindow, scope: WindowScope) -> Result<Value, AppError> {
-    check_window_allowed(window.label(), scope)?;
-    Err(AppError {
-        code: ErrorCode::InternalStateError,
-        retryable: false,
-        detail_redacted: "command is not implemented in this slice".into(),
-    })
 }
 
 #[tauri::command]
@@ -1490,6 +1482,13 @@ pub fn export_board(
                 let job_id_bg = job_id.clone();
                 let individual_params: Vec<QuickExportParams> =
                     clip_inputs.into_iter().map(|(q, _)| q).collect();
+                let param_map: std::collections::HashMap<u32, QuickExportParams> =
+                    individual_params
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, p)| (idx as u32, p.clone()))
+                        .collect();
+                state.store_batch_item_params(job_id.clone(), param_map);
                 std::thread::spawn(move || {
                     let summary = engine.execute_registered(&job_id_bg, None, |ctx, item| {
                         run_quick_export(ctx, &cache, &individual_params[item.index as usize])
@@ -1554,6 +1553,7 @@ pub fn export_board(
 
 #[tauri::command]
 pub fn job_retry_failed(
+    app: AppHandle,
     window: WebviewWindow,
     state: State<'_, AppState>,
     idempotency_key: String,
@@ -1561,8 +1561,40 @@ pub fn job_retry_failed(
 ) -> Result<Value, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
     let engine = state.job_engine();
+    let cache = state.cache();
+    let mut stored_params = state
+        .get_batch_item_params(&job_id)
+        .ok_or_else(|| AppError {
+            code: ErrorCode::InternalStateError,
+            retryable: false,
+            detail_redacted: "original batch job parameters unavailable for retry".into(),
+        })?;
+    for params in stored_params.values_mut() {
+        params.cookie_file = state.platform_cookie_path(params.source.platform);
+    }
     let req = engine.build_retry_failed_request(&job_id, Some(idempotency_key))?;
-    let (new_id, _) = engine.register(&req)?;
+    let (new_id, is_new) = engine.register(&req)?;
+    if is_new {
+        state.store_batch_item_params(new_id.clone(), stored_params.clone());
+        let new_id_bg = new_id.clone();
+        std::thread::spawn(move || {
+            let summary = engine.execute_registered(&new_id_bg, None, |ctx, item| {
+                let params = stored_params.get(&item.index).ok_or_else(|| AppError {
+                    code: ErrorCode::InternalStateError,
+                    retryable: false,
+                    detail_redacted: "missing retry item parameters".into(),
+                })?;
+                run_quick_export(ctx, &cache, params)
+            });
+            if let Some(first_item) = summary.items.iter().find(|i| i.output_name.is_some())
+                && let Some(out_name) = first_item.output_name.as_deref()
+                && let Some(params) = stored_params.get(&first_item.index)
+                && let Some(app_state) = app.try_state::<AppState>()
+            {
+                app_state.register_job_output(new_id_bg, params.output_dir.join(out_name));
+            }
+        });
+    }
     Ok(serde_json::json!({ "job_id": new_id, "parent_job_id": job_id }))
 }
 
@@ -1663,25 +1695,187 @@ pub fn cookies_clear(
     state.clear_cookie_file(platform)
 }
 
-macro_rules! stub_command {
-    ($name:ident, $scope:expr) => {
-        #[tauri::command]
-        pub fn $name(window: WebviewWindow) -> Result<Value, AppError> {
-            not_implemented_yet(&window, $scope)
-        }
-    };
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiScopeArg {
+    pub source_keys: Vec<String>,
 }
 
-stub_command!(ai_get_gate_status, WindowScope::Common);
-stub_command!(ai_diagnose_backend, WindowScope::WorkbenchOnly);
-stub_command!(ai_set_consent, WindowScope::WorkbenchOnly);
-stub_command!(ai_preview_request, WindowScope::Common);
-stub_command!(ai_submit, WindowScope::Common);
-stub_command!(ai_get_result, WindowScope::Common);
-stub_command!(ai_cancel, WindowScope::Common);
-stub_command!(secrets_has_key, WindowScope::WorkbenchOnly);
-stub_command!(secrets_set_key, WindowScope::WorkbenchOnly);
-stub_command!(secrets_clear_key, WindowScope::WorkbenchOnly);
+#[tauri::command]
+pub fn secrets_has_key(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<bool, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.secrets_has_key(&provider)
+}
+
+#[tauri::command]
+pub fn secrets_set_key(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    provider: String,
+    key: String,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.secrets_set_key(&provider, &key)
+}
+
+#[tauri::command]
+pub fn secrets_clear_key(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.secrets_clear_key(&provider)
+}
+
+#[tauri::command]
+pub fn ai_get_gate_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<BackendGateStatus>, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    Ok(state.ai_gate_status())
+}
+
+#[tauri::command]
+pub fn ai_diagnose_backend(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    backend: String,
+    live_probe: bool,
+) -> Result<BackendGateStatus, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.ai_diagnose_backend(&backend, live_probe)
+}
+
+#[tauri::command]
+pub fn ai_set_consent(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    backend: String,
+    policy_version: u32,
+    granted: bool,
+) -> Result<Vec<BackendGateStatus>, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.ai_set_consent(&backend, policy_version, granted)
+}
+
+#[tauri::command]
+pub fn ai_preview_request(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    kind: AiRequestKind,
+    intent: String,
+    scope: Option<AiScopeArg>,
+    exclude_inspected: Option<bool>,
+) -> Result<AiPreview, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.require_onboarding()?;
+    if kind == AiRequestKind::SearchPlan && window.label() != "workbench" {
+        return Err(AppError {
+            code: ErrorCode::WindowNotAllowed,
+            retryable: false,
+            detail_redacted: "search_plan is only allowed in workbench window".into(),
+        });
+    }
+    let keys = scope.map(|s| s.source_keys).unwrap_or_default();
+    if window.label() == "quick" && keys.len() > 1 {
+        return Err(AppError {
+            code: ErrorCode::WindowNotAllowed,
+            retryable: false,
+            detail_redacted: "quick window only supports single-source AI requests".into(),
+        });
+    }
+    state.ai_create_preview(kind, &intent, &keys, exclude_inspected.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn ai_submit(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    preview_id: String,
+) -> Result<String, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.require_onboarding()?;
+    let (pending, api_key) = state.ai_take_for_submit(&preview_id)?;
+    let rand_id = ask2clip_core::preview::generate_media_token()?;
+    let request_id = format!("aireq_{rand_id}");
+    let cancel = state.register_request(request_id.clone());
+    let req_id_bg = request_id.clone();
+
+    let _ = app.emit(
+        "ai://state",
+        serde_json::json!({ "request_id": req_id_bg, "state": "running" }),
+    );
+    std::thread::spawn(move || {
+        let outcome = execute_mode1_blocking(&pending, api_key.as_deref(), req_id_bg.clone());
+        let cancelled = cancel.is_cancelled();
+        if let Some(app_state) = app.try_state::<AppState>() {
+            app_state.finish_request(&req_id_bg);
+            match outcome {
+                Ok(result) if !cancelled => {
+                    let dropped = result.dropped_count;
+                    let mut by_source = std::collections::HashMap::new();
+                    for (cref, ctx) in &pending.candidate_contexts {
+                        if let Some(w) = pending.assembled.sent_windows.get(cref) {
+                            by_source.insert(ctx.source_key.clone(), w.clone());
+                        }
+                    }
+                    app_state.ai_store_result(result, by_source);
+                    let _ = app.emit(
+                        "ai://state",
+                        serde_json::json!({
+                            "request_id": req_id_bg,
+                            "state": "completed",
+                            "dropped_count": dropped,
+                        }),
+                    );
+                }
+                _ => {
+                    let _ = app.emit(
+                        "ai://state",
+                        serde_json::json!({
+                            "request_id": req_id_bg,
+                            "state": if cancelled { "cancelled" } else { "failed" },
+                            "outcome_uncertain": cancelled,
+                        }),
+                    );
+                }
+            }
+        }
+    });
+    Ok(request_id)
+}
+
+#[tauri::command]
+pub fn ai_get_result(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<AiResult, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.ai_get_result(&request_id).ok_or_else(|| AppError {
+        code: ErrorCode::InternalStateError,
+        retryable: false,
+        detail_redacted: "AI result not found for request_id".into(),
+    })
+}
+
+#[tauri::command]
+pub fn ai_cancel(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.cancel_request(&request_id);
+    Ok(())
+}
 
 pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![

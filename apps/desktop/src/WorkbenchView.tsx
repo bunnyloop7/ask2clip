@@ -1,4 +1,6 @@
 import {
+  type AiPreview,
+  type AiResult,
   type AppError,
   type Bootstrap,
   type Candidate,
@@ -76,6 +78,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [cueAnchor, setCueAnchor] = useState<number | null>(null);
   const [localTerm, setLocalTerm] = useState('');
   const [hits, setHits] = useState<Hit[]>([]);
+  const [aiIntent, setAiIntent] = useState('');
+  const [aiPreview, setAiPreview] = useState<AiPreview | null>(null);
+  const [aiResult, setAiResult] = useState<AiResult | null>(null);
+  const [aiKeyDraft, setAiKeyDraft] = useState('');
+  const [aiModelDraft, setAiModelDraft] = useState('');
   const [cacheUsage, setCacheUsage] = useState<CacheUsageView | null>(null);
   const [acceptedUse, setAcceptedUse] = useState(bootstrap.onboarding_done);
   const [autostartChoice, setAutostartChoice] = useState(true);
@@ -136,10 +143,18 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     const unlistenEdl = listen<{ rev: number }>('edl://changed', () => {
       void loadBoard();
     });
+    const unlistenAi = listen<{ request_id: string; state: string }>('ai://state', (event) => {
+      if (event.payload.state === 'completed') {
+        void invoke<AiResult>('ai_get_result', { requestId: event.payload.request_id })
+          .then((res) => setAiResult(res))
+          .catch(() => {});
+      }
+    });
     return () => {
       void unlistenRoute.then((fn) => fn());
       void unlistenDoctor.then((fn) => fn());
       void unlistenEdl.then((fn) => fn());
+      void unlistenAi.then((fn) => fn());
     };
   }, [loadBoard, loadSettings, runDoctor]);
 
@@ -331,6 +346,89 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   {t.transcriptSearch}
                 </button>
               </div>
+              <div className="row">
+                <input
+                  className="grow"
+                  value={aiIntent}
+                  onChange={(event) => setAiIntent(event.target.value)}
+                  placeholder={t.aiPreviewBtn}
+                />
+                <button
+                  type="button"
+                  disabled={!aiIntent.trim()}
+                  onClick={async () => {
+                    try {
+                      const prev = await invoke<AiPreview>('ai_preview_request', {
+                        kind: 'segment_proposal',
+                        intent: aiIntent.trim(),
+                        scope: { source_keys: [selectedSource.source_key] },
+                        excludeInspected: false,
+                      });
+                      setAiPreview(prev);
+                      setErrorCode(null);
+                    } catch (err: unknown) {
+                      setErrorCode(parseErrorCode(err));
+                    }
+                  }}
+                >
+                  {t.aiPreviewBtn}
+                </button>
+              </div>
+              {aiPreview && (
+                <div className="card">
+                  <div className="row wrap">
+                    <span className="badge">
+                      {aiPreview.destination.provider}/{aiPreview.destination.model}
+                    </span>
+                    <span className="muted">~{aiPreview.est_tokens} tok</span>
+                    {aiPreview.redaction_count > 0 && (
+                      <span className="badge">redacted: {aiPreview.redaction_count}</span>
+                    )}
+                  </div>
+                  <pre className="muted">{aiPreview.payload_preview.slice(0, 600)}</pre>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await invoke<string>('ai_submit', { previewId: aiPreview.preview_id });
+                        setAiPreview(null);
+                        setErrorCode(null);
+                      } catch (err: unknown) {
+                        setErrorCode(parseErrorCode(err));
+                      }
+                    }}
+                  >
+                    {t.aiSubmitBtn}
+                  </button>
+                </div>
+              )}
+              {aiResult?.proposals && aiResult.proposals.length > 0 && (
+                <div className="tool-list">
+                  {aiResult.proposals.map((prop) => (
+                    <div key={prop.proposal_id} className="tool-row">
+                      <span className="badge">
+                        {formatTime(prop.in_ms)} - {formatTime(prop.out_ms)}
+                      </span>
+                      <strong className="ellipsis">{prop.label}</strong>
+                      <span className="muted ellipsis">{prop.reason}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void applyBoardOps([
+                            {
+                              op: 'accept_proposal',
+                              request_id: aiResult.request_id,
+                              items: [{ proposal_id: prop.proposal_id, user_range: null }],
+                            },
+                          ])
+                        }
+                      >
+                        {t.aiAcceptProposal}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
               {hits.length > 0 && (
                 <div className="tool-list">
                   {hits.slice(0, 8).map((hit) => (
@@ -706,6 +804,106 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
             />
             <span>{t.remoteComponentsLabel}</span>
           </label>
+
+          <div className="card">
+            <strong>{t.aiSection}</strong>
+            <div className="row wrap">
+              <select
+                value={settings?.ai.mode ?? 'off'}
+                onChange={(event) => {
+                  if (!settings) return;
+                  void updateSettings({
+                    ai: { ...settings.ai, mode: event.target.value },
+                  });
+                }}
+              >
+                <option value="off">{t.aiModeOff}</option>
+                <option value="api">{t.aiModeApi}</option>
+              </select>
+              <label className="row">
+                <span>{t.aiProviderLabel}</span>
+                <select
+                  value={settings?.ai.provider ?? 'anthropic'}
+                  onChange={(event) => {
+                    if (!settings) return;
+                    void updateSettings({
+                      ai: { ...settings.ai, provider: event.target.value },
+                    });
+                  }}
+                >
+                  <option value="anthropic">Anthropic</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="gemini">Gemini</option>
+                  <option value="ollama">Ollama (Local)</option>
+                  <option value="openai_compatible">OpenAI-compatible</option>
+                </select>
+              </label>
+              <label className="row">
+                <span>{t.aiModelLabel}</span>
+                <input
+                  value={aiModelDraft || settings?.ai.model || ''}
+                  onChange={(event) => setAiModelDraft(event.target.value)}
+                  onBlur={() => {
+                    if (!settings || !aiModelDraft.trim()) return;
+                    void updateSettings({
+                      ai: { ...settings.ai, model: aiModelDraft.trim() },
+                    });
+                  }}
+                />
+              </label>
+            </div>
+            <div className="row wrap">
+              <input
+                type="password"
+                value={aiKeyDraft}
+                onChange={(event) => setAiKeyDraft(event.target.value)}
+                placeholder="API key"
+              />
+              <button
+                type="button"
+                disabled={!aiKeyDraft.trim()}
+                onClick={async () => {
+                  try {
+                    const provider = settings?.ai.provider ?? 'anthropic';
+                    await invoke('secrets_set_key', { provider, key: aiKeyDraft.trim() });
+                    setAiKeyDraft('');
+                    setErrorCode(null);
+                  } catch (err: unknown) {
+                    setErrorCode(parseErrorCode(err));
+                  }
+                }}
+              >
+                {t.aiKeySave}
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const provider = settings?.ai.provider ?? 'anthropic';
+                  await invoke('secrets_clear_key', { provider });
+                }}
+              >
+                {t.aiKeyClear}
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const provider = settings?.ai.provider ?? 'anthropic';
+                    await invoke('ai_set_consent', {
+                      backend: provider,
+                      policyVersion: 1,
+                      granted: true,
+                    });
+                    setErrorCode(null);
+                  } catch (err: unknown) {
+                    setErrorCode(parseErrorCode(err));
+                  }
+                }}
+              >
+                {t.aiConsentLabel}
+              </button>
+            </div>
+          </div>
 
           <div className="card">
             <strong>{t.cookiesSection}</strong>

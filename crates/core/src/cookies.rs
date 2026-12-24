@@ -208,11 +208,18 @@ mod tests {
     #[test]
     fn filters_cookies_strictly_to_allowed_platform_domains_and_stages_job_copy() {
         let mixed = "# Netscape HTTP Cookie File\n\
+            #HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1800000000\tHSID\tkeep_httponly\n\
             .youtube.com\tTRUE\t/\tTRUE\t1800000000\tSID\tkeep\n\
-            .evil-youtube.com\tTRUE\t/\tTRUE\t1800000000\tSID\tdrop\n\
-            .example.com\tTRUE\t/\tTRUE\t1800000000\tOTHER\tdrop\n";
+            .evilyoutube.com\tTRUE\t/\tTRUE\t1800000000\tSID\tdrop1\n\
+            .youtube.com.evil.com\tTRUE\t/\tTRUE\t1800000000\tSID\tdrop2\n\
+            .evil-youtube.com\tTRUE\t/\tTRUE\t1800000000\tSID\tdrop3\n\
+            .example.com\tTRUE\t/\tTRUE\t1800000000\tOTHER\tdrop4\n";
         let filtered = filter_netscape_cookies(mixed, Platform::Youtube).unwrap();
+        assert!(filtered.contains("#HttpOnly_.youtube.com"));
+        assert!(filtered.contains("keep_httponly"));
         assert!(filtered.contains(".youtube.com"));
+        assert!(!filtered.contains("evilyoutube.com"));
+        assert!(!filtered.contains("youtube.com.evil.com"));
         assert!(!filtered.contains("evil-youtube.com"));
         assert!(!filtered.contains("example.com"));
 

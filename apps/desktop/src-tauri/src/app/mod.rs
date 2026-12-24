@@ -7,8 +7,18 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ask2clip_core::ai_dlp::{
+    CONSENT_POLICY_VERSION, CandidateInput, assemble_search_plan_prompt,
+    assemble_segment_proposal_prompt,
+};
+use ask2clip_core::ai_runtime::{
+    AdapterSupport, AiRuntimeStore, BackendGateStatus, ConnectionStatus, ConsentRecord, KeyVault,
+    OsKeychainVault, PendingAiPreview, key_digest_prefix, validate_provider_endpoint,
+};
+use ask2clip_core::ai_validate::CandidateValidationContext;
 use ask2clip_core::board::{
     BoardApplyResult, BoardManager, BoardOp, BoardView, RecoverAction, ResolvedSourceInput,
+    VerifiedProposalInput,
 };
 use ask2clip_core::cookies::{
     cookie_copy_path, install_isolated_cookie_file, remove_isolated_cookie_file,
@@ -18,13 +28,14 @@ use ask2clip_core::doctor::plan::{
 };
 use ask2clip_core::doctor::{Doctor, ScanReport, SearchEnv};
 use ask2clip_core::dto::{
-    AiMode, AiSettings, AppError, AppStatus, Bootstrap, CacheLimits, CookieFiles, Cue,
-    DetectSettings, ErrorCode, FeatureId, FeatureState, JobKind, JobState, JobSummary, JsRuntime,
-    LinkId, Locale, Os, Platform, QuickPrefs, Settings, ToolId, ToolReport, ToolState, ToolStatus,
+    AiMode, AiPreview, AiRequestKind, AiResult, AiSettings, AppError, AppStatus, Bootstrap,
+    CacheLimits, CookieFiles, Cue, DetectSettings, ErrorCode, FeatureId, FeatureState, JobKind,
+    JobState, JobSummary, JsRuntime, LinkId, Locale, Os, Platform, QuickPrefs, Settings, ToolId,
+    ToolReport, ToolState, ToolStatus,
 };
 use ask2clip_core::edl::ClipEdl;
 use ask2clip_core::jobs::{JobEngine, JobEvent, is_terminal};
-use ask2clip_core::media_pipeline::{SourceDescriptor, ToolRuntime};
+use ask2clip_core::media_pipeline::{QuickExportParams, SourceDescriptor, ToolRuntime};
 use ask2clip_core::preview::{CodecSupport, MediaEntry, MediaTokenStore, generate_media_token};
 use ask2clip_core::process::CancelToken;
 use ask2clip_core::source::{ProbedSource, SourceRegistry};
@@ -103,17 +114,20 @@ struct AppInner {
     quick_drafts: HashMap<String, QuickDraftEntry>,
     last_scan: Option<ScanReport>,
     job_outputs: HashMap<String, PathBuf>,
+    batch_item_params: HashMap<String, HashMap<u32, QuickExportParams>>,
     active_requests: HashMap<String, CancelToken>,
     doctor_plans: DoctorPlanStore,
     board: BoardManager,
     transcripts: HashMap<(String, String), Vec<Cue>>,
     logs: LogRing,
+    ai: AiRuntimeStore,
 }
 
 pub struct AppState {
     inner: Mutex<AppInner>,
     job_engine: JobEngine,
     cache: CacheStore,
+    vault: OsKeychainVault,
 }
 
 impl AppState {
@@ -131,6 +145,7 @@ impl AppState {
         let _ = job_engine.startup_cleanup();
         let cache = CacheStore::new(paths.clone());
         let board = BoardManager::load(&paths);
+        let ai = AiRuntimeStore::load(&paths);
         let session_id = generate_media_token().unwrap_or_else(|_| "0".repeat(32));
         Self {
             inner: Mutex::new(AppInner {
@@ -149,14 +164,17 @@ impl AppState {
                 quick_drafts: HashMap::new(),
                 last_scan: None,
                 job_outputs: HashMap::new(),
+                batch_item_params: HashMap::new(),
                 active_requests: HashMap::new(),
                 doctor_plans: DoctorPlanStore::default(),
                 board,
                 transcripts: HashMap::new(),
                 logs,
+                ai,
             }),
             job_engine,
             cache,
+            vault: OsKeychainVault,
         }
     }
 
@@ -252,6 +270,14 @@ impl AppState {
 
     pub fn register_job_output(&self, job_id: String, path: PathBuf) {
         self.lock().job_outputs.insert(job_id, path);
+    }
+
+    pub fn store_batch_item_params(&self, job_id: String, params: HashMap<u32, QuickExportParams>) {
+        self.lock().batch_item_params.insert(job_id, params);
+    }
+
+    pub fn get_batch_item_params(&self, job_id: &str) -> Option<HashMap<u32, QuickExportParams>> {
+        self.lock().batch_item_params.get(job_id).cloned()
     }
 
     pub fn cancel_job(&self, job_id: &str) -> bool {
@@ -505,6 +531,41 @@ impl AppState {
                 })
             })
             .collect();
+        let proposal_pools: HashMap<String, Vec<VerifiedProposalInput>> = ops
+            .iter()
+            .filter_map(|op| match op {
+                BoardOp::AcceptProposal { request_id, .. } => Some(request_id.clone()),
+                _ => None,
+            })
+            .filter_map(|req_id| {
+                let result = inner.ai.get_result(&req_id)?;
+                let props = result.proposals?;
+                let mut verified = Vec::new();
+                for p in props {
+                    if let Some(probed) = inner.sources.get_fresh(&p.source_key) {
+                        verified.push(VerifiedProposalInput {
+                            proposal_id: p.proposal_id,
+                            source: ResolvedSourceInput {
+                                source_key: p.source_key.clone(),
+                                platform: probed.info.platform,
+                                url: probed.info.url.clone(),
+                                media_id: probed.info.media_id.clone(),
+                                title: probed.info.title.clone(),
+                                duration_ms: probed.info.duration_ms,
+                                login_required: probed.info.login_required,
+                            },
+                            in_ms: p.in_ms,
+                            out_ms: p.out_ms,
+                            label: p.label,
+                            reason: p.reason,
+                            confidence: p.confidence,
+                            evidence: p.evidence.into_iter().map(|e| (e.kind, e.at_ms)).collect(),
+                        });
+                    }
+                }
+                Some((req_id, verified))
+            })
+            .collect();
         inner.board.apply_ops(
             base_rev,
             ops,
@@ -515,11 +576,11 @@ impl AppState {
                     detail_redacted: "source must be probed before adding to board".into(),
                 })
             },
-            |_| {
-                Err(AppError {
+            |req_id| {
+                proposal_pools.get(req_id).cloned().ok_or_else(|| AppError {
                     code: ErrorCode::AiProposalStale,
                     retryable: false,
-                    detail_redacted: "AI proposal store not active".into(),
+                    detail_redacted: "referenced AI proposal batch not found or stale".into(),
                 })
             },
         )
@@ -667,6 +728,316 @@ impl AppState {
             retryable: false,
             detail_redacted: "failed to format diagnostics report".into(),
         })
+    }
+
+    pub fn secret_account(&self, provider: &str) -> String {
+        format!("provider:{provider}")
+    }
+
+    pub fn secrets_has_key(&self, provider: &str) -> Result<bool, AppError> {
+        Ok(self
+            .vault
+            .get_secret(&self.secret_account(provider))?
+            .is_some())
+    }
+
+    pub fn secrets_set_key(&self, provider: &str, key: &str) -> Result<(), AppError> {
+        if key.trim().is_empty() {
+            return Err(AppError {
+                code: ErrorCode::RangeInvalid,
+                retryable: false,
+                detail_redacted: "API key cannot be empty".into(),
+            });
+        }
+        self.vault
+            .set_secret(&self.secret_account(provider), key.trim())
+    }
+
+    pub fn secrets_clear_key(&self, provider: &str) -> Result<(), AppError> {
+        self.vault.delete_secret(&self.secret_account(provider))
+    }
+
+    pub fn secrets_get_key(&self, provider: &str) -> Result<Option<String>, AppError> {
+        self.vault.get_secret(&self.secret_account(provider))
+    }
+
+    pub fn ai_gate_status(&self) -> Vec<BackendGateStatus> {
+        let settings = self.settings_snapshot();
+        let active_provider = settings.ai.provider.as_deref().unwrap_or("");
+        let digest = if active_provider.is_empty() || active_provider == "ollama" {
+            None
+        } else {
+            self.secrets_get_key(active_provider)
+                .ok()
+                .flatten()
+                .map(|k| key_digest_prefix(&k))
+        };
+        self.lock().ai.gate_status(&settings.ai, digest.as_deref())
+    }
+
+    pub fn ai_diagnose_backend(
+        &self,
+        backend: &str,
+        live_probe: bool,
+    ) -> Result<BackendGateStatus, AppError> {
+        if live_probe {
+            return Err(AppError {
+                code: ErrorCode::AiConsentRequired,
+                retryable: false,
+                detail_redacted: "live probe requires explicit paid-quota user approval".into(),
+            });
+        }
+        if backend.starts_with("cli:") {
+            return Ok(BackendGateStatus {
+                backend: backend.to_owned(),
+                adapter_support: AdapterSupport::Unsupported,
+                connection_status: ConnectionStatus::Unconfigured,
+                user_consent: false,
+                key_present: false,
+            });
+        }
+        let settings = self.settings_snapshot();
+        let endpoint = validate_provider_endpoint(backend, settings.ai.base_url.as_deref())?;
+        let key_opt = if backend == "ollama" {
+            None
+        } else {
+            self.secrets_get_key(backend)?
+        };
+        let digest = key_opt.as_deref().map(key_digest_prefix);
+        let model = settings.ai.model.as_deref().unwrap_or("");
+        let ready = !model.is_empty() && (backend == "ollama" || key_opt.is_some());
+        let consent = self.lock().ai.has_valid_consent(
+            backend,
+            backend,
+            model,
+            endpoint.as_str(),
+            digest.as_deref(),
+        );
+        Ok(BackendGateStatus {
+            backend: backend.to_owned(),
+            adapter_support: AdapterSupport::Supported,
+            connection_status: if ready {
+                ConnectionStatus::Ready
+            } else {
+                ConnectionStatus::Unconfigured
+            },
+            user_consent: consent,
+            key_present: key_opt.is_some(),
+        })
+    }
+
+    pub fn ai_set_consent(
+        &self,
+        backend: &str,
+        policy_version: u32,
+        granted: bool,
+    ) -> Result<Vec<BackendGateStatus>, AppError> {
+        if policy_version != CONSENT_POLICY_VERSION {
+            return Err(AppError {
+                code: ErrorCode::AiConsentRequired,
+                retryable: false,
+                detail_redacted: "consent policy version mismatch".into(),
+            });
+        }
+        let settings = self.settings_snapshot();
+        let model = settings.ai.model.clone().unwrap_or_default();
+        let endpoint =
+            validate_provider_endpoint(backend, settings.ai.base_url.as_deref())?.to_string();
+        let digest = if backend == "ollama" {
+            None
+        } else {
+            self.secrets_get_key(backend)?
+                .as_deref()
+                .map(key_digest_prefix)
+        };
+        self.lock().ai.set_consent(ConsentRecord {
+            backend: backend.to_owned(),
+            provider: backend.to_owned(),
+            model,
+            endpoint,
+            key_digest_prefix: digest,
+            policy_version,
+            granted,
+        })?;
+        Ok(self.ai_gate_status())
+    }
+
+    pub fn ai_create_preview(
+        &self,
+        kind: AiRequestKind,
+        intent: &str,
+        source_keys: &[String],
+        exclude_inspected: bool,
+    ) -> Result<AiPreview, AppError> {
+        let settings = self.settings_snapshot();
+        if settings.ai.mode == AiMode::Off {
+            return Err(AppError {
+                code: ErrorCode::AiGateLocked,
+                retryable: false,
+                detail_redacted: "AI mode is currently OFF".into(),
+            });
+        }
+        let provider = settings.ai.provider.clone().ok_or_else(|| AppError {
+            code: ErrorCode::AiGateLocked,
+            retryable: false,
+            detail_redacted: "no AI provider configured".into(),
+        })?;
+        let model = settings
+            .ai
+            .model
+            .clone()
+            .filter(|m| !m.is_empty())
+            .ok_or_else(|| AppError {
+                code: ErrorCode::AiGateLocked,
+                retryable: false,
+                detail_redacted: "no AI model configured".into(),
+            })?;
+        let endpoint = validate_provider_endpoint(&provider, settings.ai.base_url.as_deref())?;
+        let digest = if provider == "ollama" {
+            None
+        } else {
+            self.secrets_get_key(&provider)?
+                .as_deref()
+                .map(key_digest_prefix)
+        };
+
+        let mut inner = self.lock();
+        let (assembled, contexts) = match kind {
+            AiRequestKind::SearchPlan => (assemble_search_plan_prompt(intent)?, HashMap::new()),
+            AiRequestKind::SegmentProposal => {
+                if source_keys.is_empty() || source_keys.len() > 10 {
+                    return Err(AppError {
+                        code: ErrorCode::RangeInvalid,
+                        retryable: false,
+                        detail_redacted: "segment proposal requires 1 to 10 sources".into(),
+                    });
+                }
+                let mut candidates = Vec::new();
+                for (i, key) in source_keys.iter().enumerate() {
+                    let probed = inner.sources.get_fresh(key).ok_or_else(|| AppError {
+                        code: ErrorCode::SourceNotProbed,
+                        retryable: true,
+                        detail_redacted: "source must be probed before AI analysis".into(),
+                    })?;
+                    let cues = inner
+                        .transcripts
+                        .iter()
+                        .find(|((k, _), _)| k == key)
+                        .map(|(_, v)| v.clone())
+                        .ok_or_else(|| AppError {
+                            code: ErrorCode::TranscriptUnavailable,
+                            retryable: true,
+                            detail_redacted: "transcript must be fetched before AI analysis".into(),
+                        })?;
+                    let lang = probed
+                        .info
+                        .subtitles
+                        .first()
+                        .map(|s| s.lang.clone())
+                        .unwrap_or_else(|| "en".into());
+                    candidates.push(CandidateInput {
+                        candidate_ref: format!("c{}", i + 1),
+                        source_key: key.clone(),
+                        duration_ms: probed.info.duration_ms,
+                        title: probed.info.title.clone(),
+                        lang,
+                        chapters: probed.info.chapters.clone(),
+                        cues,
+                    });
+                }
+                let assembled = assemble_segment_proposal_prompt(
+                    intent,
+                    &candidates,
+                    settings.ai.token_budget,
+                    inner.ai.inspected_ranges(),
+                    exclude_inspected,
+                )?;
+                let mut ctx_map = HashMap::new();
+                for c in candidates {
+                    let wins = assembled
+                        .sent_windows
+                        .get(&c.candidate_ref)
+                        .cloned()
+                        .unwrap_or_default();
+                    ctx_map.insert(
+                        c.candidate_ref,
+                        CandidateValidationContext {
+                            source_key: c.source_key,
+                            duration_ms: c.duration_ms,
+                            sent_windows: wins,
+                            chapters: c.chapters,
+                            cues: c.cues,
+                        },
+                    );
+                }
+                (assembled, ctx_map)
+            }
+        };
+        Ok(inner
+            .ai
+            .register_preview(kind, provider, model, endpoint, digest, assembled, contexts))
+    }
+
+    pub fn ai_take_for_submit(
+        &self,
+        preview_id: &str,
+    ) -> Result<(PendingAiPreview, Option<String>), AppError> {
+        let settings = self.settings_snapshot();
+        if settings.ai.mode == AiMode::Off {
+            return Err(AppError {
+                code: ErrorCode::AiGateLocked,
+                retryable: false,
+                detail_redacted: "AI mode is OFF".into(),
+            });
+        }
+        let provider = settings.ai.provider.clone().ok_or_else(|| AppError {
+            code: ErrorCode::AiGateLocked,
+            retryable: false,
+            detail_redacted: "no AI provider configured".into(),
+        })?;
+        let model = settings.ai.model.clone().unwrap_or_default();
+        let endpoint =
+            validate_provider_endpoint(&provider, settings.ai.base_url.as_deref())?.to_string();
+        let api_key = if provider == "ollama" {
+            None
+        } else {
+            let k = self.secrets_get_key(&provider)?.ok_or_else(|| AppError {
+                code: ErrorCode::AiGateLocked,
+                retryable: false,
+                detail_redacted: "API key missing from OS keychain".into(),
+            })?;
+            Some(k)
+        };
+        let digest = api_key.as_deref().map(key_digest_prefix);
+
+        let mut inner = self.lock();
+        if !inner
+            .ai
+            .has_valid_consent(&provider, &provider, &model, &endpoint, digest.as_deref())
+        {
+            return Err(AppError {
+                code: ErrorCode::AiConsentRequired,
+                retryable: false,
+                detail_redacted: "explicit AI transmission consent is required".into(),
+            });
+        }
+        let pending =
+            inner
+                .ai
+                .take_preview(preview_id, &provider, &model, &endpoint, digest.as_deref())?;
+        Ok((pending, api_key))
+    }
+
+    pub fn ai_store_result(
+        &self,
+        result: AiResult,
+        sent_windows: HashMap<String, Vec<(u64, u64)>>,
+    ) {
+        self.lock().ai.store_result(result, sent_windows);
+    }
+
+    pub fn ai_get_result(&self, request_id: &str) -> Option<AiResult> {
+        self.lock().ai.get_result(request_id)
     }
 
     pub fn register_request(&self, request_id: String) -> CancelToken {

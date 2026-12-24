@@ -1,9 +1,9 @@
-use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 use ask2clip_core::preview::{
     MAX_RANGE_CHUNK_BYTES, MediaTokenStore, parse_range_header, validate_media_request,
 };
+use ask2clip_core::storage::safe_fs::open_file_no_follow;
 use tauri::http::{Request, Response, StatusCode, header};
 
 const ALLOWED_ORIGINS: &[&str] = &[
@@ -38,7 +38,7 @@ pub fn handle_media_request(
         return empty_response(403);
     };
 
-    let Ok(mut file) = File::open(&entry.path) else {
+    let Ok(mut file) = open_file_no_follow(&entry.path) else {
         return empty_response(404);
     };
     let Ok(meta) = file.metadata() else {
