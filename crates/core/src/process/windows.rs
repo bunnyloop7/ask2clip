@@ -1,16 +1,25 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::{ChildExt, CommandExt};
+use std::path::Path;
 use std::process::{Child, Command};
+use std::time::Duration;
 
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{FILETIME, HANDLE};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
     QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 };
-use windows::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread};
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, GetProcessTimes, ResumeThread,
+};
+
+use crate::process::{GroupCleanup, ProcessRecord};
+use crate::storage::format_utc_micros;
+
+const WINDOWS_TO_UNIX_100NS: u64 = 116_444_736_000_000_000;
 
 #[derive(Debug)]
 pub struct Tree(OwnedHandle);
@@ -26,6 +35,37 @@ impl Tree {
             return Err(error);
         }
         Ok((child, tree))
+    }
+
+    pub fn record(&self, child: &Child, program: &Path) -> Option<ProcessRecord> {
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        unsafe {
+            GetProcessTimes(
+                HANDLE(child.as_raw_handle()),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        }
+        .ok()?;
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        let unix_100ns = ticks.checked_sub(WINDOWS_TO_UNIX_100NS)?;
+        let secs = unix_100ns / 10_000_000;
+        let micros = ((unix_100ns % 10_000_000) / 10) as u32;
+        let exe = program
+            .canonicalize()
+            .unwrap_or_else(|_| program.to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        Some(ProcessRecord {
+            group_id: child.id(),
+            started_at: format_utc_micros(secs, micros),
+            exe,
+        })
     }
 
     fn new() -> io::Result<Self> {
@@ -78,4 +118,17 @@ impl Tree {
         };
         query.is_ok() && counts.ActiveProcesses == 0
     }
+}
+
+pub fn inspect_process(_pid: u32) -> Option<ProcessRecord> {
+    None
+}
+
+pub fn terminate_verified_group(
+    _record: &ProcessRecord,
+    _grace: Duration,
+    _end_limit: Duration,
+    _poll: Duration,
+) -> GroupCleanup {
+    GroupCleanup::NotApplicable
 }

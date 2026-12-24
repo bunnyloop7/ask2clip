@@ -60,8 +60,8 @@
 | `proptest` (개발) | 1.12.0 | MIT OR Apache-2.0 | 속성 기반 테스트. 기본 기능(별도 프로세스 실행 등)은 끔 | 0-5 |
 | `tokio` | 1.55.0 | MIT | 비동기 실행. 자식 프로세스는 표준 라이브러리와 스레드로 다루므로 0-7에서는 쓰지 않음 | 1-4 |
 | `windows` / `rustix` | 0.101.0 / 1.1.7 | MIT OR Apache-2.0 / Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | OS API(Job Object / 프로세스 그룹). 각각 Windows·macOS에서만 씀 | 0-7 |
-| `fs4` | 1.1.1 | MIT OR Apache-2.0 | 파일 잠금 | 0-8 |
-| `tracing` | 도입 시 확인 | MIT | 로그(마스킹 필터 필수) | 0-8 |
+| `fs4` | 1.1.1 | MIT OR Apache-2.0 | 디스크 여유 공간 확인(`available_space`). 파일 잠금은 Rust 표준 라이브러리 `File::try_lock`을 씀 | 0-8 |
+| `tracing` | 0.1.45 | MIT | 로그(기본 기능 끄고 `std`만 사용, 마스킹 링 버퍼 구독자 연결) | 0-8 |
 | `tauri`, `tauri-build` | 2.13.1, 2.8.1 | Apache-2.0 OR MIT | 앱 셸 | 0-3(시험), 1-1 |
 | `tauri-plugin-*`: `global-shortcut` 2.4.1, `single-instance` 2.5.5, `autostart` 2.7.0, `dialog` 2.9.0, `notification` 2.8.1, `opener` 2.7.3 | 왼쪽 | Apache-2.0 OR MIT | Rust에서만 호출. WebView 권한은 주지 않음 | 1-1, 1-2, 1-6 |
 | `url` | 도입 시 확인 | MIT OR Apache-2.0 | URL 해석 | 1-3 |
@@ -229,7 +229,7 @@
 | 시점 | 결정 | 정하지 않으면 멈추는 것 |
 | --- | --- | --- |
 | WU 0-2 전 | 개발 PC에 `yt-dlp`·Deno 설치 승인 (2026-12-23 승인, 설치 완료) | 0-2, 0-10. 다른 Slice 0 작업은 계속(0-6은 추정 형식으로 만들고 ⑪ 뒤에 확정) |
-| WU 0-3 전 | OQ-13 (Mac 사용 가능 여부) | macOS 실측만. Windows는 계속 |
+| WU 0-3 전 | OQ-13 (Mac 사용 가능 여부, 2026-12-24 (a)로 결정: 사용할 수 있는 Mac에서 수동 확인) | macOS 실측만. Windows는 계속 |
 | WU 1-1 전 | OQ-2 (배포 범위), OQ-14 (번들 식별자) | Slice 1 전체 |
 | Slice 1~3 | OQ-3~OQ-12 | 없음. 추천안으로 진행 |
 | WU 3-7, 3-8 전 | AI 제공사 키 준비와 시험 호출 비용 승인 | 실제 호출 측정만. 목 서버 개발은 계속 |

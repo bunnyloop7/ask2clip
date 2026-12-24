@@ -10,13 +10,15 @@ mod tree;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::dto::{AppError, ErrorCode};
 use tree::Tree;
@@ -26,6 +28,51 @@ pub use output::{LOG_LIMIT, RESULT_LIMIT};
 const POLL: Duration = Duration::from_millis(10);
 const GRACE: Duration = Duration::from_secs(2);
 const END_LIMIT: Duration = Duration::from_secs(5);
+const STALL_SAMPLE: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessRecord {
+    pub group_id: u32,
+    pub started_at: String,
+    pub exe: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupCleanup {
+    Terminated,
+    NotRunning,
+    SkippedMismatch,
+    NotApplicable,
+    KillFailed,
+}
+
+pub struct StallMonitor {
+    pub timeout: Duration,
+    pub probe_interval: Duration,
+    pub activity_probe: Option<Box<dyn FnMut() -> u64 + Send>>,
+}
+
+impl StallMonitor {
+    pub fn new(timeout: Duration) -> Self {
+        Self {
+            timeout,
+            probe_interval: STALL_SAMPLE,
+            activity_probe: None,
+        }
+    }
+
+    pub fn with_probe(
+        timeout: Duration,
+        probe_interval: Duration,
+        probe: impl FnMut() -> u64 + Send + 'static,
+    ) -> Self {
+        Self {
+            timeout,
+            probe_interval,
+            activity_probe: Some(Box::new(probe)),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken(Arc<AtomicBool>);
@@ -51,6 +98,7 @@ pub struct Finished {
 pub struct Running {
     child: Child,
     tree: Tree,
+    program: PathBuf,
     was_ended: bool,
 }
 
@@ -83,8 +131,13 @@ impl Running {
         Ok(Self {
             child,
             tree,
+            program: program.to_path_buf(),
             was_ended: false,
         })
+    }
+
+    pub fn record(&self) -> Option<ProcessRecord> {
+        self.tree.record(&self.child, &self.program)
     }
 
     pub fn wait_for_output(
@@ -92,7 +145,7 @@ impl Running {
         cancel: &CancelToken,
         timeout: Option<Duration>,
     ) -> Result<Finished, AppError> {
-        self.wait(cancel, timeout, output::read_whole)
+        self.wait(cancel, timeout, None, output::read_whole)
     }
 
     pub fn wait_with_lines(
@@ -101,19 +154,55 @@ impl Running {
         timeout: Option<Duration>,
         on_line: impl FnMut(&str) + Send + 'static,
     ) -> Result<Finished, AppError> {
-        self.wait(cancel, timeout, move |stdout| {
+        self.wait(cancel, timeout, None, move |stdout| {
             output::for_each_line(stdout, on_line)?;
             Ok(Vec::new())
         })
     }
 
+    pub fn wait_with_monitor(
+        self,
+        cancel: &CancelToken,
+        timeout: Option<Duration>,
+        stall: Option<StallMonitor>,
+        mut on_line: impl FnMut(&str) + Send + 'static,
+    ) -> Result<Finished, AppError> {
+        let activity = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&activity);
+        self.wait_inner(cancel, timeout, stall, Some(activity), move |stdout| {
+            output::for_each_line(stdout, move |line| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                on_line(line);
+            })?;
+            Ok(Vec::new())
+        })
+    }
+
     fn wait(
+        self,
+        cancel: &CancelToken,
+        timeout: Option<Duration>,
+        stall: Option<StallMonitor>,
+        read: impl FnOnce(ChildStdout) -> io::Result<Vec<u8>> + Send + 'static,
+    ) -> Result<Finished, AppError> {
+        self.wait_inner(cancel, timeout, stall, None, read)
+    }
+
+    fn wait_inner(
         mut self,
         cancel: &CancelToken,
         timeout: Option<Duration>,
+        mut stall: Option<StallMonitor>,
+        line_activity: Option<Arc<AtomicU64>>,
         read: impl FnOnce(ChildStdout) -> io::Result<Vec<u8>> + Send + 'static,
     ) -> Result<Finished, AppError> {
         let began = Instant::now();
+        let mut last_progress = began;
+        let mut last_lines = 0u64;
+        let mut last_probe_at = began;
+        let mut last_probe_value = stall
+            .as_mut()
+            .and_then(|monitor| monitor.activity_probe.as_mut().map(|probe| probe()));
         let outputs = self
             .child
             .stdout
@@ -135,6 +224,28 @@ impl Running {
             }
             if timeout.is_some_and(|timeout| began.elapsed() >= timeout) {
                 break Err(failure(ErrorCode::RequestTimedOut, "out of time"));
+            }
+            if let Some(monitor) = stall.as_mut() {
+                if let Some(counter) = &line_activity {
+                    let seen = counter.load(Ordering::Relaxed);
+                    if seen != last_lines {
+                        last_lines = seen;
+                        last_progress = Instant::now();
+                    }
+                }
+                if let Some(probe) = monitor.activity_probe.as_mut()
+                    && last_probe_at.elapsed() >= monitor.probe_interval
+                {
+                    last_probe_at = Instant::now();
+                    let value = probe();
+                    if last_probe_value != Some(value) {
+                        last_probe_value = Some(value);
+                        last_progress = Instant::now();
+                    }
+                }
+                if last_progress.elapsed() >= monitor.timeout {
+                    break Err(failure(ErrorCode::JobStalled, "no progress"));
+                }
             }
             output = output.or_else(|| outputs.try_recv().ok());
             if let Some(Err(error)) = &output {
@@ -192,6 +303,14 @@ impl Drop for Running {
     }
 }
 
+pub fn terminate_verified_group(record: &ProcessRecord) -> GroupCleanup {
+    tree::terminate_verified_group(record, GRACE, END_LIMIT, POLL)
+}
+
+pub fn inspect_process(pid: u32) -> Option<ProcessRecord> {
+    tree::inspect_process(pid)
+}
+
 fn check_program(program: &Path) -> Result<(), AppError> {
     if !program.is_absolute() {
         return Err(failure(ErrorCode::ToolNotFound, "not an absolute path"));
@@ -235,7 +354,7 @@ fn invalid_output(error: &io::Error) -> AppError {
 fn failure(code: ErrorCode, detail: impl Into<String>) -> AppError {
     AppError {
         code,
-        retryable: matches!(code, ErrorCode::RequestTimedOut),
+        retryable: matches!(code, ErrorCode::RequestTimedOut | ErrorCode::JobStalled),
         detail_redacted: detail.into(),
     }
 }

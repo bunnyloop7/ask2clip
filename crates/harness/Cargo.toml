@@ -8,3 +8,4 @@ publish.workspace = true
 
 [dependencies]
 ask2clip-core = { path = "../core" }
+serde_json.workspace = true

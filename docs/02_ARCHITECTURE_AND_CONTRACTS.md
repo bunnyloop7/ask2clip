@@ -158,7 +158,7 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
 
 | 단계 | 내용 |
 | --- | --- |
-| `PREPARING` | `job_id`(ULID) 발급, 소유자 전용 임시 폴더 `jobs/<job_id>/` 생성, `.owner.lock`을 OS 커널 배타·비차단 잠금(Windows `LockFileEx`, macOS `flock`)으로 열어 Job이 끝날 때까지 유지, 실행 설정 스냅샷 기록, 예상 크기의 2.5배 여유 공간 확인(크기를 모르면 고정 하한 2 GB를 초기값으로 쓰고 진행 중 다시 확인) |
+| `PREPARING` | `job_id`(ULID) 발급, 소유자 전용 임시 폴더 `jobs/<job_id>/` 생성, `.owner.lock`을 OS 커널 배타·비차단 잠금(Windows `LockFileEx`, macOS `flock`)으로 열어 Job이 끝날 때까지 유지, 실행 설정 스냅샷 기록, 작업 폴더와 출력 대상 볼륨의 예상 크기 2.5배 여유 공간 확인(크기를 모르면 고정 하한 2 GB를 초기값으로 쓰고 진행 중 다시 확인) |
 | `FETCHING` | `yt-dlp` 실행. 진행률·속도·ETA를 이벤트로 보낸다 |
 | `PROCESSING` | FFmpeg 컷·정규화 |
 | `CONCATENATING` | 합본일 때만 |
@@ -204,7 +204,7 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
 
 - **Windows**: 프로세스를 일시 정지 상태로 만든 뒤 `Job Object`(`KILL_ON_JOB_CLOSE`, `BREAKAWAY_OK` 미설정으로 자식 이탈 차단)에 넣고 재개한다. `yt-dlp`가 띄우는 FFmpeg·JS 런타임까지 같은 Job에 묶인다. 핸들 상속은 표준 입출력에 필요한 것만 허용한다. Rust 표준 라이브러리로 연 핸들과 Job Object 핸들은 상속되지 않는다. 다른 라이브러리가 상속 가능으로 연 핸들은 막지 못한다(핸들 목록을 지정하는 기능이 Rust 안정판에 아직 없다). 취소하면 유예 없이 Job 전체를 끝낸다.
 - **macOS**: 새 프로세스 그룹으로 실행한다. 취소 시 `SIGTERM`(그룹) → 2초 유예 → `SIGKILL`(그룹) → 회수 확인 순서로 처리한다.
-- **앱이 비정상 종료된 경우**: Windows는 Job Object 핸들이 닫히면서 자식이 함께 끝난다. macOS에는 같은 기능이 없어 자식이 남을 수 있다. Job 저널(§2.3)에 프로세스 그룹 ID·시작 시각·실행 파일 경로를 기록해 두고, 다음 시작 때 세 값이 모두 일치하는 프로세스만 종료한다. 하나라도 다르면 종료하지 않고 기록만 한다.
+- **앱이 비정상 종료된 경우**: Windows는 Job Object 핸들이 닫히면서 자식이 함께 끝난다. macOS에는 같은 기능이 없어 자식이 남을 수 있다. Job 저널(§2.3)에 프로세스 그룹 ID·시작 시각(마이크로초 포함 UTC RFC 3339)·실행 파일 경로를 기록해 두고, 다음 시작 때 세 값이 모두 일치하는 프로세스만 종료한다. 리더가 먼저 종료돼 그룹 구성원만 남은 경우에는 구성원 전부가 `ppid == 1`, 시작 시각 ≥ 기록, 동일 실행 파일 경로를 만족할 때만 종료한다. 하나라도 다르면 종료하지 않고 기록만 한다.
 - Windows에서는 콘솔 창이 뜨지 않게 `CREATE_NO_WINDOW`로 실행한다.
 - 도구가 스스로 끝나도 그 자식이 남아 있으면 같은 방법으로 끝낸다. 제한 시간을 넘으면 `REQUEST_TIMED_OUT`, 취소하면 `REQUEST_CANCELLED`로 실패하며, Job에서는 이를 `JOB_CANCELLED`로 바꾼다.
 - 종료 확인은 강제 종료 뒤 5초(초기값)까지 기다린다. Windows는 Job Object의 활성 프로세스가 0개, macOS는 프로세스 그룹이 없어진 것을 기준으로 한다. 확인하지 못하면 `PROCESS_KILL_FAILED`로 독립 보고한다. 그룹을 벗어난 macOS 자식이 출력 파이프를 계속 잡고 있을 때도 같다. 그룹을 벗어나면서 출력까지 닫은 자식은 알아낼 수 없다.
