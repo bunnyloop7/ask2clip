@@ -2,6 +2,8 @@
 
 [English](#english) · [中文](#中文) · [日本語](#日本語) · [한국어](#한국어)
 
+[![Buy me a coffee](https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/bunnyloop)
+
 > Cut the moment you need from an online video with one hotkey — or ask in plain language, review the full source, fine-tune, and combine clips into one export.
 
 > [!IMPORTANT]
