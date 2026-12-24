@@ -101,4 +101,10 @@ export const ja: MessageCatalog = {
   aiPreviewBtn: '送信プレビュー',
   aiSubmitBtn: '承認して送信',
   aiAcceptProposal: '提案を採用',
+  navAbout: '情報',
+  aboutLicense: 'ライセンス: Apache-2.0（外部ツールは同梱されていません）',
+  aboutNotices: 'サードパーティライセンス',
+  aboutReleases: 'GitHub リリース',
+  aboutUnsignedNotice:
+    '未署名の候補ビルドです。コード署名を有効にするまでは macOS Gatekeeper や Windows SmartScreen の警告が表示される場合があります。',
 };

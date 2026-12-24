@@ -406,3 +406,17 @@ macOS 27.4 (Apple Silicon arm64), Rust 1.100.1, Node 26.8.2 환경에서 실제 
 | 인젝션·DLP·스키마·근거 회귀 스위트(`crates/core/tests/ai_injection.rs`) | 64건 적대적 케이스(프롬프트 인젝션·가짜 URL·셸 플래그·추가 필드·음수/NaN/거대 수·미전송 구간 근거·양방향/제로폭 제어·DLP 키/라벨/Luhn/IBAN/홈 경로·중복 겹침·빈 기권 `[]`) 100% 통과 | 실행 통과 |
 | Mode 1 제공사 5종 봉투 fail-closed + 로컬 목 HTTP 서버 리다이렉트 차단(`crates/core/src/ai_runtime.rs`) | Anthropic/OpenAI/OpenAI-compatible/Gemini/Ollama 정상·잘림(`AI_TRUNCATED`)·거절·도구 호출·Ollama 문맥 부족(`AI_CONTEXT_TOO_SMALL`) 및 302 리다이렉트 차단 통과 | 실행 통과 |
 | 실제 유료 AI API·Mode 2 실호출 재현율·수용률·KPI(`WU 3-8`) | 문서 05 §5에 따라 사용자 API 키 준비·호출 비용 승인 전까지 중단 | `미검증(사용자 승인 필요)` |
+
+### 6.12 2026-12-24 (WU 3-8 결정론적 재현율 · Slice 4 후보 빌드·고지·보안 S1~S12 점검)
+
+macOS 27.4 (Apple Silicon arm64), Rust 1.100.1, Node 26.8.2 환경에서 실행했다.
+
+| 확인 | 결과 | 상태 |
+| --- | --- | --- |
+| D16 70/30 토큰 예산 사전 필터 재현율(`crates/core/tests/ai_recall_kpi.rs`) | 영어·한국어·일본어·중국어 및 키워드 미일치 말미 구간 5/5 (100%) 전송 창 포함 확인 | 실행 통과 |
+| 실제 유료 AI API·Mode 2 실호출 수용률(`WU 3-8`) | 로컬 환경에 등록된 제공사 API 키 및 Ollama 서버 없음 | `미검증(환경 제한: API 키 미설정)` |
+| `WU 4-1` macOS 후보 빌드(`ask2clip.app`·`.dmg`) 및 `scripts/check-bundle.mjs` | `ask2clip.app` 22.38 MiB·`ask2clip_0.1.0_aarch64.dmg` 6.79 MiB 생성(51.7초), 외부 도구(`yt-dlp`·`ffmpeg`·`ffprobe`·`deno`·`node`) 및 `ask2clip-harness` 번들 포함 **0건**(6개 항목 검사) | 실행 통과 |
+| `WU 4-2` 제3자 고지(`scripts/gen-notices.mjs`) | `THIRD_PARTY_NOTICES.md` 및 `apps/desktop/src/notices.generated.ts` 생성(Rust 526건·npm 런타임 6건, MPL-2.0 5건 원천 링크 명시), 앱 [정보] 탭 연결 | 실행 통과 |
+| `WU 4-3` 코드 서명(`OQ-15`) | 인증서 미보유로 v0.1.0 미서명 후보 빌드 + macOS Gatekeeper / Windows SmartScreen 안내 문구를 4개 언어 `README.md` 및 앱 [정보] 탭에 반영 | 완료(미서명 결정) |
+| `WU 4-4` 보안 불변식 S1~S12 자동 점검 | S1(`check-repo` 셸 실행 0건), S2(64건 AI 인젝션 스위트), S3(Capability 권한 0건·SSRF·`a2cmedia` `O_NOFOLLOW`/`no-store`), S4(`doctor_plan` 1회용·네이티브 대화상자), S5(`yt-dlp` 고정 인자 스냅샷), S6(쿠키 도메인 필터·`#HttpOnly_`·Job 사본), S7(OS 키체인·DLP·리다이렉트 차단·`localhost` 핀), S8(취소 50회·강제 종료 10회), S9(EDL 스키마), S10(클립보드 비공개 마커), S11(CSPRNG 1회용 `preview_id`·페이로드 해시), S12(`ui-security` HTML 싱크 0건) | 실행 통과 |
+| Windows NSIS 설치·업데이트·삭제 및 실기기 WebView2/UIA 수동 검증 | macOS 단독 환경에서 실행 불가 | `미검증(환경 제한)` |

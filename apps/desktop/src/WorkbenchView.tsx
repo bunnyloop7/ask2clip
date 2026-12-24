@@ -23,8 +23,9 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useState } from 'react';
+import { THIRD_PARTY_NOTICES } from './notices.generated';
 
-type WorkbenchTab = 'board' | 'onboarding' | 'settings' | 'doctor';
+type WorkbenchTab = 'board' | 'onboarding' | 'settings' | 'doctor' | 'about';
 
 interface DoctorPlanPreview {
   plan_id: string;
@@ -213,6 +214,13 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
             onClick={() => setTab('doctor')}
           >
             {t.navDoctor}
+          </button>
+          <button
+            type="button"
+            aria-current={tab === 'about' ? 'page' : undefined}
+            onClick={() => setTab('about')}
+          >
+            {t.navAbout}
           </button>
         </nav>
       </header>
@@ -1073,6 +1081,36 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               </div>
             </div>
           )}
+        </section>
+      )}
+      {tab === 'about' && (
+        <section className="card">
+          <div className="header-row">
+            <h2>
+              {t.appName} v{bootstrap.app_version}
+            </h2>
+            <button
+              type="button"
+              onClick={() => void invoke('app_open_link', { linkId: 'app_releases' })}
+            >
+              {t.aboutReleases}
+            </button>
+          </div>
+          <p>{t.aboutLicense}</p>
+          <p className="muted">{t.aboutUnsignedNotice}</p>
+          <h3>
+            {t.aboutNotices} ({THIRD_PARTY_NOTICES.length})
+          </h3>
+          <div className="tool-list">
+            {THIRD_PARTY_NOTICES.map((item) => (
+              <div key={`${item.ecosystem}-${item.name}-${item.version}`} className="tool-row">
+                <strong>{item.name}</strong>
+                <span>{item.version}</span>
+                <span className="badge">{item.license}</span>
+                <span className="muted">{item.ecosystem}</span>
+              </div>
+            ))}
+          </div>
         </section>
       )}
     </main>

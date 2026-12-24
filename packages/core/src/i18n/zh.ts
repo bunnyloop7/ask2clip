@@ -101,4 +101,10 @@ export const zh: MessageCatalog = {
   aiPreviewBtn: '预览发送内容',
   aiSubmitBtn: '确认并发送',
   aiAcceptProposal: '采纳建议',
+  navAbout: '关于',
+  aboutLicense: '许可证：Apache-2.0（不随应用打包外部工具）',
+  aboutNotices: '第三方开源声明',
+  aboutReleases: 'GitHub 发布页',
+  aboutUnsignedNotice:
+    '此为未签名候选版本，在启用代码签名之前，macOS Gatekeeper 或 Windows SmartScreen 可能会显示安全提示。',
 };

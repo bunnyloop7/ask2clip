@@ -101,4 +101,10 @@ export const ko: MessageCatalog = {
   aiPreviewBtn: '전송 미리보기',
   aiSubmitBtn: '승인 후 전송',
   aiAcceptProposal: '제안 수락',
+  navAbout: '정보',
+  aboutLicense: '라이선스: Apache-2.0 (외부 도구는 앱에 포함되지 않습니다)',
+  aboutNotices: '제3자 오픈소스 고지',
+  aboutReleases: 'GitHub 릴리스 페이지',
+  aboutUnsignedNotice:
+    '미서명 후보 빌드입니다. 코드 서명 전에는 macOS Gatekeeper 또는 Windows SmartScreen 경고가 표시될 수 있습니다.',
 };

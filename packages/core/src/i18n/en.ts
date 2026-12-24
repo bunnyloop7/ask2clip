@@ -99,6 +99,12 @@ export const en = {
   aiPreviewBtn: 'Preview AI request',
   aiSubmitBtn: 'Approve & send',
   aiAcceptProposal: 'Accept proposal',
+  navAbout: 'About',
+  aboutLicense: 'License: Apache-2.0 (external tools are not bundled)',
+  aboutNotices: 'Third-party notices',
+  aboutReleases: 'GitHub Releases',
+  aboutUnsignedNotice:
+    'Unsigned candidate build: macOS Gatekeeper or Windows SmartScreen may display a warning until code signing is enabled.',
 } as const;
 
 export type MessageKey = keyof typeof en;
