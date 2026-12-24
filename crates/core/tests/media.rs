@@ -1,0 +1,576 @@
+//! Runs the generated arguments with the real FFmpeg and checks the results as docs/02 §6.3 asks.
+//! The videos come from `npm run media:gen`. Without them or without FFmpeg the tests fail.
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use ask2clip_core::dto::ErrorCode;
+use ask2clip_core::edl::Fit;
+use ask2clip_core::engine::Args;
+use ask2clip_core::engine::failure::{Private, Stage, ffmpeg_error};
+use ask2clip_core::engine::ffmpeg::{self, Canvas, ClipLength, Color, Encoder, Source};
+use ask2clip_core::engine::ffprobe::{self, MediaInfo, StreamKind, VideoStream};
+use ask2clip_core::engine::progress::{EncodeProgress, Encoded};
+use ask2clip_core::geometry::display_ratio;
+use ask2clip_core::process::{CancelToken, Finished, Running};
+use ask2clip_core::time::{FrameRate, PreciseCut, precise_cut};
+
+const X264: Encoder = Encoder::Libx264;
+const SECOND: i64 = 1_000_000;
+
+fn find(tool: &str) -> PathBuf {
+    let folders = env::var_os("PATH").unwrap();
+    let mut files = env::split_paths(&folders).map(|folder| folder.join(tool));
+    let file = files.find_map(|file| {
+        let file = file.with_extension(env::consts::EXE_EXTENSION);
+        file.is_file().then_some(file)
+    });
+    file.unwrap_or_else(|| panic!("{tool} is not installed"))
+}
+
+fn start(tool: &str, args: Args) -> Finished {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let running = Running::start(&find(tool), args, folder).unwrap();
+    let finished = running.wait_for_output(&CancelToken::default(), None);
+    finished.unwrap()
+}
+
+fn run(tool: &str, args: Args) -> Vec<u8> {
+    let output = start(tool, args.clone());
+    let errors = &output.log;
+    assert!(output.status.success(), "{args:?}\n{errors}");
+    assert_eq!(errors, "", "{args:?}");
+    output.stdout
+}
+
+/// Returns the last progress block.
+fn ffmpeg_run(args: Args) -> Encoded {
+    let output = String::from_utf8(run("ffmpeg", args)).unwrap();
+    let mut progress = EncodeProgress::default();
+    let last = output.lines().filter_map(|line| progress.line(line)).last();
+    let last = last.expect("a progress block");
+    assert!(last.is_last && last.total_size > 0, "{last:?}");
+    last
+}
+
+/// An empty folder for the results of one test.
+fn job(name: &str) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+/// A file and everything that a cut needs to know about it.
+struct Media {
+    file: PathBuf,
+    info: MediaInfo,
+    /// On the clock of the file, in the order in which the frames are shown.
+    ticks: Vec<i64>,
+    /// The same in microseconds, rounded down.
+    times: Vec<i64>,
+    /// Brightness in the middle of every frame. It differs by at least 7 between neighbours.
+    levels: Vec<u8>,
+}
+
+impl Media {
+    fn test(name: &str) -> Self {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-media");
+        let is_ready = folder.join("recipe.txt").exists();
+        assert!(is_ready, "run `npm run media:gen` first");
+        Self::open(folder.join(name))
+    }
+
+    fn open(file: PathBuf) -> Self {
+        let info = ffprobe::read_info(&run("ffprobe", ffprobe::info(&file))).unwrap();
+        let base = info.video[0].time_base;
+        let frames = Self::packets(&file, None);
+        let mut ticks: Vec<_> = frames.iter().map(|frame| frame.pts).collect();
+        ticks.sort_unstable();
+        let micros = |tick| tick * i64::from(base.num) * SECOND / i64::from(base.den);
+        let times: Vec<_> = ticks.iter().copied().map(micros).collect();
+
+        let mut decode = Command::new("ffmpeg");
+        decode.args(["-v", "error", "-i"]).arg(&file);
+        decode.args(["-map", "0:v:0", "-vf", "crop=2:2,extractplanes=y"]);
+        decode.args(["-fps_mode", "passthrough", "-f", "rawvideo", "-"]);
+        let pixels = decode.output().unwrap().stdout;
+        let is_deep = info.video[0].pixel_format.as_deref() == Some("yuv420p10le");
+        let frame_size = if is_deep { 8 } else { 4 };
+        let levels: Vec<_> = pixels.chunks(frame_size).map(|frame| frame[0]).collect();
+        assert_eq!(levels.len(), times.len(), "{}", file.display());
+        Self {
+            file,
+            info,
+            ticks,
+            times,
+            levels,
+        }
+    }
+
+    fn packets(file: &Path, around: Option<(u64, u64)>) -> Vec<ask2clip_core::time::SourceFrame> {
+        let csv = run("ffprobe", ffprobe::frames(file, around));
+        ffprobe::read_frames(std::str::from_utf8(&csv).unwrap()).unwrap()
+    }
+
+    fn video(&self) -> &VideoStream {
+        &self.info.video[0]
+    }
+
+    fn source(&self) -> Source<'_> {
+        Source::new(&self.file, &self.info).unwrap()
+    }
+
+    fn start_us(&self) -> i64 {
+        self.info.start_us.unwrap()
+    }
+
+    fn plan(&self, range: (u64, u64)) -> Option<PreciseCut> {
+        precise_cut(
+            Self::packets(&self.file, Some(range)),
+            self.video().time_base,
+            self.start_us(),
+            self.video().average_rate,
+            range,
+        )
+    }
+
+    /// The frames whose time lies in the range.
+    fn within(&self, range: (u64, u64)) -> std::ops::Range<usize> {
+        let at = |ms: u64| self.times.partition_point(|&time| time < ms as i64 * 1000);
+        at(range.0)..at(range.1)
+    }
+}
+
+#[track_caller]
+fn assert_near(actual: i64, expected: i64, tolerance: i64, what: &str) {
+    let off = actual - expected;
+    assert!(off.abs() <= tolerance, "{what}: {actual}, not {expected}");
+}
+
+#[track_caller]
+fn assert_same_pictures(actual: &[u8], expected: &[u8]) {
+    let off = |(a, b): (&u8, &u8)| a.abs_diff(*b);
+    let worst = actual.iter().zip(expected).map(off).max();
+    assert_eq!(actual.len(), expected.len());
+    assert!(worst.unwrap() <= 3, "{actual:?}\n{expected:?}");
+}
+
+/// The rows "all outputs" and "precise cut" of docs/02 §6.3.
+#[track_caller]
+fn check_encoded(output: PathBuf, has_audio: bool, frames: u64, length_us: u64) -> Media {
+    ffmpeg_run_check(&output);
+    let result = Media::open(output);
+    let info = &result.info;
+    assert_eq!((info.video.len(), info.audio.len()), (1, has_audio.into()));
+    assert_eq!(result.times.len() as u64, frames);
+    let video = result.video();
+    assert_near(video.start_us.unwrap(), 0, 1000, "start of the video");
+    if let Some(audio) = info.audio.first() {
+        assert_near(audio.start_us.unwrap(), 0, 1000, "start of the audio");
+        let two_blocks = 2 * 1024 * SECOND / i64::from(audio.sample_rate.unwrap());
+        let length = audio.duration_us.unwrap();
+        assert_near(length, length_us as i64, two_blocks, "length of the audio");
+    }
+    assert_eq!(video.codec, "h264");
+    assert_eq!(video.pixel_format.as_deref(), Some("yuv420p"));
+    let colors = &video.colors;
+    for tag in [&colors.matrix, &colors.transfer, &colors.primaries] {
+        assert_eq!(tag.as_deref(), Some("bt709"));
+    }
+    assert_eq!(colors.range.as_deref(), Some("tv"));
+    result
+}
+
+fn ffmpeg_run_check(file: &Path) {
+    run("ffmpeg", ffmpeg::decode_check(file));
+}
+
+fn check_precise_cuts(source: &Media, name: &str, ranges: &[(u64, u64)]) {
+    let job = job(name);
+    for &range in ranges {
+        let cut = source.plan(range).unwrap();
+        assert_eq!(cut.held, None, "{range:?}");
+        let output = job.join(format!("{}.mp4", range.0));
+        let done = ffmpeg_run(ffmpeg::precise_cut(&source.source(), &cut, X264, &output));
+        assert_near(
+            done.out_time_us as i64,
+            cut.length_us as i64,
+            100_000,
+            "progress",
+        );
+
+        let has_audio = !source.info.audio.is_empty();
+        let result = check_encoded(output, has_audio, cut.frames, cut.length_us);
+        let kept = source.within(range);
+        if source.source().color != Color::Hdr {
+            assert_same_pictures(&result.levels, &source.levels[kept.clone()]);
+        }
+        for (time, original) in result.times.iter().zip(&source.times[kept.clone()]) {
+            assert_near(*time, original - source.times[kept.start], 20, "frame time");
+        }
+    }
+}
+
+const RANGES: [(u64, u64); 4] = [(0, 700), (1510, 2510), (2999, 4321), (5300, 9000)];
+
+#[test]
+fn precise_cuts_of_steady_video() {
+    check_precise_cuts(&Media::test("cfr.mp4"), "precise-cfr", &RANGES);
+}
+
+#[test]
+fn precise_cuts_of_uneven_video() {
+    let source = Media::test("vfr.mkv");
+    assert_eq!(source.source().color, Color::AssumeBt601);
+    check_precise_cuts(&source, "precise-vfr", &RANGES);
+}
+
+#[test]
+fn precise_cuts_of_vp9_with_an_odd_size() {
+    let source = Media::test("vp9.mkv");
+    assert_eq!(source.video().size, (321, 181));
+    check_precise_cuts(&source, "precise-vp9", &RANGES);
+}
+
+#[test]
+fn precise_cuts_where_the_sound_starts_late_and_ends_early() {
+    check_precise_cuts(&Media::test("gaps.mp4"), "precise-gaps", &RANGES);
+}
+
+#[test]
+fn precise_cuts_without_sound() {
+    let ranges = [(0, 700), (1510, 2510)];
+    check_precise_cuts(&Media::test("silent.mp4"), "precise-silent", &ranges);
+}
+
+#[test]
+fn precise_cuts_of_hdr_video() {
+    let source = Media::test("hdr.mp4");
+    assert_eq!(source.source().color, Color::Hdr);
+    check_precise_cuts(&source, "precise-hdr", &[(1510, 2510)]);
+}
+
+#[test]
+fn precise_cuts_of_a_downloaded_section() {
+    let source = Media::test("section.mkv");
+    assert!(source.start_us() > SECOND, "{}", source.start_us());
+    check_precise_cuts(&source, "precise-section", &[(2510, 3510), (4000, 5000)]);
+}
+
+#[test]
+fn precise_cuts_of_mpeg_ts() {
+    let source = Media::test("transport.ts");
+    assert!(source.info.is_mpeg_ts);
+    let copy = job("copy-ts").join("source.mp4");
+    ffmpeg_run(ffmpeg::copy(&source.file, &copy));
+    let copy = Media::open(copy);
+    assert_same_pictures(&copy.levels, &source.levels);
+    check_precise_cuts(&copy, "precise-ts", &RANGES);
+}
+
+#[test]
+fn precise_cuts_keep_a_picture_that_stays_for_long() {
+    let source = Media::test("slides.mp4");
+    let job = job("precise-held");
+    let [first, second, third, last] = source.levels[..] else {
+        panic!("{:?}", source.levels)
+    };
+    for (range, pictures) in [
+        ((400, 1400), vec![(30, first)]),
+        ((1000, 4000), vec![(30, first), (45, second), (15, third)]),
+        ((4800, 5100), vec![(6, third), (3, last)]),
+    ] {
+        let cut = source.plan(range).unwrap();
+        assert!(cut.held.is_some(), "{range:?}");
+        let output = job.join(format!("{}.mp4", range.0));
+        ffmpeg_run(ffmpeg::precise_cut(&source.source(), &cut, X264, &output));
+        let result = check_encoded(output, true, cut.frames, (range.1 - range.0) * 1000);
+        let expected = pictures.iter().flat_map(|&(n, level)| vec![level; n]);
+        assert_same_pictures(&result.levels, &expected.collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn fast_cuts_cover_the_range() {
+    let job = job("fast");
+    for name in ["cfr.mp4", "vfr.mkv", "vp9.mkv", "gaps.mp4", "section.mkv"] {
+        let source = Media::test(name);
+        for range in [(2600, 3600), (3010, 4510), (4400, 5400)] {
+            let from = range.0 * 1000 - source.start_us() as u64;
+            let output = job.join(format!("{}-{name}", range.0));
+            let length = (range.1 - range.0) * 1000;
+            ffmpeg_run(ffmpeg::fast_cut(&source.file, from, length, &output));
+            ffmpeg_run_check(&output);
+
+            let result = Media::open(output);
+            assert_eq!((result.info.video.len(), result.info.audio.len()), (1, 1));
+            assert!(result.info.duration_us.unwrap() >= length as i64);
+            let wanted = source.within(range);
+            let first = (0..=wanted.start)
+                .rev()
+                .find(|&n| source.levels[n].abs_diff(result.levels[0]) <= 1);
+            let kept = first.unwrap()..first.unwrap() + result.levels.len();
+            assert!(
+                kept.end >= wanted.end,
+                "{name} {range:?}: {kept:?} {wanted:?}"
+            );
+            let kept = kept.start..wanted.end;
+            assert_same_pictures(&result.levels[..kept.len()], &source.levels[kept]);
+        }
+    }
+}
+
+#[test]
+fn copies_keep_all_frames() {
+    let job = job("copy");
+    for (name, output) in [
+        ("cfr.mp4", "cfr.mp4"),
+        ("vfr.mkv", "vfr.mkv"),
+        ("vp9.mkv", "vp9.webm"),
+        ("silent.mp4", "silent.mp4"),
+    ] {
+        let source = Media::test(name);
+        let output = job.join(output);
+        ffmpeg_run(ffmpeg::copy(&source.file, &output));
+        ffmpeg_run_check(&output);
+        let copy = Media::open(output);
+        assert_eq!(copy.info.audio.len(), source.info.audio.len());
+        assert_eq!(copy.video().codec, source.video().codec);
+        assert_same_pictures(&copy.levels, &source.levels);
+    }
+}
+
+#[test]
+fn turned_and_stretched_pictures_keep_their_shape() {
+    let job = job("turned");
+    for size in ["320x180", "321x181"] {
+        for ratio in ["1-1", "4-3"] {
+            for turn in ["", "-90", "-180", "-270"] {
+                let name = format!("turn-{size}-{ratio}{turn}.mp4");
+                let source = Media::test(&name);
+                let cut = source.plan((0, 400)).unwrap();
+                let output = job.join(&name);
+                ffmpeg_run(ffmpeg::precise_cut(&source.source(), &cut, X264, &output));
+                let result = check_encoded(output, false, 10, 400_000);
+                let extra = source.video().size.0 % 2;
+                let (width, height) = result.video().size;
+                let size = (width - extra, height - extra);
+                let shape = display_ratio(size, result.video().pixel_ratio, 0);
+                assert_eq!(shape, Some(source.source().shape), "{name}");
+
+                let output = job.join(format!("preview-{name}"));
+                ffmpeg_run(ffmpeg::proxy(&source.source(), X264, &output).unwrap());
+                let preview = Media::open(output);
+                let (width, height) = preview.video().size;
+                assert_eq!(width.min(height), 180, "{name}");
+                assert_eq!(preview.video().pixel_ratio, (1, 1));
+                let (w, h) = source.source().shape;
+                let long = 180.0 * w.max(h) as f64 / w.min(h) as f64;
+                assert!((f64::from(width.max(height)) - long).abs() <= 1.0, "{name}");
+                assert_eq!(width > height, w > h, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn previews_keep_all_frames() {
+    let job = job("preview");
+    for name in ["vfr.mkv", "vp9.mkv", "gaps.mp4", "hdr.mp4", "silent.mp4"] {
+        let source = Media::test(name);
+        let output = job.join(name).with_extension("mp4");
+        ffmpeg_run(ffmpeg::proxy(&source.source(), X264, &output).unwrap());
+        ffmpeg_run_check(&output);
+        let preview = Media::open(output);
+        assert_eq!(preview.info.audio.len(), source.info.audio.len());
+        assert_eq!(preview.video().codec, "h264");
+        assert_eq!(preview.video().pixel_format.as_deref(), Some("yuv420p"));
+        assert_eq!(preview.times.len(), source.times.len());
+        if name != "hdr.mp4" {
+            assert_same_pictures(&preview.levels, &source.levels);
+        }
+    }
+}
+
+/// Joins parts of the files and checks the row "composite" of docs/02 §6.3.
+fn check_composite(name: &str, encoder: Encoder, canvas: Canvas, clips: &[(&str, (u64, u64))]) {
+    let job = job(name);
+    let rate = canvas.rate;
+    let mut total = 0;
+    let mut lengths = Vec::new();
+    let mut expected = Vec::new();
+    for (index, &(file, range)) in clips.iter().enumerate() {
+        let source = Media::test(file);
+        let cut = source.plan(range).unwrap();
+        let frames = rate.frames(range.1 - range.0);
+        let length = ClipLength {
+            frames,
+            samples: rate.sample_at(total + frames) - rate.sample_at(total),
+        };
+        total += frames;
+        lengths.push(frames);
+        let output = job.join(ffmpeg::clip_name(index));
+        let args =
+            ffmpeg::composite_clip(&source.source(), &cut, length, &canvas, encoder, &output);
+        ffmpeg_run(args.unwrap());
+
+        let place = |ticks: i64, num: u32, den: u32| {
+            let step = i64::from(num) * i64::from(rate.num());
+            let whole = i64::from(den) * i64::from(rate.den());
+            (2 * ticks * step + whole).div_euclid(2 * whole)
+        };
+        let begin = source.start_us() + cut.seek_us as i64;
+        let first = source.ticks[source.times.partition_point(|&time| time < begin)];
+        let base = source.video().time_base;
+        let skip = cut.held.map_or(0, |held| held.skip_us as i64);
+        let skip = place(skip, 1, SECOND as u32);
+        for at in skip..skip + frames as i64 {
+            let is_shown = |&tick: &i64| place(tick - first, base.num, base.den) <= at;
+            let next = source.ticks.partition_point(is_shown);
+            expected.push(source.levels[next - 1]);
+        }
+    }
+
+    let list = job.join("list.txt");
+    fs::write(&list, ffmpeg::clip_list(rate, &lengths)).unwrap();
+    let output = job.join("joined.mp4");
+    ffmpeg_run(ffmpeg::join_clips(&list, &output));
+
+    let samples = rate.sample_at(total);
+    let result = check_encoded(output, true, total, samples * 1000 / 48);
+    let video = result.video();
+    assert_eq!((video.size, video.pixel_ratio), (canvas.size, (1, 1)));
+    assert_eq!(video.average_rate, (rate.num(), rate.den()));
+    let audio = &result.info.audio[0];
+    assert_eq!(audio.codec, "aac");
+    assert_eq!((audio.sample_rate, audio.channels), (Some(48_000), Some(2)));
+
+    assert_eq!(video.time_base.den, 120_000);
+    let tick = i64::from(120_000 * rate.den() / rate.num());
+    let is_even = |pair: &[i64]| pair[1] - pair[0] == tick;
+    assert!(result.ticks.windows(2).all(is_even), "{:?}", result.ticks);
+    let span = |stream| {
+        let csv = run("ffprobe", ffprobe::span(&result.file, stream));
+        ffprobe::read_span(std::str::from_utf8(&csv).unwrap()).unwrap()
+    };
+    let video_samples = span(StreamKind::Video).1 * 48 / 120;
+    assert_near(span(StreamKind::Audio).1, video_samples, 1024, "samples");
+    assert_same_pictures(&result.levels, &expected);
+}
+
+/// 16:9 at 29.97, 9:16 at 60, 1:1 without sound, 4:3 BT.601 at 25 and 21:9 at 23.976 frames.
+const MIXED: [(&str, (u64, u64)); 5] = [
+    ("cfr.mp4", (1510, 2510)),
+    ("tall.mp4", (700, 1433)),
+    ("silent.mp4", (0, 900)),
+    ("old.mp4", (1010, 1777)),
+    ("wide.mp4", (500, 1501)),
+];
+
+#[test]
+fn composite_with_blurred_borders() {
+    let canvas = Canvas {
+        size: (180, 320),
+        fit: Fit::BlurPad,
+        rate: FrameRate::new(30, 1).unwrap(),
+    };
+    check_composite("composite-blur", X264, canvas, &MIXED);
+}
+
+#[test]
+fn composite_with_black_borders() {
+    let canvas = Canvas {
+        size: (320, 180),
+        fit: Fit::Letterbox,
+        rate: FrameRate::new(24_000, 1001).unwrap(),
+    };
+    check_composite("composite-letterbox", X264, canvas, &MIXED);
+}
+
+#[test]
+fn composite_that_fills_the_canvas() {
+    let canvas = Canvas {
+        size: (240, 240),
+        fit: Fit::CropCenter,
+        rate: FrameRate::new(60_000, 1001).unwrap(),
+    };
+    check_composite("composite-crop", X264, canvas, &MIXED);
+}
+
+#[test]
+fn composite_of_difficult_sources() {
+    let canvas = Canvas {
+        size: (320, 180),
+        fit: Fit::Letterbox,
+        rate: FrameRate::new(30, 1).unwrap(),
+    };
+    let clips = [
+        ("slides.mp4", (1000, 4000)),
+        ("gaps.mp4", (0, 1500)),
+        ("vp9.mkv", (3000, 4000)),
+        ("section.mkv", (3010, 4010)),
+        ("gaps.mp4", (4000, 5500)),
+    ];
+    check_composite("composite-difficult", X264, canvas, &clips);
+}
+
+#[test]
+fn failures_are_noticed() {
+    let job = job("failures");
+    let source = Media::test("cfr.mp4");
+    let fail = |args, stage| {
+        let output = start("ffmpeg", args);
+        assert!(!output.status.success());
+        let stderr = output.log;
+        ffmpeg_error(&stderr, stage, &Private::default()).code
+    };
+
+    let nowhere = job.join("missing").join("out.mp4");
+    let code = fail(ffmpeg::copy(&source.file, &nowhere), Stage::Write);
+    assert_eq!(code, ErrorCode::OutputWriteFailed);
+
+    let mut bytes = fs::read(&source.file).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle..middle + 2000].fill(0x55);
+    let damaged = job.join("damaged.mp4");
+    fs::write(&damaged, bytes).unwrap();
+    let code = fail(ffmpeg::decode_check(&damaged), Stage::Verify);
+    assert_eq!(code, ErrorCode::OutputVerifyFailed);
+}
+
+#[test]
+#[ignore = "depends on the graphics card: checks the other encoders that work here"]
+fn other_encoders() {
+    let job = job("encoders");
+    let source = Media::test("cfr.mp4");
+    let range = (1510, 2510);
+    let cut = source.plan(range).unwrap();
+    for encoder in Encoder::ALL {
+        let name = encoder.name();
+        let output = job.join(format!("{name}.mp4"));
+        let args = ffmpeg::precise_cut(&source.source(), &cut, encoder, &output);
+        let result = start("ffmpeg", args);
+        if !result.status.success() {
+            let errors = result.log;
+            println!("{name}: {}", errors.lines().next().unwrap_or(""));
+            continue;
+        }
+        let result = check_encoded(output, true, cut.frames, cut.length_us);
+        assert_same_pictures(&result.levels, &source.levels[source.within(range)]);
+
+        let output = job.join(format!("{name}-preview.mp4"));
+        ffmpeg_run(ffmpeg::proxy(&source.source(), encoder, &output).unwrap());
+        assert_same_pictures(&Media::open(output).levels, &source.levels);
+
+        let canvas = Canvas {
+            size: (320, 180),
+            fit: Fit::BlurPad,
+            rate: FrameRate::new(30_000, 1001).unwrap(),
+        };
+        check_composite(&format!("composite-{name}"), encoder, canvas, &MIXED);
+        println!("{name}: works");
+    }
+}

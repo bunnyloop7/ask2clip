@@ -1,0 +1,47 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/harness", "apps/desktop/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/bunnyloop7/ask2clip"
+publish = false
+
+[workspace.dependencies]
+fs4 = { version = "1.1.1", default-features = false, features = ["sync"] }
+getrandom = "0.4.4"
+jsonschema = { version = "0.67.0", default-features = false }
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "json"] }
+rustix = { version = "1.1.7", default-features = false, features = ["std", "process"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = { version = "0.11.3", default-features = false }
+tauri = { version = "2.13.1", features = ["tray-icon"] }
+tauri-build = "2.8.1"
+tauri-plugin-autostart = "2.7.0"
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-global-shortcut = "2.4.1"
+tauri-plugin-notification = "2.8.1"
+tauri-plugin-opener = "2.7.3"
+tauri-plugin-single-instance = "2.5.5"
+thiserror = "2.0.21"
+tokio = { version = "1.55.0", default-features = false, features = ["rt", "time", "net"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
+ts-rs = "12.0.1"
+ulid = "3.0.0"
+url = "2.5.9"
+windows = { version = "0.101.0", default-features = false, features = [
+    "std",
+    "Win32_Security",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }

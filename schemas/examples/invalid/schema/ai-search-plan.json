@@ -1,0 +1,76 @@
+[
+  { "name": "no terms field", "remove": "/terms", "at": "", "rule": "required" },
+  {
+    "name": "command next to the plan",
+    "set": { "/command": "yt-dlp --exec" },
+    "at": "",
+    "rule": "additionalProperties"
+  },
+  {
+    "name": "version as text",
+    "set": { "/schema_version": "1" },
+    "at": "/schema_version",
+    "rule": "const"
+  },
+  { "name": "no queries", "set": { "/queries": [] }, "at": "/queries", "rule": "minItems" },
+  {
+    "name": "four queries",
+    "repeat": { "/queries": [[{ "q": "a", "lang": "en" }], 4] },
+    "at": "/queries",
+    "rule": "maxItems"
+  },
+  {
+    "name": "empty query",
+    "set": { "/queries/0/q": "" },
+    "at": "/queries/0/q",
+    "rule": "minLength"
+  },
+  {
+    "name": "query of 101 characters",
+    "repeat": { "/queries/0/q": ["a", 101] },
+    "at": "/queries/0/q",
+    "rule": "maxLength"
+  },
+  {
+    "name": "result count chosen by the model",
+    "set": { "/queries/0/limit": 50 },
+    "at": "/queries/0",
+    "rule": "additionalProperties"
+  },
+  {
+    "name": "language name instead of a tag",
+    "set": { "/queries/0/lang": "English" },
+    "at": "/queries/0/lang",
+    "rule": "pattern"
+  },
+  {
+    "name": "option in the language tag",
+    "set": { "/queries/0/lang": "en --exec" },
+    "at": "/queries/0/lang",
+    "rule": "pattern"
+  },
+  {
+    "name": "language tag longer than 35 characters",
+    "set": { "/queries/0/lang": "en-abcdefgh-abcdefgh-abcdefgh-abcdefgh" },
+    "at": "/queries/0/lang",
+    "rule": "maxLength"
+  },
+  {
+    "name": "13 terms",
+    "repeat": { "/terms": [[{ "t": "a", "lang": "en" }], 13] },
+    "at": "/terms",
+    "rule": "maxItems"
+  },
+  {
+    "name": "term of 41 characters",
+    "repeat": { "/terms/1/t": ["재", 41] },
+    "at": "/terms/1/t",
+    "rule": "maxLength"
+  },
+  {
+    "name": "term without a language",
+    "remove": "/terms/0/lang",
+    "at": "/terms/0",
+    "rule": "required"
+  }
+]

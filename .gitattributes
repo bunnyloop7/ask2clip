@@ -1,0 +1,2 @@
+# Same line endings on every OS, so formatters and snapshots agree.
+* text=auto eol=lf

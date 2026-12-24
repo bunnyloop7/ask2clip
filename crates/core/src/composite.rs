@@ -1,0 +1,593 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Serialize;
+
+use crate::dto::{
+    AppError, Cut, ErrorCode, JobState, QcCheck, QcCheckId, QcReceipt, QcResult, Quality,
+};
+use crate::edl::{ClipEdl, Composite, ExportMode, Fit, Fps, Frame};
+use crate::engine::failure::{Private, Stage, ffmpeg_error};
+use crate::engine::ffmpeg::{self, Canvas, ClipLength, Color, Encoder};
+use crate::engine::ffprobe::MediaInfo;
+use crate::engine::ytdlp::Pick;
+use crate::geometry::{display_ratio, output_size};
+use crate::jobs::{ItemContext, ItemOutcome, SlotKind, composite_output_name};
+use crate::media_pipeline::{
+    SourceDescriptor, ToolRuntime, acquire_source_for_cut, probe_media_info, probe_video_frames,
+    verify_stream_coverage,
+};
+use crate::storage::cache::CacheStore;
+use crate::storage::{StoragePaths, now_utc_secs};
+use crate::time::{FrameRate, precise_cut};
+
+const ENCODE_TIMEOUT: Duration = Duration::from_secs(600);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolvedCompositeSpec {
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub fit: Fit,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompositeClipInput {
+    pub clip_id: String,
+    pub source: SourceDescriptor,
+    pub in_ms: u64,
+    pub out_ms: u64,
+    pub cookie_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CompositeExportParams {
+    pub edl: ClipEdl,
+    pub clips: Vec<CompositeClipInput>,
+    pub output_dir: PathBuf,
+    pub tools: ToolRuntime,
+    pub paths: StoragePaths,
+}
+
+pub fn resolve_canvas(
+    composite: &Composite,
+    first_info: &MediaInfo,
+) -> Result<(Canvas, ResolvedCompositeSpec), AppError> {
+    let first_video = first_info.video.first().ok_or_else(|| AppError {
+        code: ErrorCode::SourceFormatUnavailable,
+        retryable: false,
+        detail_redacted: "first clip has no video stream".into(),
+    })?;
+
+    let (width, height) = match composite.frame {
+        Frame::Fixed { width, height, .. } => (width, height),
+        Frame::MatchFirstClip { short_edge } => {
+            let ratio = display_ratio(
+                first_video.size,
+                first_video.pixel_ratio,
+                first_video.rotation,
+            )
+            .ok_or_else(|| AppError {
+                code: ErrorCode::EdlInvalid,
+                retryable: false,
+                detail_redacted: "first clip display ratio is invalid".into(),
+            })?;
+            output_size(ratio, u32::from(short_edge)).ok_or_else(|| AppError {
+                code: ErrorCode::EdlInvalid,
+                retryable: false,
+                detail_redacted: "computed canvas size is below 144px minimum".into(),
+            })?
+        }
+    };
+
+    let rate = match composite.fps {
+        Fps::Fixed { num, den } => FrameRate::new(num, den).ok_or_else(|| AppError {
+            code: ErrorCode::EdlInvalid,
+            retryable: false,
+            detail_redacted: "unsupported composite frame rate".into(),
+        })?,
+        Fps::MatchFirstClip => {
+            let (n, d) = first_video.average_rate;
+            FrameRate::nearest(n, d).unwrap_or_else(|| FrameRate::new(30, 1).unwrap())
+        }
+    };
+
+    let canvas = Canvas {
+        size: (width, height),
+        fit: composite.fit,
+        rate,
+    };
+    let resolved = ResolvedCompositeSpec {
+        width,
+        height,
+        fps_num: rate.num(),
+        fps_den: rate.den(),
+        fit: composite.fit,
+    };
+    Ok((canvas, resolved))
+}
+
+pub fn run_composite_export(
+    ctx: &mut ItemContext<'_>,
+    cache: &CacheStore,
+    params: &CompositeExportParams,
+) -> Result<ItemOutcome, AppError> {
+    if params.edl.export.mode != ExportMode::Composite || params.clips.is_empty() {
+        return Err(AppError {
+            code: ErrorCode::RangeInvalid,
+            retryable: false,
+            detail_redacted: "composite export requires composite mode and at least one clip"
+                .into(),
+        });
+    }
+    let composite = params
+        .edl
+        .export
+        .composite
+        .as_ref()
+        .ok_or_else(|| AppError {
+            code: ErrorCode::EdlInvalid,
+            retryable: false,
+            detail_redacted: "missing composite settings".into(),
+        })?;
+    let primary_encoder = params.tools.preferred_encoder.ok_or_else(|| AppError {
+        code: ErrorCode::EncoderUnavailable,
+        retryable: false,
+        detail_redacted: "no working H.264 encoder available".into(),
+    })?;
+
+    let private = Private::default();
+    let pick = Pick::Encode(params.edl.export.quality);
+
+    ctx.set_stage(JobState::Fetching)?;
+    let mut stage_a: Vec<(PathBuf, MediaInfo, u64, u64, bool)> =
+        Vec::with_capacity(params.clips.len());
+    let mut protected_inputs: Vec<PathBuf> = Vec::new();
+    let mut _leases = Vec::new();
+
+    for (idx, clip) in params.clips.iter().enumerate() {
+        ctx.check_cancelled()?;
+        let _net = ctx.acquire_slot(SlotKind::Download)?;
+        let (mut path, lease) = acquire_source_for_cut(
+            ctx,
+            cache,
+            &clip.source,
+            Some((clip.in_ms, clip.out_ms)),
+            Cut::Precise,
+            pick,
+            clip.cookie_file.as_deref(),
+            &params.tools,
+            &params.paths,
+        )?;
+        if let Some(l) = lease {
+            protected_inputs.push(l.path().to_path_buf());
+            _leases.push(l);
+        }
+        drop(_net);
+
+        let mut info = probe_media_info(
+            &params.tools.ffprobe,
+            &path,
+            ctx.workspace_dir(),
+            ctx.cancel_token(),
+        )?;
+        if info.is_mpeg_ts {
+            let remuxed = ctx.workspace_dir().join(format!("remux_{idx:03}.mp4"));
+            let res = ctx.run_process(
+                &params.tools.ffmpeg,
+                ffmpeg::copy(&path, &remuxed),
+                Some(ENCODE_TIMEOUT),
+                None,
+                |_| {},
+            )?;
+            if !res.status.success() {
+                return Err(ffmpeg_error(&res.log, Stage::Write, &private));
+            }
+            path = remuxed;
+            info = probe_media_info(
+                &params.tools.ffprobe,
+                &path,
+                ctx.workspace_dir(),
+                ctx.cancel_token(),
+            )?;
+        }
+
+        let cov = verify_stream_coverage(
+            &info,
+            &params.tools.ffprobe,
+            &path,
+            ctx.workspace_dir(),
+            ctx.cancel_token(),
+            clip.in_ms,
+            clip.out_ms,
+            clip.source.duration_ms,
+            clip.source.duration_precision,
+        )?;
+        stage_a.push((
+            path,
+            info,
+            clip.in_ms,
+            cov.effective_out_ms,
+            cov.eof_adjusted,
+        ));
+    }
+
+    let (canvas, resolved) = resolve_canvas(composite, &stage_a[0].1)?;
+    let mut frame_counts: Vec<u64> = Vec::with_capacity(stage_a.len());
+    let mut sample_counts: Vec<u64> = Vec::with_capacity(stage_a.len());
+    let mut cum_frames = 0u64;
+    let mut any_eof_adjusted = false;
+    for (_, _, in_ms, eff_out_ms, eof_adj) in &stage_a {
+        if *eof_adj {
+            any_eof_adjusted = true;
+        }
+        let n = canvas.rate.frames(eff_out_ms.saturating_sub(*in_ms));
+        let s0 = canvas.rate.sample_at(cum_frames);
+        let s1 = canvas.rate.sample_at(cum_frames.saturating_add(n));
+        frame_counts.push(n);
+        sample_counts.push(s1.saturating_sub(s0));
+        cum_frames = cum_frames.saturating_add(n);
+    }
+
+    ctx.set_stage(JobState::Processing)?;
+    let _enc_slot = ctx.acquire_slot(SlotKind::ExportEncode)?;
+
+    let mut chosen_encoder = primary_encoder;
+    let mut stage_b_done = false;
+    for attempt in 0..2 {
+        let mut failed_hw = false;
+        for (idx, (path, info, in_ms, eff_out_ms, _)) in stage_a.iter().enumerate() {
+            ctx.check_cancelled()?;
+            let src = ffmpeg::Source::new(path, info).ok_or_else(|| AppError {
+                code: ErrorCode::HdrConversionUnavailable,
+                retryable: false,
+                detail_redacted: "unsupported color metadata in composite clip".into(),
+            })?;
+            if src.color == Color::Hdr && !params.tools.hdr_available {
+                return Err(AppError {
+                    code: ErrorCode::HdrConversionUnavailable,
+                    retryable: false,
+                    detail_redacted: "FFmpeg lacks zscale/tonemap filters for HDR to SDR".into(),
+                });
+            }
+            let video = info.video.first().ok_or_else(|| AppError {
+                code: ErrorCode::SourceFormatUnavailable,
+                retryable: false,
+                detail_redacted: "composite clip missing video stream".into(),
+            })?;
+            let frames = probe_video_frames(
+                &params.tools.ffprobe,
+                path,
+                ctx.workspace_dir(),
+                video.time_base,
+                *in_ms,
+                *eff_out_ms,
+                ctx.cancel_token(),
+            )?;
+            let cut_plan = precise_cut(
+                frames,
+                video.time_base,
+                info.start_us.unwrap_or(0),
+                video.average_rate,
+                (*in_ms, *eff_out_ms),
+            )
+            .ok_or_else(|| AppError {
+                code: ErrorCode::RangeInvalid,
+                retryable: false,
+                detail_redacted: "no frames in composite clip range".into(),
+            })?;
+
+            let clip_out = ctx.workspace_dir().join(ffmpeg::clip_name(idx));
+            let args = ffmpeg::composite_clip(
+                &src,
+                &cut_plan,
+                ClipLength {
+                    frames: frame_counts[idx],
+                    samples: sample_counts[idx],
+                },
+                &canvas,
+                chosen_encoder,
+                &clip_out,
+            )
+            .ok_or_else(|| AppError {
+                code: ErrorCode::EdlInvalid,
+                retryable: false,
+                detail_redacted: "cannot fit clip onto composite canvas".into(),
+            })?;
+            let res = ctx.run_process(
+                &params.tools.ffmpeg,
+                args,
+                Some(ENCODE_TIMEOUT),
+                None,
+                |_| {},
+            )?;
+            if !res.status.success() {
+                if attempt == 0 && chosen_encoder != Encoder::Libx264 {
+                    chosen_encoder = Encoder::Libx264;
+                    failed_hw = true;
+                    break;
+                }
+                return Err(ffmpeg_error(&res.log, Stage::Write, &private));
+            }
+            ctx.report_progress(
+                JobState::Processing,
+                Some((idx + 1) as f64 / stage_a.len() as f64),
+                None,
+                None,
+            );
+        }
+        if !failed_hw {
+            stage_b_done = true;
+            break;
+        }
+    }
+    if !stage_b_done {
+        return Err(AppError {
+            code: ErrorCode::OutputWriteFailed,
+            retryable: true,
+            detail_redacted: "Stage B clip normalization failed".into(),
+        });
+    }
+
+    ctx.set_stage(JobState::Concatenating)?;
+    let list_path = ctx.workspace_dir().join("list.txt");
+    let list_content = ffmpeg::clip_list(canvas.rate, &frame_counts);
+    fs::write(&list_path, list_content).map_err(|_| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: true,
+        detail_redacted: "failed to write concat list".into(),
+    })?;
+
+    let staged = ctx.workspace_dir().join("composite_staged.mp4");
+    let join_res = ctx.run_process(
+        &params.tools.ffmpeg,
+        ffmpeg::join_clips(&list_path, &staged),
+        Some(ENCODE_TIMEOUT),
+        None,
+        |_| {},
+    )?;
+    if !join_res.status.success() {
+        return Err(ffmpeg_error(&join_res.log, Stage::Write, &private));
+    }
+
+    let decode_res = ctx.run_process(
+        &params.tools.ffmpeg,
+        ffmpeg::decode_check(&staged),
+        Some(ENCODE_TIMEOUT),
+        None,
+        |_| {},
+    )?;
+    if !decode_res.status.success() {
+        return Err(ffmpeg_error(&decode_res.log, Stage::Verify, &private));
+    }
+
+    let out_info = probe_media_info(
+        &params.tools.ffprobe,
+        &staged,
+        ctx.workspace_dir(),
+        ctx.cancel_token(),
+    )?;
+    let qc = build_composite_qc(
+        &out_info,
+        &resolved,
+        cum_frames,
+        any_eof_adjusted,
+        &params.tools.ffprobe,
+        &staged,
+        ctx.workspace_dir(),
+        ctx.cancel_token(),
+    );
+    if qc.checks.iter().any(|c| c.result == QcResult::Fail) {
+        return Err(AppError {
+            code: ErrorCode::OutputVerifyFailed,
+            retryable: true,
+            detail_redacted: "composite output failed QC verification".into(),
+        });
+    }
+
+    let final_name = composite_output_name(now_utc_secs());
+    let committed =
+        ctx.commit_output(&staged, &params.output_dir, &final_name, &protected_inputs)?;
+
+    let total_dur_ms = out_info
+        .duration_us
+        .map(|us| u64::try_from(us.max(0)).unwrap_or(0) / 1000);
+    Ok(ItemOutcome {
+        output_name: Some(committed.file_name),
+        actual_in_ms: Some(0),
+        actual_out_ms: total_dur_ms,
+        qc: Some(qc),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_composite_qc(
+    out: &MediaInfo,
+    spec: &ResolvedCompositeSpec,
+    expected_frames: u64,
+    any_eof_adjusted: bool,
+    ffprobe_path: &Path,
+    staged: &Path,
+    workspace: &Path,
+    cancel: &crate::process::CancelToken,
+) -> QcReceipt {
+    let mut checks = vec![
+        QcCheck {
+            id: QcCheckId::Opens,
+            result: QcResult::Pass,
+            reason: None,
+            measured: None,
+        },
+        QcCheck {
+            id: QcCheckId::Decode,
+            result: QcResult::Pass,
+            reason: None,
+            measured: None,
+        },
+    ];
+
+    let stream_ok = out.video.len() == 1 && out.audio.len() == 1;
+    checks.push(QcCheck {
+        id: QcCheckId::StreamCount,
+        result: if stream_ok {
+            QcResult::Pass
+        } else {
+            QcResult::Fail
+        },
+        reason: (!stream_ok).then(|| "composite must have 1 video and 1 audio stream".into()),
+        measured: Some((out.video.len() + out.audio.len()) as f64),
+    });
+
+    if let Some(v) = out.video.first() {
+        let geom_ok = v.size == (spec.width, spec.height);
+        checks.push(QcCheck {
+            id: QcCheckId::Geometry,
+            result: if geom_ok {
+                QcResult::Pass
+            } else {
+                QcResult::Fail
+            },
+            reason: (!geom_ok).then(|| "composite output dimensions mismatch".into()),
+            measured: Some(v.size.0 as f64),
+        });
+        let pix_ok = v.pixel_format.as_deref() == Some("yuv420p");
+        checks.push(QcCheck {
+            id: QcCheckId::PixelFormat,
+            result: if pix_ok {
+                QcResult::Pass
+            } else {
+                QcResult::Fail
+            },
+            reason: (!pix_ok).then(|| "composite pixel format is not yuv420p".into()),
+            measured: None,
+        });
+        let color_ok = v.colors.matrix.as_deref() == Some("bt709")
+            && v.colors.transfer.as_deref() == Some("bt709")
+            && v.colors.primaries.as_deref() == Some("bt709");
+        checks.push(QcCheck {
+            id: QcCheckId::ColorTags,
+            result: if color_ok {
+                QcResult::Pass
+            } else {
+                QcResult::Warn
+            },
+            reason: (!color_ok).then(|| "BT.709 color tags incomplete".into()),
+            measured: None,
+        });
+
+        if let Ok(frames) = probe_video_frames(
+            ffprobe_path,
+            staged,
+            workspace,
+            v.time_base,
+            0,
+            u64::MAX / 2,
+            cancel,
+        ) {
+            let count_ok = frames.len() as u64 == expected_frames;
+            checks.push(QcCheck {
+                id: QcCheckId::FrameCount,
+                result: if count_ok {
+                    QcResult::Pass
+                } else {
+                    QcResult::Fail
+                },
+                reason: (!count_ok)
+                    .then(|| format!("expected {expected_frames} frames, got {}", frames.len())),
+                measured: Some(frames.len() as f64),
+            });
+        }
+    }
+
+    if let Some(a) = out.audio.first() {
+        let audio_ok = a.sample_rate == Some(48_000) && a.channels == Some(2);
+        checks.push(QcCheck {
+            id: QcCheckId::AudioFormat,
+            result: if audio_ok {
+                QcResult::Pass
+            } else {
+                QcResult::Fail
+            },
+            reason: (!audio_ok).then(|| "composite audio must be 48kHz stereo".into()),
+            measured: a.sample_rate.map(f64::from),
+        });
+    }
+
+    if let (Some(v_dur), Some(a_dur)) = (
+        out.video.first().and_then(|v| v.duration_us),
+        out.audio.first().and_then(|a| a.duration_us),
+    ) {
+        let diff_ms = (v_dur - a_dur).unsigned_abs() as f64 / 1000.0;
+        checks.push(QcCheck {
+            id: QcCheckId::AvLength,
+            result: if diff_ms <= 50.0 {
+                QcResult::Pass
+            } else {
+                QcResult::Warn
+            },
+            reason: (diff_ms > 50.0).then(|| "A/V duration mismatch exceeds 50ms".into()),
+            measured: Some(diff_ms),
+        });
+    }
+
+    if any_eof_adjusted {
+        checks.push(QcCheck {
+            id: QcCheckId::EofAdjusted,
+            result: QcResult::Warn,
+            reason: Some("one or more clips adjusted to approx stream end".into()),
+            measured: None,
+        });
+    }
+
+    QcReceipt { checks }
+}
+
+pub fn quality_for_edl(quality: Quality) -> Quality {
+    quality
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dto::ShortEdge;
+    use crate::edl::{AudioCodec, Container, VideoCodec};
+    use crate::engine::ffprobe;
+    use crate::time::TimeBase;
+
+    #[test]
+    fn resolves_match_first_clip_canvas_and_fps() {
+        let comp = Composite {
+            frame: Frame::MatchFirstClip {
+                short_edge: ShortEdge::P720,
+            },
+            fps: Fps::MatchFirstClip,
+            fit: Fit::BlurPad,
+            video_codec: VideoCodec::H264,
+            audio_codec: AudioCodec::Aac,
+            container: Container::Mp4,
+        };
+        let info = MediaInfo {
+            is_mpeg_ts: false,
+            start_us: Some(0),
+            duration_us: Some(10_000_000),
+            video: vec![ffprobe::VideoStream {
+                codec: "h264".into(),
+                size: (1920, 1080),
+                pixel_ratio: (1, 1),
+                rotation: 90,
+                time_base: TimeBase { num: 1, den: 30000 },
+                average_rate: (30000, 1001),
+                pixel_format: Some("yuv420p".into()),
+                colors: ffprobe::ColorTags::default(),
+                start_us: Some(0),
+                duration_us: Some(10_000_000),
+            }],
+            audio: vec![],
+        };
+        let (canvas, spec) = resolve_canvas(&comp, &info).unwrap();
+        assert_eq!(canvas.size, (720, 1280));
+        assert_eq!((spec.fps_num, spec.fps_den), (30000, 1001));
+    }
+}

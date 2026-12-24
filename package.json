@@ -1,0 +1,33 @@
+{
+  "name": "ask2clip",
+  "version": "0.1.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "check": "npm run check:repo && npm run check:ts && npm run check:rust",
+    "check:repo": "node scripts/check-repo.mjs",
+    "check:ts": "tsc -p packages/core && tsc -p apps/desktop --noEmit && npm run build --workspace=@ask2clip/desktop && biome ci . && vitest run",
+    "check:rust": "node scripts/gen-media.mjs && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked",
+    "media:gen": "node scripts/gen-media.mjs",
+    "gen:types": "cargo test --locked --package=ask2clip-core --lib -- --ignored write_typescript",
+    "gen:notices": "node scripts/gen-notices.mjs",
+    "check:bundle": "node scripts/check-bundle.mjs",
+    "spike": "node scripts/spike.mjs"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.12",
+    "ajv": "8.20.0",
+    "fast-check": "5.0.1",
+    "typescript": "7.1.2",
+    "vite": "8.4.5",
+    "vitest": "5.1.2"
+  }
+}

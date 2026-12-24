@@ -1,0 +1,1984 @@
+use std::fs;
+use std::process::Command;
+use std::time::Duration;
+
+use ask2clip_core::ai_runtime::{BackendGateStatus, execute_mode1_blocking};
+use ask2clip_core::board::{BoardApplyResult, BoardOp, BoardView, RecoverAction};
+use ask2clip_core::composite::{CompositeClipInput, CompositeExportParams, run_composite_export};
+use ask2clip_core::doctor::plan::{DoctorAction, DoctorPlanPreview, filtered_manager_env};
+use ask2clip_core::dto::{
+    AiPreview, AiRequestKind, AiResult, AppError, AppStatus, Bootstrap, Candidate, Cue, Cut,
+    ErrorCode, Hit, JobKind, JobState, JobSummary, JsRuntime, LinkId, Platform, Quality,
+    QuickPrefs, Settings, SourceInfo, StoryboardSprite, ToolId, ToolReport,
+};
+use ask2clip_core::edl::ExportMode;
+use ask2clip_core::engine::failure::{Private, ytdlp_error};
+use ask2clip_core::engine::ytdlp::YtDlp;
+use ask2clip_core::jobs::{
+    ItemOutcome, JobRequest, JobSnapshot, JobSnapshotItem, JobWorkspace, clip_output_name,
+    composite_output_name,
+};
+use ask2clip_core::media_pipeline::{
+    PreviewParams, QuickExportParams, SourceDescriptor, run_prepare_preview, run_quick_export,
+};
+use ask2clip_core::net::fetch_pinned_image_blocking;
+use ask2clip_core::process::Running;
+use ask2clip_core::source::{SourceUrl, UrlInputOrigin, normalize_url, parse_probe_json};
+use ask2clip_core::storage::cache::CacheKind;
+use ask2clip_core::storage::{now_utc_secs, sha256_hex};
+use ask2clip_core::transcript::{
+    parse_search_candidates, parse_storyboard_sheets, parse_vtt, pick_subtitle_lang,
+    search_local_transcript,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
+use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_opener::OpenerExt;
+
+use crate::app::shortcut::rebind_shortcut;
+use crate::app::{AppState, SettingsPatch, WorkbenchRoute, link_url, show_workbench};
+use crate::detect::{self, DetectResult};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowScope {
+    Common,
+    QuickOnly,
+    WorkbenchOnly,
+}
+
+pub const COMMAND_SCOPES: &[(&str, WindowScope)] = &[
+    ("app_get_bootstrap", WindowScope::Common),
+    ("app_get_status", WindowScope::Common),
+    ("app_open_link", WindowScope::Common),
+    ("window_open_workbench", WindowScope::QuickOnly),
+    ("window_hide_quick", WindowScope::QuickOnly),
+    ("window_report_painted", WindowScope::Common),
+    ("onboarding_complete", WindowScope::WorkbenchOnly),
+    ("detect_source_url", WindowScope::QuickOnly),
+    ("codec_probe_report", WindowScope::Common),
+    ("probe_source", WindowScope::Common),
+    ("fetch_storyboard", WindowScope::WorkbenchOnly),
+    ("prepare_preview", WindowScope::Common),
+    ("quick_draft_save", WindowScope::QuickOnly),
+    ("quick_draft_get", WindowScope::QuickOnly),
+    ("quick_export", WindowScope::QuickOnly),
+    ("edl_get_board", WindowScope::Common),
+    ("edl_recover_board", WindowScope::WorkbenchOnly),
+    ("edl_apply_ops", WindowScope::Common),
+    ("edl_undo", WindowScope::Common),
+    ("edl_redo", WindowScope::Common),
+    ("edl_export_file", WindowScope::WorkbenchOnly),
+    ("edl_import_file", WindowScope::WorkbenchOnly),
+    ("search_sources", WindowScope::WorkbenchOnly),
+    ("request_cancel", WindowScope::Common),
+    ("fetch_transcripts", WindowScope::Common),
+    ("transcript_get", WindowScope::Common),
+    ("transcript_search_local", WindowScope::Common),
+    ("ai_get_gate_status", WindowScope::Common),
+    ("ai_diagnose_backend", WindowScope::WorkbenchOnly),
+    ("ai_set_consent", WindowScope::WorkbenchOnly),
+    ("ai_preview_request", WindowScope::Common),
+    ("ai_submit", WindowScope::Common),
+    ("ai_get_result", WindowScope::Common),
+    ("ai_cancel", WindowScope::Common),
+    ("export_board", WindowScope::WorkbenchOnly),
+    ("job_list", WindowScope::Common),
+    ("job_retry_failed", WindowScope::WorkbenchOnly),
+    ("job_cancel", WindowScope::Common),
+    ("job_reveal_output", WindowScope::Common),
+    ("cache_get_usage", WindowScope::WorkbenchOnly),
+    ("cache_clear", WindowScope::WorkbenchOnly),
+    ("doctor_scan", WindowScope::WorkbenchOnly),
+    ("doctor_pick_tool", WindowScope::WorkbenchOnly),
+    ("doctor_reset_tool", WindowScope::WorkbenchOnly),
+    ("doctor_plan", WindowScope::WorkbenchOnly),
+    ("doctor_run_plan", WindowScope::WorkbenchOnly),
+    ("diagnostics_export", WindowScope::WorkbenchOnly),
+    ("settings_get", WindowScope::WorkbenchOnly),
+    ("settings_update", WindowScope::WorkbenchOnly),
+    ("settings_reset", WindowScope::WorkbenchOnly),
+    ("settings_pick_output_dir", WindowScope::WorkbenchOnly),
+    ("settings_reset_output_dir", WindowScope::WorkbenchOnly),
+    ("quick_prefs_update", WindowScope::QuickOnly),
+    ("secrets_has_key", WindowScope::WorkbenchOnly),
+    ("secrets_set_key", WindowScope::WorkbenchOnly),
+    ("secrets_clear_key", WindowScope::WorkbenchOnly),
+    ("cookies_set_file", WindowScope::WorkbenchOnly),
+    ("cookies_clear", WindowScope::WorkbenchOnly),
+    ("shortcut_set", WindowScope::WorkbenchOnly),
+];
+
+pub fn check_window_allowed(window_label: &str, scope: WindowScope) -> Result<(), AppError> {
+    let allowed = match scope {
+        WindowScope::Common => matches!(window_label, "quick" | "workbench"),
+        WindowScope::QuickOnly => window_label == "quick",
+        WindowScope::WorkbenchOnly => window_label == "workbench",
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(AppError {
+            code: ErrorCode::WindowNotAllowed,
+            retryable: false,
+            detail_redacted: "command is not allowed for this window".into(),
+        })
+    }
+}
+
+#[tauri::command]
+pub fn app_get_bootstrap(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Bootstrap, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    Ok(state.bootstrap())
+}
+
+#[tauri::command]
+pub fn app_get_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<AppStatus, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    Ok(state.status())
+}
+
+#[tauri::command]
+pub fn app_open_link(
+    app: AppHandle,
+    window: WebviewWindow,
+    link_id: LinkId,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    app.opener()
+        .open_url(link_url(link_id), None::<&str>)
+        .map_err(|_| AppError {
+            code: ErrorCode::InternalStateError,
+            retryable: true,
+            detail_redacted: "failed to open link in browser".into(),
+        })
+}
+
+#[tauri::command]
+pub fn window_open_workbench(
+    app: AppHandle,
+    window: WebviewWindow,
+    route: WorkbenchRoute,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::QuickOnly)?;
+    show_workbench(&app, route);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn window_hide_quick(window: WebviewWindow) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::QuickOnly)?;
+    window.hide().map_err(|_| AppError {
+        code: ErrorCode::InternalStateError,
+        retryable: false,
+        detail_redacted: "failed to hide quick window".into(),
+    })
+}
+
+#[tauri::command]
+pub fn window_report_painted(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    show_id: String,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.record_painted(show_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn onboarding_complete(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    responsible_use_version: u32,
+    autostart: bool,
+) -> Result<bool, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let boot = state.complete_onboarding(responsible_use_version, autostart)?;
+    let autostart_ok = if autostart {
+        app.autolaunch().enable().is_ok()
+    } else {
+        app.autolaunch().disable().is_ok()
+    };
+    let _ = app.emit("settings://changed", &boot);
+    Ok(autostart_ok)
+}
+
+#[tauri::command]
+pub fn settings_get(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Settings, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.get_settings()
+}
+
+#[tauri::command]
+pub fn settings_update(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    patch: SettingsPatch,
+) -> Result<Settings, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let autostart_change = patch.autostart;
+    let (settings, boot) = state.update_settings(patch)?;
+    if let Some(enable) = autostart_change {
+        let _ = if enable {
+            app.autolaunch().enable()
+        } else {
+            app.autolaunch().disable()
+        };
+    }
+    let _ = app.emit("settings://changed", &boot);
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn settings_reset(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Settings, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let (settings, boot) = state.reset_settings()?;
+    let _ = app.emit("settings://changed", &boot);
+    Ok(settings)
+}
+
+#[tauri::command]
+pub fn settings_pick_output_dir(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let picked = app.dialog().file().blocking_pick_folder();
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = file_path.into_path().map_err(|_| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: false,
+        detail_redacted: "selected output path is not a filesystem path".into(),
+    })?;
+    state.set_output_dir(Some(path)).map(Some)
+}
+
+#[tauri::command]
+pub fn settings_reset_output_dir(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<String, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.set_output_dir(None)
+}
+
+#[tauri::command]
+pub fn quick_prefs_update(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    prefs: QuickPrefs,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::QuickOnly)?;
+    let boot = state.update_quick_prefs(prefs)?;
+    let _ = app.emit("settings://changed", &boot);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn detect_source_url(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<DetectResult, AppError> {
+    check_window_allowed(window.label(), WindowScope::QuickOnly)?;
+    Ok(detect::detect_source_url(state.address_bar_enabled()))
+}
+
+#[tauri::command]
+pub fn shortcut_set(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    accelerator: String,
+) -> Result<Bootstrap, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let previous = state.shortcut_global();
+    rebind_shortcut(&app, &previous, &accelerator)?;
+    let boot = state.set_shortcut_global(accelerator)?;
+    let _ = app.emit("settings://changed", &boot);
+    Ok(boot)
+}
+
+#[tauri::command]
+pub fn codec_probe_report(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    _webview_version: String,
+    supported: Vec<String>,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.update_codec_support(&supported);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn request_cancel(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.cancel_request(&request_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn quick_draft_save(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    source_key: String,
+    draft: Value,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::QuickOnly)?;
+    state.save_quick_draft(source_key, draft);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn quick_draft_get(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    source_key: String,
+) -> Result<Option<Value>, AppError> {
+    check_window_allowed(window.label(), WindowScope::QuickOnly)?;
+    Ok(state.get_quick_draft(&source_key))
+}
+
+#[tauri::command]
+pub fn doctor_scan(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<ToolReport>, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let reports = state.scan_tools();
+    let _ = app.emit("doctor://changed", &reports);
+    Ok(reports)
+}
+
+#[tauri::command]
+pub fn job_list(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<JobSummary>, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    Ok(state.list_jobs())
+}
+
+#[tauri::command]
+pub fn job_reveal_output(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    let Some(path) = state.job_output_path(&job_id) else {
+        return Err(AppError {
+            code: ErrorCode::OutputWriteFailed,
+            retryable: false,
+            detail_redacted: "output file is not available for this job".into(),
+        });
+    };
+    app.opener().reveal_item_in_dir(path).map_err(|_| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: true,
+        detail_redacted: "failed to reveal output file in system file manager".into(),
+    })
+}
+
+#[tauri::command]
+pub fn probe_source(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+    url: Option<String>,
+    source_key: Option<String>,
+) -> Result<SourceInfo, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.require_onboarding()?;
+
+    let (platform, canonical, expected_id, start_hint_ms, needs_short_resolve) =
+        if let Some(raw_url) = url {
+            let norm = normalize_url(&raw_url, UrlInputOrigin::Manual)?;
+            (
+                norm.platform,
+                norm.canonical_url,
+                norm.media_id,
+                norm.start_hint_ms,
+                norm.needs_short_resolve,
+            )
+        } else if let Some(key) = source_key {
+            let Some((platform, known)) = state.source_known_url(&key) else {
+                return Err(AppError {
+                    code: ErrorCode::SourceNotProbed,
+                    retryable: true,
+                    detail_redacted: "source is not in registry".into(),
+                });
+            };
+            let norm = normalize_url(&known, UrlInputOrigin::Manual)?;
+            (
+                platform,
+                norm.canonical_url,
+                norm.media_id,
+                None,
+                norm.needs_short_resolve,
+            )
+        } else {
+            return Err(AppError {
+                code: ErrorCode::UrlUnsupported,
+                retryable: false,
+                detail_redacted: "url or source_key is required".into(),
+            });
+        };
+
+    let scan = match state.cached_scan() {
+        Some(existing) => existing,
+        None => {
+            let _ = state.scan_tools();
+            state.cached_scan().ok_or_else(|| AppError {
+                code: ErrorCode::ToolNotFound,
+                retryable: false,
+                detail_redacted: "tool scan unavailable".into(),
+            })?
+        }
+    };
+    let yt_dlp_path = scan.resolved.yt_dlp.ok_or_else(|| AppError {
+        code: ErrorCode::ToolNotFound,
+        retryable: false,
+        detail_redacted: "yt-dlp is not available".into(),
+    })?;
+
+    let settings = state.settings_snapshot();
+    let paths = state.storage_paths();
+    let ws = JobWorkspace::create(&paths, &format!("probe-{request_id}"))?;
+    let js_runtime = match settings.tools.js_runtime {
+        JsRuntime::Deno => scan.resolved.deno.as_deref().map(|p| (JsRuntime::Deno, p)),
+        JsRuntime::Node => scan.resolved.node.as_deref().map(|p| (JsRuntime::Node, p)),
+    };
+    let ffmpeg_dir = scan.resolved.ffmpeg.as_deref().and_then(|p| p.parent());
+    let ytdlp_cache = paths.ytdlp_cache_dir();
+    let tool = YtDlp {
+        js_runtime,
+        allow_remote_components: settings.tools.allow_remote_components,
+        ffmpeg_dir,
+        cache_dir: &ytdlp_cache,
+        job_dir: ws.dir(),
+        paced: false,
+    };
+
+    let source_url = if needs_short_resolve {
+        SourceUrl::tiktok_short(&canonical).ok_or_else(|| AppError {
+            code: ErrorCode::UrlUnsupported,
+            retryable: false,
+            detail_redacted: "short TikTok URL validation failed".into(),
+        })?
+    } else {
+        let Some(ref id_for_url) = expected_id else {
+            let _ = ws.cleanup();
+            return Err(AppError {
+                code: ErrorCode::UrlUnsupported,
+                retryable: false,
+                detail_redacted: "missing media id".into(),
+            });
+        };
+        SourceUrl::new(platform, id_for_url, &canonical).ok_or_else(|| AppError {
+            code: ErrorCode::UrlUnsupported,
+            retryable: false,
+            detail_redacted: "canonical URL validation failed".into(),
+        })?
+    };
+    let args = tool.lookup(&source_url, None);
+    let cancel = state.register_request(request_id.clone());
+    let mut used_cookies = false;
+    let mut result = Running::start(&yt_dlp_path, args, ws.dir())
+        .and_then(|running| running.wait_for_output(&cancel, Some(Duration::from_secs(30))));
+
+    if let Ok(ref fin) = result
+        && !fin.status.success()
+    {
+        let private = Private {
+            home: None,
+            cookies: None,
+        };
+        let err = ytdlp_error(&fin.log, &private);
+        if err.code == ErrorCode::SourceLoginRequired
+            && let Some(cookie_path) = state.platform_cookie_path(platform)
+            && let Ok(job_cookie) =
+                ask2clip_core::cookies::stage_job_cookie_copy(&cookie_path, platform, ws.dir())
+        {
+            used_cookies = true;
+            let cookie_args = tool.lookup(&source_url, Some(&job_cookie));
+            result = Running::start(&yt_dlp_path, cookie_args, ws.dir()).and_then(|running| {
+                running.wait_for_output(&cancel, Some(Duration::from_secs(30)))
+            });
+            let _ = fs::remove_file(&job_cookie);
+        }
+    }
+    state.finish_request(&request_id);
+    let _ = ws.cleanup();
+
+    let finished = result?;
+    if !finished.status.success() {
+        let private = Private {
+            home: None,
+            cookies: None,
+        };
+        return Err(ytdlp_error(&finished.log, &private));
+    }
+
+    let mut probed = parse_probe_json(
+        &finished.stdout,
+        platform,
+        expected_id.as_deref(),
+        start_hint_ms,
+        used_cookies,
+    )?;
+
+    if let Some(ref thumb_url) = probed.thumbnail_url
+        && let Ok(img) = fetch_pinned_image_blocking(thumb_url)
+    {
+        let thumbs_dir = paths.cache_root().join("thumbs");
+        if fs::create_dir_all(&thumbs_dir).is_ok() {
+            let ext = match img.mime {
+                "image/png" => "png",
+                "image/webp" => "webp",
+                _ => "jpg",
+            };
+            let file_path = thumbs_dir.join(format!("{}.{ext}", sha256_hex(thumb_url.as_bytes())));
+            if fs::write(&file_path, &img.bytes).is_ok()
+                && let Ok(token) = state.register_media_file(file_path, img.mime)
+            {
+                probed.info.thumb_token = Some(token);
+            }
+        }
+    }
+
+    let info = probed.info.clone();
+    state.cache_probed_source(probed);
+    Ok(info)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeRangeArg {
+    pub in_ms: u64,
+    pub out_ms: u64,
+}
+
+#[tauri::command]
+pub fn prepare_preview(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    source_key: String,
+    window_range: Option<TimeRangeArg>,
+    force_proxy: Option<bool>,
+) -> Result<String, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.require_onboarding()?;
+    let source = state
+        .source_descriptor(&source_key)
+        .ok_or_else(|| AppError {
+            code: ErrorCode::SourceNotProbed,
+            retryable: true,
+            detail_redacted: "source must be probed before previewing".into(),
+        })?;
+    let tools = state.resolve_tool_runtime()?;
+    let paths = state.storage_paths();
+    let codec_support = state.codec_support();
+    let engine = state.job_engine();
+    let cache = state.cache();
+    let req_window = window_range.map(|r| (r.in_ms, r.out_ms));
+
+    let request = JobRequest {
+        idempotency_key: None,
+        parent_job_id: None,
+        snapshot: JobSnapshot {
+            kind: JobKind::Preview,
+            edl_rev: None,
+            items: vec![JobSnapshotItem {
+                index: 0,
+                clip_id: None,
+                source_key: Some(source_key.clone()),
+                output_dir: paths.proxies_cache_dir(),
+                output_name: "preview.mp4".into(),
+                estimated_bytes: None,
+                payload: serde_json::json!({ "window": req_window, "force_proxy": force_proxy.unwrap_or(false) }).to_string(),
+            }],
+        },
+        available_space_override: None,
+    };
+    let (job_id, is_new) = engine.register(&request)?;
+    if is_new {
+        let job_id_bg = job_id.clone();
+        let params = PreviewParams {
+            source,
+            window: req_window,
+            force_proxy: force_proxy.unwrap_or(false),
+            codec_support,
+            tools,
+            paths,
+        };
+        std::thread::spawn(move || {
+            let _ = engine.execute_registered(&job_id_bg, None, |ctx, _| {
+                let prepared = run_prepare_preview(ctx, &cache, &params)?;
+                if let Some(app_state) = app.try_state::<AppState>() {
+                    let token = app_state
+                        .register_media_file(prepared.file_path.clone(), prepared.mime)?;
+                    let payload = serde_json::json!({
+                        "source_key": params.source.source_key,
+                        "media_token": token,
+                        "path": prepared.ready_path,
+                        "window": prepared.window.map(|(in_ms, out_ms)| serde_json::json!({ "in_ms": in_ms, "out_ms": out_ms })),
+                        "media_origin_ms": prepared.media_origin_ms,
+                    });
+                    let _ = app.emit("preview://ready", payload);
+                }
+                Ok(ItemOutcome {
+                    output_name: None,
+                    actual_in_ms: prepared.window.map(|(s, _)| s),
+                    actual_out_ms: prepared.window.map(|(_, e)| e),
+                    qc: None,
+                })
+            });
+        });
+    }
+    Ok(job_id)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn quick_export(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    idempotency_key: String,
+    source_key: String,
+    range: Option<TimeRangeArg>,
+    quality: Quality,
+    cut: Cut,
+) -> Result<String, AppError> {
+    check_window_allowed(window.label(), WindowScope::QuickOnly)?;
+    state.require_onboarding()?;
+    let source = state
+        .source_descriptor(&source_key)
+        .ok_or_else(|| AppError {
+            code: ErrorCode::SourceNotProbed,
+            retryable: true,
+            detail_redacted: "source must be probed before export".into(),
+        })?;
+    let tools = state.resolve_tool_runtime()?;
+    let paths = state.storage_paths();
+    let output_dir = state.resolve_output_dir();
+    let range_tuple = range.map(|r| (r.in_ms, r.out_ms));
+    let output_name = clip_output_name(
+        &source.title,
+        source.platform,
+        &source.media_id,
+        range_tuple,
+        "mp4",
+    );
+
+    let engine = state.job_engine();
+    let cache = state.cache();
+    let request = JobRequest {
+        idempotency_key: Some(idempotency_key),
+        parent_job_id: None,
+        snapshot: JobSnapshot {
+            kind: JobKind::QuickExport,
+            edl_rev: None,
+            items: vec![JobSnapshotItem {
+                index: 0,
+                clip_id: None,
+                source_key: Some(source_key),
+                output_dir: output_dir.clone(),
+                output_name: output_name.clone(),
+                estimated_bytes: None,
+                payload:
+                    serde_json::json!({ "range": range_tuple, "quality": quality, "cut": cut })
+                        .to_string(),
+            }],
+        },
+        available_space_override: None,
+    };
+    let cookie_file = state.platform_cookie_path(source.platform);
+    let (job_id, is_new) = engine.register(&request)?;
+    if is_new {
+        let job_id_bg = job_id.clone();
+        let params = QuickExportParams {
+            source,
+            range: range_tuple,
+            cut,
+            quality,
+            cookie_file,
+            output_dir: output_dir.clone(),
+            output_name,
+            tools,
+            paths,
+        };
+        std::thread::spawn(move || {
+            let summary = engine.execute_registered(&job_id_bg, None, |ctx, _| {
+                run_quick_export(ctx, &cache, &params)
+            });
+            if summary.state == JobState::Completed
+                && let Some(file_name) = summary
+                    .items
+                    .first()
+                    .and_then(|item| item.output_name.as_deref())
+                && let Some(app_state) = app.try_state::<AppState>()
+            {
+                app_state.register_job_output(job_id_bg, output_dir.join(file_name));
+            }
+        });
+    }
+    Ok(job_id)
+}
+
+#[tauri::command]
+pub fn job_cancel(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    let _ = state.cancel_job(&job_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn doctor_pick_tool(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    tool: ToolId,
+) -> Result<Option<ToolReport>, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let picked = app.dialog().file().blocking_pick_file();
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = file_path.into_path().map_err(|_| AppError {
+        code: ErrorCode::ToolRejectedShim,
+        retryable: false,
+        detail_redacted: "selected path is not a filesystem path".into(),
+    })?;
+    let report = state.set_pinned_tool(tool, Some(path))?;
+    if let Some(scan) = state.cached_scan() {
+        let _ = app.emit("doctor://changed", &scan.reports);
+    }
+    Ok(Some(report))
+}
+
+#[tauri::command]
+pub fn doctor_reset_tool(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    tool: ToolId,
+) -> Result<ToolReport, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let report = state.set_pinned_tool(tool, None)?;
+    if let Some(scan) = state.cached_scan() {
+        let _ = app.emit("doctor://changed", &scan.reports);
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+pub fn doctor_plan(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    action: DoctorAction,
+    tool: ToolId,
+    target: Option<String>,
+) -> Result<DoctorPlanPreview, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.create_doctor_plan(action, tool, target)
+}
+
+#[tauri::command]
+pub fn doctor_run_plan(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    plan_id: String,
+) -> Result<String, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let preview = state.peek_doctor_plan(&plan_id)?;
+    let mut prompt = format!(
+        "Run package manager command?\n\n{}",
+        preview.command_preview
+    );
+    if let Some(ref hint) = preview.rollback_hint {
+        prompt.push_str("\n\n");
+        prompt.push_str(hint);
+    }
+    let confirmed = app
+        .dialog()
+        .message(prompt)
+        .title("Tool Doctor")
+        .kind(MessageDialogKind::Warning)
+        .buttons(MessageDialogButtons::OkCancel)
+        .blocking_show();
+    if !confirmed {
+        return Err(AppError {
+            code: ErrorCode::JobCancelled,
+            retryable: false,
+            detail_redacted: "user cancelled tool installation plan".into(),
+        });
+    }
+
+    let plan = state.take_doctor_plan(&plan_id)?;
+    let engine = state.job_engine();
+    let paths = state.storage_paths();
+    let request = JobRequest {
+        idempotency_key: None,
+        parent_job_id: None,
+        snapshot: JobSnapshot {
+            kind: JobKind::Doctor,
+            edl_rev: None,
+            items: vec![JobSnapshotItem {
+                index: 0,
+                clip_id: None,
+                source_key: None,
+                output_dir: paths.data_dir.clone(),
+                output_name: "doctor".into(),
+                estimated_bytes: None,
+                payload: plan.command_preview.clone(),
+            }],
+        },
+        available_space_override: None,
+    };
+    let (job_id, _) = engine.register(&request)?;
+    let job_id_bg = job_id.clone();
+    std::thread::spawn(move || {
+        let _ = engine.execute_registered(&job_id_bg, None, |ctx, _| {
+            ctx.set_stage(JobState::Processing)?;
+            let mut cmd = Command::new(&plan.manager_path);
+            cmd.args(&plan.args);
+            cmd.env_clear();
+            cmd.envs(filtered_manager_env());
+            #[cfg(windows)]
+            if plan.manager == ask2clip_core::dto::ToolManager::Winget {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+                cmd.creation_flags(CREATE_NEW_CONSOLE);
+            }
+            let status = cmd.status().map_err(|_| AppError {
+                code: ErrorCode::DoctorCommandFailed,
+                retryable: true,
+                detail_redacted: "failed to execute package manager".into(),
+            })?;
+            if let Some(app_state) = app.try_state::<AppState>() {
+                let reports = app_state.scan_tools();
+                let _ = app.emit("doctor://changed", &reports);
+            }
+            if !status.success() {
+                return Err(AppError {
+                    code: ErrorCode::DoctorCommandFailed,
+                    retryable: true,
+                    detail_redacted: "package manager exited with non-zero status".into(),
+                });
+            }
+            Ok(ItemOutcome {
+                output_name: None,
+                actual_in_ms: None,
+                actual_out_ms: None,
+                qc: None,
+            })
+        });
+    });
+    Ok(job_id)
+}
+
+#[tauri::command]
+pub fn edl_get_board(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<BoardView, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.board_get()
+}
+
+#[tauri::command]
+pub fn edl_recover_board(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    action: RecoverAction,
+) -> Result<BoardView, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let view = state.board_recover(action)?;
+    let _ = app.emit("edl://changed", serde_json::json!({ "rev": view.rev }));
+    Ok(view)
+}
+
+#[tauri::command]
+pub fn edl_apply_ops(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    base_rev: u64,
+    ops: Vec<BoardOp>,
+) -> Result<BoardApplyResult, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    let res = state.board_apply_ops(base_rev, &ops)?;
+    let _ = app.emit("edl://changed", serde_json::json!({ "rev": res.rev }));
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn edl_undo(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    let rev = state.board_undo()?;
+    let _ = app.emit("edl://changed", serde_json::json!({ "rev": rev }));
+    Ok(serde_json::json!({ "rev": rev }))
+}
+
+#[tauri::command]
+pub fn edl_redo(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    let rev = state.board_redo()?;
+    let _ = app.emit("edl://changed", serde_json::json!({ "rev": rev }));
+    Ok(serde_json::json!({ "rev": rev }))
+}
+
+#[tauri::command]
+pub fn edl_export_file(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let bytes = state.board_export_bytes()?;
+    let Some(picked) = app
+        .dialog()
+        .file()
+        .add_filter("Clip EDL JSON", &["json"])
+        .set_file_name("board.edl.json")
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = picked.into_path().map_err(|_| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: false,
+        detail_redacted: "selected save path is not a filesystem path".into(),
+    })?;
+    fs::write(path, bytes).map_err(|_| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: true,
+        detail_redacted: "failed writing EDL file".into(),
+    })?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn edl_import_file(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Option<BoardView>, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let Some(picked) = app
+        .dialog()
+        .file()
+        .add_filter("Clip EDL JSON", &["json"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+    let path = picked.into_path().map_err(|_| AppError {
+        code: ErrorCode::EdlInvalid,
+        retryable: false,
+        detail_redacted: "selected import path is not a filesystem path".into(),
+    })?;
+    let bytes = fs::read(path).map_err(|_| AppError {
+        code: ErrorCode::EdlInvalid,
+        retryable: false,
+        detail_redacted: "failed reading EDL file".into(),
+    })?;
+    let view = state.board_import_bytes(&bytes)?;
+    let _ = app.emit("edl://changed", serde_json::json!({ "rev": view.rev }));
+    Ok(Some(view))
+}
+
+#[tauri::command]
+pub fn fetch_storyboard(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    source_key: String,
+) -> Result<Vec<StoryboardSprite>, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.require_onboarding()?;
+    let probed = state
+        .get_fresh_probed_source(&source_key)
+        .ok_or_else(|| AppError {
+            code: ErrorCode::SourceNotProbed,
+            retryable: true,
+            detail_redacted: "source must be probed before fetching storyboard".into(),
+        })?;
+    let sheets = parse_storyboard_sheets(&probed.raw_json);
+    let paths = state.storage_paths();
+    let dir = paths.cache_root().join("thumbs");
+    let _ = fs::create_dir_all(&dir);
+    let mut sprites = Vec::new();
+    for sheet in sheets.into_iter().take(6) {
+        if let Ok(img) = fetch_pinned_image_blocking(&sheet.url) {
+            let ext = match img.mime {
+                "image/png" => "png",
+                "image/webp" => "webp",
+                _ => "jpg",
+            };
+            let file_path = dir.join(format!("sb_{}.{ext}", sha256_hex(sheet.url.as_bytes())));
+            if fs::write(&file_path, &img.bytes).is_ok()
+                && let Ok(token) = state.register_media_file(file_path, img.mime)
+            {
+                sprites.push(StoryboardSprite {
+                    media_token: token,
+                    cols: sheet.cols,
+                    rows: sheet.rows,
+                    tile_w: sheet.tile_w,
+                    tile_h: sheet.tile_h,
+                    start_ms: sheet.start_ms,
+                    interval_ms: sheet.interval_ms,
+                    count: sheet.count,
+                });
+            }
+        }
+    }
+    Ok(sprites)
+}
+
+#[tauri::command]
+pub fn search_sources(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+    queries: Vec<String>,
+) -> Result<Vec<Candidate>, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.require_onboarding()?;
+    let tools = state.resolve_tool_runtime()?;
+    let paths = state.storage_paths();
+    let ws = JobWorkspace::create(&paths, &format!("search-{request_id}"))?;
+    let js_ref = tools.js_runtime.as_ref().map(|(k, p)| (*k, p.as_path()));
+    let ytdlp_cache = paths.ytdlp_cache_dir();
+    let ytdlp = YtDlp {
+        js_runtime: js_ref,
+        allow_remote_components: tools.allow_remote_components,
+        ffmpeg_dir: tools.ffmpeg.parent(),
+        cache_dir: &ytdlp_cache,
+        job_dir: ws.dir(),
+        paced: queries.len() > 1,
+    };
+    let cancel = state.register_request(request_id.clone());
+    let mut seen = std::collections::HashSet::new();
+    let mut all = Vec::new();
+    for query in queries.into_iter().take(5) {
+        let Some(args) = ytdlp.search(&query) else {
+            continue;
+        };
+        let res = Running::start(&tools.yt_dlp, args, ws.dir())
+            .and_then(|r| r.wait_for_output(&cancel, Some(Duration::from_secs(30))));
+        match res {
+            Ok(fin) if fin.status.success() => {
+                if let Ok(items) = parse_search_candidates(&fin.stdout) {
+                    for c in items {
+                        if seen.insert(c.source_key.clone()) && all.len() < 10 {
+                            all.push(c);
+                        }
+                    }
+                }
+            }
+            Ok(fin) => {
+                let err = ytdlp_error(&fin.log, &Private::default());
+                if matches!(
+                    err.code,
+                    ErrorCode::SourceBotCheck | ErrorCode::SourceRateLimited
+                ) {
+                    state.finish_request(&request_id);
+                    let _ = ws.cleanup();
+                    return Err(err);
+                }
+            }
+            Err(err) => {
+                state.finish_request(&request_id);
+                let _ = ws.cleanup();
+                return Err(err);
+            }
+        }
+    }
+    state.finish_request(&request_id);
+    let _ = ws.cleanup();
+    Ok(all)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptItemArg {
+    pub source_key: String,
+    pub lang: Option<String>,
+}
+
+#[tauri::command]
+pub fn fetch_transcripts(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    items: Vec<TranscriptItemArg>,
+) -> Result<String, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.require_onboarding()?;
+    if items.is_empty() {
+        return Err(AppError {
+            code: ErrorCode::RangeInvalid,
+            retryable: false,
+            detail_redacted: "at least one source_key is required".into(),
+        });
+    }
+    let tools = state.resolve_tool_runtime()?;
+    let paths = state.storage_paths();
+    let engine = state.job_engine();
+    let mut resolved_items = Vec::new();
+    let mut snap_items = Vec::new();
+    for (idx, arg) in items.into_iter().enumerate() {
+        let probed = state.get_fresh_probed_source(&arg.source_key);
+        let lang = probed
+            .as_ref()
+            .and_then(|p| pick_subtitle_lang(&p.info.subtitles, arg.lang.as_deref()));
+        snap_items.push(JobSnapshotItem {
+            index: idx as u32,
+            clip_id: None,
+            source_key: Some(arg.source_key.clone()),
+            output_dir: paths.transcripts_cache_dir(),
+            output_name: format!("subs_{idx}.vtt"),
+            estimated_bytes: None,
+            payload: lang.clone().unwrap_or_default(),
+        });
+        resolved_items.push((arg.source_key, probed, lang));
+    }
+    let request = JobRequest {
+        idempotency_key: None,
+        parent_job_id: None,
+        snapshot: JobSnapshot {
+            kind: JobKind::Transcripts,
+            edl_rev: None,
+            items: snap_items,
+        },
+        available_space_override: None,
+    };
+    let (job_id, is_new) = engine.register(&request)?;
+    if is_new {
+        let job_id_bg = job_id.clone();
+        std::thread::spawn(move || {
+            let _ = engine.execute_registered(&job_id_bg, None, |ctx, snap| {
+                ctx.set_stage(JobState::Fetching)?;
+                let (source_key, probed_opt, lang_opt) = &resolved_items[snap.index as usize];
+                let Some(probed) = probed_opt else {
+                    return Err(AppError {
+                        code: ErrorCode::SourceNotProbed,
+                        retryable: true,
+                        detail_redacted: "source not probed".into(),
+                    });
+                };
+                if probed.info.login_required {
+                    return Err(AppError {
+                        code: ErrorCode::TranscriptUnavailable,
+                        retryable: false,
+                        detail_redacted: "transcript unavailable for login-required source".into(),
+                    });
+                }
+                let Some(lang) = lang_opt else {
+                    return Err(AppError {
+                        code: ErrorCode::TranscriptUnavailable,
+                        retryable: false,
+                        detail_redacted: "no subtitles available for this source".into(),
+                    });
+                };
+                let src_url = SourceUrl::new(
+                    probed.info.platform,
+                    &probed.info.media_id,
+                    &probed.info.url,
+                )
+                .ok_or_else(|| AppError {
+                    code: ErrorCode::UrlUnsupported,
+                    retryable: false,
+                    detail_redacted: "invalid source URL".into(),
+                })?;
+                let ytdlp_cache = paths.ytdlp_cache_dir();
+                let ws_dir = ctx.workspace_dir().to_path_buf();
+                let js_ref = tools.js_runtime.as_ref().map(|(k, p)| (*k, p.as_path()));
+                let ytdlp = YtDlp {
+                    js_runtime: js_ref,
+                    allow_remote_components: tools.allow_remote_components,
+                    ffmpeg_dir: tools.ffmpeg.parent(),
+                    cache_dir: &ytdlp_cache,
+                    job_dir: &ws_dir,
+                    paced: resolved_items.len() > 1,
+                };
+                let args = ytdlp.subtitles(&src_url, lang).ok_or_else(|| AppError {
+                    code: ErrorCode::TranscriptUnavailable,
+                    retryable: false,
+                    detail_redacted: "invalid subtitle language tag".into(),
+                })?;
+                let res = ctx.run_process(
+                    &tools.yt_dlp,
+                    args,
+                    Some(Duration::from_secs(60)),
+                    None,
+                    |_| {},
+                )?;
+                if !res.status.success() {
+                    return Err(AppError {
+                        code: ErrorCode::TranscriptUnavailable,
+                        retryable: true,
+                        detail_redacted: "failed downloading subtitles".into(),
+                    });
+                }
+                let vtt_file = fs::read_dir(&ws_dir)
+                    .ok()
+                    .and_then(|entries| {
+                        entries
+                            .filter_map(Result::ok)
+                            .map(|e| e.path())
+                            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("vtt"))
+                    })
+                    .ok_or_else(|| AppError {
+                        code: ErrorCode::TranscriptUnavailable,
+                        retryable: false,
+                        detail_redacted: "subtitle file was not produced".into(),
+                    })?;
+                let raw = fs::read_to_string(&vtt_file).map_err(|_| AppError {
+                    code: ErrorCode::TranscriptUnavailable,
+                    retryable: false,
+                    detail_redacted: "failed reading subtitle VTT".into(),
+                })?;
+                let cues = parse_vtt(&raw);
+                if let Some(app_state) = app.try_state::<AppState>() {
+                    app_state.store_transcript(source_key.clone(), lang.clone(), cues);
+                }
+                Ok(ItemOutcome {
+                    output_name: None,
+                    actual_in_ms: None,
+                    actual_out_ms: None,
+                    qc: None,
+                })
+            });
+        });
+    }
+    Ok(job_id)
+}
+
+#[tauri::command]
+pub fn transcript_get(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    source_key: String,
+    lang: String,
+    range: Option<TimeRangeArg>,
+) -> Result<Vec<Cue>, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    let cues = state
+        .get_transcript(&source_key, &lang)
+        .ok_or_else(|| AppError {
+            code: ErrorCode::TranscriptUnavailable,
+            retryable: true,
+            detail_redacted: "transcript not loaded for this source".into(),
+        })?;
+    if let Some(r) = range {
+        return Ok(cues
+            .into_iter()
+            .filter(|c| c.end_ms > r.in_ms && c.start_ms < r.out_ms)
+            .collect());
+    }
+    Ok(cues)
+}
+
+#[tauri::command]
+pub fn transcript_search_local(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    source_key: String,
+    terms: Vec<String>,
+) -> Result<Vec<Hit>, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    let cues = state.get_transcript(&source_key, "").unwrap_or_default();
+    let chapters = state
+        .get_fresh_probed_source(&source_key)
+        .map(|p| p.info.chapters)
+        .unwrap_or_default();
+    Ok(search_local_transcript(&cues, &chapters, &terms))
+}
+
+#[tauri::command]
+pub fn export_board(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    idempotency_key: String,
+    base_rev: u64,
+) -> Result<Value, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.require_onboarding()?;
+    let edl = state.board_snapshot()?;
+    if edl.rev != base_rev {
+        return Err(AppError {
+            code: ErrorCode::EdlRevisionConflict,
+            retryable: true,
+            detail_redacted: "board revision changed; reload before exporting".into(),
+        });
+    }
+    if edl.sequence.is_empty() {
+        return Err(AppError {
+            code: ErrorCode::RangeInvalid,
+            retryable: false,
+            detail_redacted: "board has no clips to export".into(),
+        });
+    }
+    let tools = state.resolve_tool_runtime()?;
+    let paths = state.storage_paths();
+    let output_dir = state.resolve_output_dir();
+    let engine = state.job_engine();
+    let cache = state.cache();
+
+    let mut clip_inputs: Vec<(QuickExportParams, CompositeClipInput)> = Vec::new();
+    let mut snap_items: Vec<JobSnapshotItem> = Vec::new();
+
+    for (idx, clip_id) in edl.sequence.iter().enumerate() {
+        let clip = edl
+            .clips
+            .iter()
+            .find(|c| &c.clip_id == clip_id)
+            .ok_or_else(|| AppError {
+                code: ErrorCode::EdlInvalid,
+                retryable: false,
+                detail_redacted: "sequence references missing clip".into(),
+            })?;
+        let edl_src = edl
+            .sources
+            .iter()
+            .find(|s| s.source_id == clip.source_id)
+            .ok_or_else(|| AppError {
+                code: ErrorCode::EdlInvalid,
+                retryable: false,
+                detail_redacted: "clip references missing source".into(),
+            })?;
+        let source_key = format!(
+            "{}:{}",
+            match edl_src.platform {
+                Platform::Youtube => "youtube",
+                Platform::Tiktok => "tiktok",
+                Platform::X => "x",
+                Platform::Threads => "threads",
+            },
+            edl_src.media_id
+        );
+        let desc = state
+            .source_descriptor(&source_key)
+            .unwrap_or(SourceDescriptor {
+                source_key: source_key.clone(),
+                platform: edl_src.platform,
+                media_id: edl_src.media_id.clone(),
+                canonical_url: edl_src.url.clone(),
+                title: edl_src.title.clone(),
+                duration_ms: edl_src.duration_ms,
+                duration_precision: ask2clip_core::dto::DurationPrecision::Approx,
+                preview_tier: ask2clip_core::preview::classify_preview_tier(
+                    edl_src.duration_ms,
+                    None,
+                ),
+                login_required: edl_src.login_required,
+                raw_lookup_json: None,
+            });
+        let cookie_file = state.platform_cookie_path(desc.platform);
+        let out_name = clip_output_name(
+            &desc.title,
+            desc.platform,
+            &desc.media_id,
+            Some((clip.in_ms, clip.out_ms)),
+            "mp4",
+        );
+        snap_items.push(JobSnapshotItem {
+            index: idx as u32,
+            clip_id: Some(clip.clip_id.clone()),
+            source_key: Some(source_key),
+            output_dir: output_dir.clone(),
+            output_name: out_name.clone(),
+            estimated_bytes: None,
+            payload: serde_json::json!({
+                "in_ms": clip.in_ms,
+                "out_ms": clip.out_ms,
+                "cut": edl.export.cut,
+                "quality": edl.export.quality,
+            })
+            .to_string(),
+        });
+        clip_inputs.push((
+            QuickExportParams {
+                source: desc.clone(),
+                range: Some((clip.in_ms, clip.out_ms)),
+                cut: edl.export.cut,
+                quality: edl.export.quality,
+                cookie_file: cookie_file.clone(),
+                output_dir: output_dir.clone(),
+                output_name: out_name,
+                tools: tools.clone(),
+                paths: paths.clone(),
+            },
+            CompositeClipInput {
+                clip_id: clip.clip_id.clone(),
+                source: desc,
+                in_ms: clip.in_ms,
+                out_ms: clip.out_ms,
+                cookie_file,
+            },
+        ));
+    }
+
+    match edl.export.mode {
+        ExportMode::Individual => {
+            let request = JobRequest {
+                idempotency_key: Some(idempotency_key),
+                parent_job_id: None,
+                snapshot: JobSnapshot {
+                    kind: JobKind::BoardIndividual,
+                    edl_rev: Some(edl.rev),
+                    items: snap_items,
+                },
+                available_space_override: None,
+            };
+            let (job_id, is_new) = engine.register(&request)?;
+            if is_new {
+                let job_id_bg = job_id.clone();
+                let individual_params: Vec<QuickExportParams> =
+                    clip_inputs.into_iter().map(|(q, _)| q).collect();
+                let param_map: std::collections::HashMap<u32, QuickExportParams> =
+                    individual_params
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, p)| (idx as u32, p.clone()))
+                        .collect();
+                state.store_batch_item_params(job_id.clone(), param_map);
+                std::thread::spawn(move || {
+                    let summary = engine.execute_registered(&job_id_bg, None, |ctx, item| {
+                        run_quick_export(ctx, &cache, &individual_params[item.index as usize])
+                    });
+                    if let Some(first_name) =
+                        summary.items.iter().find_map(|i| i.output_name.as_deref())
+                        && let Some(app_state) = app.try_state::<AppState>()
+                    {
+                        app_state.register_job_output(job_id_bg, output_dir.join(first_name));
+                    }
+                });
+            }
+            Ok(serde_json::json!({ "job_id": job_id, "resolved_export": edl.export }))
+        }
+        ExportMode::Composite => {
+            let comp_name = composite_output_name(now_utc_secs());
+            let request = JobRequest {
+                idempotency_key: Some(idempotency_key),
+                parent_job_id: None,
+                snapshot: JobSnapshot {
+                    kind: JobKind::BoardComposite,
+                    edl_rev: Some(edl.rev),
+                    items: vec![JobSnapshotItem {
+                        index: 0,
+                        clip_id: None,
+                        source_key: None,
+                        output_dir: output_dir.clone(),
+                        output_name: comp_name,
+                        estimated_bytes: None,
+                        payload: serde_json::to_string(&edl.export).unwrap_or_default(),
+                    }],
+                },
+                available_space_override: None,
+            };
+            let (job_id, is_new) = engine.register(&request)?;
+            if is_new {
+                let job_id_bg = job_id.clone();
+                let comp_params = CompositeExportParams {
+                    edl: (*edl).clone(),
+                    clips: clip_inputs.into_iter().map(|(_, c)| c).collect(),
+                    output_dir: output_dir.clone(),
+                    tools,
+                    paths,
+                };
+                std::thread::spawn(move || {
+                    let summary = engine.execute_registered(&job_id_bg, None, |ctx, _| {
+                        run_composite_export(ctx, &cache, &comp_params)
+                    });
+                    if summary.state == JobState::Completed
+                        && let Some(file_name) =
+                            summary.items.first().and_then(|i| i.output_name.as_deref())
+                        && let Some(app_state) = app.try_state::<AppState>()
+                    {
+                        app_state.register_job_output(job_id_bg, output_dir.join(file_name));
+                    }
+                });
+            }
+            Ok(serde_json::json!({ "job_id": job_id, "resolved_export": edl.export }))
+        }
+    }
+}
+
+#[tauri::command]
+pub fn job_retry_failed(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    idempotency_key: String,
+    job_id: String,
+) -> Result<Value, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let engine = state.job_engine();
+    let cache = state.cache();
+    let mut stored_params = state
+        .get_batch_item_params(&job_id)
+        .ok_or_else(|| AppError {
+            code: ErrorCode::InternalStateError,
+            retryable: false,
+            detail_redacted: "original batch job parameters unavailable for retry".into(),
+        })?;
+    for params in stored_params.values_mut() {
+        params.cookie_file = state.platform_cookie_path(params.source.platform);
+    }
+    let req = engine.build_retry_failed_request(&job_id, Some(idempotency_key))?;
+    let (new_id, is_new) = engine.register(&req)?;
+    if is_new {
+        state.store_batch_item_params(new_id.clone(), stored_params.clone());
+        let new_id_bg = new_id.clone();
+        std::thread::spawn(move || {
+            let summary = engine.execute_registered(&new_id_bg, None, |ctx, item| {
+                let params = stored_params.get(&item.index).ok_or_else(|| AppError {
+                    code: ErrorCode::InternalStateError,
+                    retryable: false,
+                    detail_redacted: "missing retry item parameters".into(),
+                })?;
+                run_quick_export(ctx, &cache, params)
+            });
+            if let Some(first_item) = summary.items.iter().find(|i| i.output_name.is_some())
+                && let Some(out_name) = first_item.output_name.as_deref()
+                && let Some(params) = stored_params.get(&first_item.index)
+                && let Some(app_state) = app.try_state::<AppState>()
+            {
+                app_state.register_job_output(new_id_bg, params.output_dir.join(out_name));
+            }
+        });
+    }
+    Ok(serde_json::json!({ "job_id": new_id, "parent_job_id": job_id }))
+}
+
+#[tauri::command]
+pub fn cache_get_usage(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Value, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let usage = state.cache_usage();
+    Ok(serde_json::json!({
+        "sources_bytes": usage.sources_bytes,
+        "proxies_bytes": usage.proxies_bytes,
+        "transcripts_bytes": usage.transcripts_bytes,
+        "ytdlp_bytes": usage.ytdlp_bytes,
+        "total_bytes": usage.total_bytes(),
+    }))
+}
+
+#[tauri::command]
+pub fn cache_clear(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    kind: Option<CacheKind>,
+) -> Result<Value, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let usage = state.cache_clear(kind);
+    Ok(serde_json::json!({
+        "sources_bytes": usage.sources_bytes,
+        "proxies_bytes": usage.proxies_bytes,
+        "transcripts_bytes": usage.transcripts_bytes,
+        "ytdlp_bytes": usage.ytdlp_bytes,
+        "total_bytes": usage.total_bytes(),
+    }))
+}
+
+#[tauri::command]
+pub fn diagnostics_export(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<bool, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let bytes = state.export_diagnostics_json()?;
+    let Some(picked) = app
+        .dialog()
+        .file()
+        .add_filter("Diagnostics JSON", &["json"])
+        .set_file_name("ask2clip-diagnostics.json")
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = picked.into_path().map_err(|_| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: false,
+        detail_redacted: "selected save path is not a filesystem path".into(),
+    })?;
+    fs::write(path, bytes).map_err(|_| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: true,
+        detail_redacted: "failed writing diagnostics file".into(),
+    })?;
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn cookies_set_file(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    platform: Platform,
+) -> Result<Option<Settings>, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let Some(picked) = app
+        .dialog()
+        .file()
+        .add_filter("Netscape Cookies", &["txt"])
+        .blocking_pick_file()
+    else {
+        return Ok(None);
+    };
+    let path = picked.into_path().map_err(|_| AppError {
+        code: ErrorCode::CookieFileInvalid,
+        retryable: false,
+        detail_redacted: "selected cookie path is not a filesystem path".into(),
+    })?;
+    state.set_cookie_file(platform, &path).map(Some)
+}
+
+#[tauri::command]
+pub fn cookies_clear(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    platform: Platform,
+) -> Result<Settings, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.clear_cookie_file(platform)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AiScopeArg {
+    pub source_keys: Vec<String>,
+}
+
+#[tauri::command]
+pub fn secrets_has_key(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<bool, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.secrets_has_key(&provider)
+}
+
+#[tauri::command]
+pub fn secrets_set_key(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    provider: String,
+    key: String,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.secrets_set_key(&provider, &key)
+}
+
+#[tauri::command]
+pub fn secrets_clear_key(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    provider: String,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.secrets_clear_key(&provider)
+}
+
+#[tauri::command]
+pub fn ai_get_gate_status(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<BackendGateStatus>, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    Ok(state.ai_gate_status())
+}
+
+#[tauri::command]
+pub fn ai_diagnose_backend(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    backend: String,
+    live_probe: bool,
+) -> Result<BackendGateStatus, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.ai_diagnose_backend(&backend, live_probe)
+}
+
+#[tauri::command]
+pub fn ai_set_consent(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    backend: String,
+    policy_version: u32,
+    granted: bool,
+) -> Result<Vec<BackendGateStatus>, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    state.ai_set_consent(&backend, policy_version, granted)
+}
+
+#[tauri::command]
+pub fn ai_preview_request(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    kind: AiRequestKind,
+    intent: String,
+    scope: Option<AiScopeArg>,
+    exclude_inspected: Option<bool>,
+) -> Result<AiPreview, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.require_onboarding()?;
+    if kind == AiRequestKind::SearchPlan && window.label() != "workbench" {
+        return Err(AppError {
+            code: ErrorCode::WindowNotAllowed,
+            retryable: false,
+            detail_redacted: "search_plan is only allowed in workbench window".into(),
+        });
+    }
+    let keys = scope.map(|s| s.source_keys).unwrap_or_default();
+    if window.label() == "quick" && keys.len() > 1 {
+        return Err(AppError {
+            code: ErrorCode::WindowNotAllowed,
+            retryable: false,
+            detail_redacted: "quick window only supports single-source AI requests".into(),
+        });
+    }
+    state.ai_create_preview(kind, &intent, &keys, exclude_inspected.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn ai_submit(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    preview_id: String,
+) -> Result<String, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.require_onboarding()?;
+    let (pending, api_key) = state.ai_take_for_submit(&preview_id)?;
+    let rand_id = ask2clip_core::preview::generate_media_token()?;
+    let request_id = format!("aireq_{rand_id}");
+    let cancel = state.register_request(request_id.clone());
+    let req_id_bg = request_id.clone();
+
+    let _ = app.emit(
+        "ai://state",
+        serde_json::json!({ "request_id": req_id_bg, "state": "running" }),
+    );
+    std::thread::spawn(move || {
+        let outcome = execute_mode1_blocking(&pending, api_key.as_deref(), req_id_bg.clone());
+        let cancelled = cancel.is_cancelled();
+        if let Some(app_state) = app.try_state::<AppState>() {
+            app_state.finish_request(&req_id_bg);
+            match outcome {
+                Ok(result) if !cancelled => {
+                    let dropped = result.dropped_count;
+                    let mut by_source = std::collections::HashMap::new();
+                    for (cref, ctx) in &pending.candidate_contexts {
+                        if let Some(w) = pending.assembled.sent_windows.get(cref) {
+                            by_source.insert(ctx.source_key.clone(), w.clone());
+                        }
+                    }
+                    app_state.ai_store_result(result, by_source);
+                    let _ = app.emit(
+                        "ai://state",
+                        serde_json::json!({
+                            "request_id": req_id_bg,
+                            "state": "completed",
+                            "dropped_count": dropped,
+                        }),
+                    );
+                }
+                _ => {
+                    let _ = app.emit(
+                        "ai://state",
+                        serde_json::json!({
+                            "request_id": req_id_bg,
+                            "state": if cancelled { "cancelled" } else { "failed" },
+                            "outcome_uncertain": cancelled,
+                        }),
+                    );
+                }
+            }
+        }
+    });
+    Ok(request_id)
+}
+
+#[tauri::command]
+pub fn ai_get_result(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<AiResult, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.ai_get_result(&request_id).ok_or_else(|| AppError {
+        code: ErrorCode::InternalStateError,
+        retryable: false,
+        detail_redacted: "AI result not found for request_id".into(),
+    })
+}
+
+#[tauri::command]
+pub fn ai_cancel(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.cancel_request(&request_id);
+    Ok(())
+}
+
+pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
+    tauri::generate_handler![
+        app_get_bootstrap,
+        app_get_status,
+        app_open_link,
+        window_open_workbench,
+        window_hide_quick,
+        window_report_painted,
+        onboarding_complete,
+        detect_source_url,
+        codec_probe_report,
+        probe_source,
+        fetch_storyboard,
+        prepare_preview,
+        quick_draft_save,
+        quick_draft_get,
+        quick_export,
+        edl_get_board,
+        edl_recover_board,
+        edl_apply_ops,
+        edl_undo,
+        edl_redo,
+        edl_export_file,
+        edl_import_file,
+        search_sources,
+        request_cancel,
+        fetch_transcripts,
+        transcript_get,
+        transcript_search_local,
+        ai_get_gate_status,
+        ai_diagnose_backend,
+        ai_set_consent,
+        ai_preview_request,
+        ai_submit,
+        ai_get_result,
+        ai_cancel,
+        export_board,
+        job_list,
+        job_retry_failed,
+        job_cancel,
+        job_reveal_output,
+        cache_get_usage,
+        cache_clear,
+        doctor_scan,
+        doctor_pick_tool,
+        doctor_reset_tool,
+        doctor_plan,
+        doctor_run_plan,
+        diagnostics_export,
+        settings_get,
+        settings_update,
+        settings_reset,
+        settings_pick_output_dir,
+        settings_reset_output_dir,
+        quick_prefs_update,
+        secrets_has_key,
+        secrets_set_key,
+        secrets_clear_key,
+        cookies_set_file,
+        cookies_clear,
+        shortcut_set,
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_guards_enforce_exact_scope_for_all_commands() {
+        assert_eq!(COMMAND_SCOPES.len(), 59);
+        for &(name, scope) in COMMAND_SCOPES {
+            let quick = check_window_allowed("quick", scope);
+            let workbench = check_window_allowed("workbench", scope);
+            let unknown = check_window_allowed("other", scope);
+            assert_eq!(
+                unknown.unwrap_err().code,
+                ErrorCode::WindowNotAllowed,
+                "{name}"
+            );
+            match scope {
+                WindowScope::Common => {
+                    assert!(quick.is_ok(), "{name}");
+                    assert!(workbench.is_ok(), "{name}");
+                }
+                WindowScope::QuickOnly => {
+                    assert!(quick.is_ok(), "{name}");
+                    assert_eq!(
+                        workbench.unwrap_err().code,
+                        ErrorCode::WindowNotAllowed,
+                        "{name}"
+                    );
+                }
+                WindowScope::WorkbenchOnly => {
+                    assert_eq!(
+                        quick.unwrap_err().code,
+                        ErrorCode::WindowNotAllowed,
+                        "{name}"
+                    );
+                    assert!(workbench.is_ok(), "{name}");
+                }
+            }
+        }
+    }
+}

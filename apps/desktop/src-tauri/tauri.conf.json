@@ -1,0 +1,55 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ask2clip",
+  "version": "0.1.0",
+  "identifier": "io.github.bunnyloop7.ask2clip",
+  "build": {
+    "beforeDevCommand": "npm run dev --workspace=@ask2clip/desktop",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build --workspace=@ask2clip/desktop",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "quick",
+        "title": "ask2clip Quick Clip",
+        "url": "index.html?window=quick",
+        "width": 560,
+        "height": 460,
+        "visible": false,
+        "alwaysOnTop": true,
+        "resizable": true
+      },
+      {
+        "label": "workbench",
+        "title": "ask2clip",
+        "url": "index.html?window=workbench",
+        "width": 1120,
+        "height": 760,
+        "visible": false,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' a2cmedia: http://a2cmedia.localhost; media-src 'self' a2cmedia: http://a2cmedia.localhost; style-src 'self'; script-src 'self'; connect-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["app", "dmg", "nsis"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}
