@@ -48,7 +48,7 @@ export type Cut = "fast" | "precise";
 
 export type Quality = "original" | { "max_short_edge": 2160 | 1440 | 1080 | 720 | 480 };
 
-export type SourceInfo = { source_key: string, platform: Platform, url: string, media_id: string, title: string, channel: string | null, sibling_count: number, duration_ms: number, duration_precision: DurationPrecision, start_hint_ms: number | null, thumb_token: string | null, has_storyboard: boolean, subtitles: Array<SubtitleTrack>, chapters: Array<Chapter>, short_edges: Array<number>, has_sdr: boolean, has_hdr: boolean, has_audio: boolean, est_bytes: number | null, original_container: OriginalContainer | null, preview_tier: PreviewTier, 
+export type SourceInfo = { source_key: string, platform: Platform, url: string, media_id: string, title: string, channel: string | null, sibling_count: number, duration_ms: number, duration_precision: DurationPrecision, start_hint_ms: number | null, thumb_token: string | null, has_storyboard: boolean, subtitles: Array<SubtitleTrack>, chapters: Array<Chapter>, heatmap: Array<HeatmapPoint> | null, short_edges: Array<number>, has_sdr: boolean, has_hdr: boolean, has_audio: boolean, est_bytes: number | null, original_container: OriginalContainer | null, preview_tier: PreviewTier, 
 /**
  * The lookup only worked with the user's cookies.
  */
@@ -61,6 +61,8 @@ export type SubtitleTrack = { lang: string, kind: SubtitleKind, };
 export type SubtitleKind = "manual" | "auto";
 
 export type Chapter = { start_ms: number, end_ms: number, title: string, };
+
+export type HeatmapPoint = { start_ms: number, end_ms: number, value_milli: number, };
 
 export type OriginalContainer = "mp4" | "mkv";
 

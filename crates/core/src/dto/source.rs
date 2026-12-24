@@ -77,6 +77,7 @@ pub struct SourceInfo {
     pub has_storyboard: bool,
     pub subtitles: Vec<SubtitleTrack>,
     pub chapters: Vec<Chapter>,
+    pub heatmap: Option<Vec<HeatmapPoint>>,
     pub short_edges: Vec<u32>,
     pub has_sdr: bool,
     pub has_hdr: bool,
@@ -113,6 +114,13 @@ pub struct Chapter {
     pub start_ms: u64,
     pub end_ms: u64,
     pub title: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct HeatmapPoint {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub value_milli: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]

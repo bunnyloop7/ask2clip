@@ -17,9 +17,10 @@ ask2clip/
 │   └── examples/                  # valid/, invalid/schema/, invalid/semantic/ (§3.2). Rust와 TS가 함께 쓴다
 ├── packages/core/src/             # 순수 TS 코어 (OS·네트워크 API 없음, Vitest)
 │   ├── time.ts, geometry.ts       # 시각 표시·입력 해석, 프레임·표본·출력 크기 계산(Rust와 같은 식)
+│   ├── review.ts                  # 배속·A-B 루프·챕터/자막 범위 클램프·출처 인용 텍스트 포맷
 │   ├── edl/                       # EDL 뷰 모델, 연산(op) 생성기
 │   ├── timeline/                  # 타임라인 좌표·스냅·핸들 계산
-│   ├── shortcuts/                 # 명령 레지스트리, IME 가드
+│   ├── shortcuts.ts               # 명령 레지스트리, IME 가드 (`KeyboardEvent.code`)
 │   ├── i18n/                      # en / zh / ja / ko 문구
 │   ├── errors/                    # ErrorCode → 4언어 오류 카탈로그
 │   └── generated/                 # ts-rs가 만든 DTO·EDL 타입 (직접 수정 금지, CI가 최신 여부 검사)
@@ -448,7 +449,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `job_list` | 공통 | → `JobSummary[]` | 창을 다시 열었을 때 상태 복원. `quick`은 자기 Job만 |
 | `job_retry_failed` | workbench | `{ idempotency_key, job_id }` → `{ job_id, parent_job_id }` | `PARTIALLY_COMPLETED` 개별 일괄 Job의 `failed` 항목만 원래 스냅샷으로 새 Job 생성(메모리 세션 범위) |
 | `job_cancel` | 공통 | `{ job_id }` | |
-| `job_reveal_output` | 공통 | `{ job_id }` | 결과 폴더 열기. 경로는 WebView에 주지 않음 |
+| `job_reveal_output` | 공통 | `{ job_id }` | OS API(`reveal_item_in_dir`, 셸 실행 금지 S1)로 출력 파일이 선택된 폴더 열기. 경로는 WebView에 주지 않음 |
 | `cache_get_usage` / `cache_clear` | workbench | `{ kind? }` → 사용량 | 사용 중인 파일은 지우지 않음 |
 | `doctor_scan` | workbench | → `ToolReport[]` | 네트워크 없음 |
 | `doctor_pick_tool` / `doctor_reset_tool` | workbench | `{ tool }` → `ToolReport` | 직접 지정할 실행 파일은 Rust 대화상자로 고르고 §2.2 진단을 통과해야 저장한다 |
@@ -516,10 +517,12 @@ interface SourceInfo {
   thumb_token: string | null; has_storyboard: boolean;
   subtitles: { lang: string; kind: "manual" | "auto" }[];
   chapters: { start_ms: number; end_ms: number; title: string }[];
+  heatmap: HeatmapPoint[] | null; // YouTube 등 가용 시. 비신뢰 JSON 범위 검증·최대 200구간 제한, v0.1 AI 요청 미포함
   short_edges: number[]; has_sdr: boolean; has_hdr: boolean; has_audio: boolean;
   est_bytes: number | null; original_container: "mp4" | "mkv" | null; preview_tier: "S" | "L";
   login_required: boolean; // true = 쿠키를 써서만 조회에 성공함 (문서 03 §6)
 }
+interface HeatmapPoint { start_ms: number; end_ms: number; value_milli: number; } // value_milli: 0..1000
 interface Candidate {
   source_key: string; title: string; channel: string | null; duration_ms: number | null;
   thumb_token: string | null; detail: "none" | "ready" | "failed"; error?: AppError;

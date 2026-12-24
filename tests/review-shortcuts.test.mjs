@@ -1,0 +1,270 @@
+import * as fc from 'fast-check';
+import { describe, expect, test } from 'vitest';
+import {
+  chapterToRange,
+  clampClipRange,
+  cuesToRange,
+  findHeatmapPeaks,
+  formatCitation,
+  loopPositionMs,
+  MAX_BOARD_CLIP_MS,
+  MIN_CLIP_MS,
+  nextHeatmapPeak,
+  PLAYBACK_RATES,
+  resolveShortcut,
+  sanitizeInlineText,
+  stepPlaybackRate,
+} from '../packages/core/src';
+
+const baseKey = {
+  code: 'KeyL',
+  shiftKey: false,
+  ctrlKey: false,
+  metaKey: false,
+  altKey: false,
+  isComposing: false,
+  keyCode: 76,
+  targetKind: 'none',
+};
+
+describe('playback speed and A-B loop', () => {
+  test('steps through playback rates within bounds', () => {
+    expect(stepPlaybackRate(1, 1)).toBe(1.25);
+    expect(stepPlaybackRate(1, -1)).toBe(0.75);
+    expect(stepPlaybackRate(0.5, -1)).toBe(0.5);
+    expect(stepPlaybackRate(2, 1)).toBe(2);
+    expect(PLAYBACK_RATES).toEqual([0.5, 0.75, 1, 1.25, 1.5, 2]);
+  });
+
+  test('loops back to inMs outside [inMs, outMs)', () => {
+    expect(loopPositionMs(5000, 2000, 8000)).toBeNull();
+    expect(loopPositionMs(2000, 2000, 8000)).toBeNull();
+    expect(loopPositionMs(1999, 2000, 8000)).toBe(2000);
+    expect(loopPositionMs(8000, 2000, 8000)).toBe(2000);
+    expect(loopPositionMs(9500, 2000, 8000)).toBe(2000);
+    expect(loopPositionMs(5000, 8000, 2000)).toBeNull();
+  });
+});
+
+describe('citation formatting', () => {
+  test('formats canonical YouTube URL with integer second timestamp and sanitizes text', () => {
+    const text = formatCitation(
+      {
+        platform: 'youtube',
+        url: 'https://www.youtube.com/watch?v=EXAMPLE0001',
+        title: 'Demo\n\u202e Title',
+        channel: 'Channel\tOne',
+      },
+      90_999,
+    );
+    expect(text).toBe(
+      'Demo Title · Channel One · https://www.youtube.com/watch?v=EXAMPLE0001&t=90',
+    );
+  });
+
+  test('omits YouTube t parameter under 1 second and omits t on non-YouTube platforms', () => {
+    expect(
+      formatCitation(
+        {
+          platform: 'youtube',
+          url: 'https://www.youtube.com/watch?v=EXAMPLE0001',
+          title: 'Intro',
+          channel: null,
+        },
+        999,
+      ),
+    ).toBe('Intro · https://www.youtube.com/watch?v=EXAMPLE0001');
+
+    expect(
+      formatCitation(
+        {
+          platform: 'tiktok',
+          url: 'https://www.tiktok.com/@creator/video/7000000000000000001',
+          title: 'Clip',
+          channel: 'creator',
+        },
+        15_000,
+      ),
+    ).toBe('Clip · creator · https://www.tiktok.com/@creator/video/7000000000000000001');
+
+    expect(
+      formatCitation(
+        {
+          platform: 'x',
+          url: 'https://x.com/i/status/1234567890/video/2',
+          title: 'Post',
+          channel: null,
+        },
+        5_000,
+      ),
+    ).toBe('Post · https://x.com/i/status/1234567890/video/2');
+  });
+
+  test('rejects non-canonical URLs or extra query parameters', () => {
+    expect(
+      formatCitation(
+        {
+          platform: 'youtube',
+          url: 'https://www.youtube.com/watch?v=EXAMPLE0001&si=tracker',
+          title: 'Leak',
+          channel: null,
+        },
+        10_000,
+      ),
+    ).toBeNull();
+
+    expect(
+      formatCitation(
+        {
+          platform: 'x',
+          url: 'https://x.com/user/status/12345?token=secret',
+          title: 'Leak',
+          channel: null,
+        },
+        10_000,
+      ),
+    ).toBeNull();
+  });
+
+  test('sanitized text never contains control or bidi characters', () => {
+    fc.assert(
+      fc.property(fc.string(), (raw) => {
+        const clean = sanitizeInlineText(raw);
+        return !/[\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(clean);
+      }),
+    );
+  });
+});
+
+describe('chapter and transcript cue range clamping', () => {
+  test('clamps chapter to source duration and board 30-minute limit', () => {
+    const longChapter = { start_ms: 10_000, end_ms: 2_500_000, title: 'Part 1' };
+    expect(chapterToRange(longChapter, 2_000_000, MAX_BOARD_CLIP_MS)).toEqual({
+      inMs: 10_000,
+      outMs: 10_000 + MAX_BOARD_CLIP_MS,
+      clamped: true,
+      reasons: ['source_duration', 'max_clip_duration'],
+    });
+    expect(chapterToRange({ start_ms: 0, end_ms: 400, title: 'Too short' }, 10_000)).toBeNull();
+  });
+
+  test('builds range from forward or reversed cue selection', () => {
+    const cues = [
+      { start_ms: 1000, end_ms: 2500, text: 'first' },
+      { start_ms: 2500, end_ms: 4200, text: 'second' },
+      { start_ms: 4200, end_ms: 6000, text: 'third' },
+    ];
+    expect(cuesToRange(cues, 2, 0, 10_000, MAX_BOARD_CLIP_MS)).toEqual({
+      inMs: 1000,
+      outMs: 6000,
+      clamped: false,
+      reasons: [],
+    });
+    expect(cuesToRange(cues, -1, 1, 10_000)).toBeNull();
+    expect(cuesToRange(cues, 0, 5, 10_000)).toBeNull();
+  });
+
+  test('clamped ranges always satisfy bounds and minimum length', () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: -5000, max: 5_000_000 }),
+        fc.integer({ min: -5000, max: 5_000_000 }),
+        fc.integer({ min: 0, max: 5_000_000 }),
+        (inMs, outMs, durationMs) => {
+          const result = clampClipRange(inMs, outMs, durationMs, MAX_BOARD_CLIP_MS);
+          if (result === null) return true;
+          const length = result.outMs - result.inMs;
+          return (
+            result.inMs >= 0 &&
+            result.outMs <= durationMs &&
+            length >= MIN_CLIP_MS &&
+            length <= MAX_BOARD_CLIP_MS
+          );
+        },
+      ),
+    );
+  });
+});
+
+describe('heatmap peak navigation', () => {
+  const points = [
+    { start_ms: 0, end_ms: 10_000, value_milli: 200 },
+    { start_ms: 10_000, end_ms: 20_000, value_milli: 800 },
+    { start_ms: 20_000, end_ms: 30_000, value_milli: 300 },
+    { start_ms: 30_000, end_ms: 40_000, value_milli: 1000 },
+    { start_ms: 40_000, end_ms: 50_000, value_milli: 1000 },
+    { start_ms: 50_000, end_ms: 60_000, value_milli: 100 },
+  ];
+
+  test('extracts highest local maxima including plateaus', () => {
+    expect(findHeatmapPeaks(points, 3)).toEqual([
+      { start_ms: 30_000, end_ms: 40_000, value_milli: 1000 },
+      { start_ms: 10_000, end_ms: 20_000, value_milli: 800 },
+    ]);
+  });
+
+  test('cycles forward and backward through peaks', () => {
+    expect(nextHeatmapPeak(points, 0, 1)?.start_ms).toBe(10_000);
+    expect(nextHeatmapPeak(points, 10_000, 1)?.start_ms).toBe(30_000);
+    expect(nextHeatmapPeak(points, 30_000, 1)?.start_ms).toBe(10_000);
+    expect(nextHeatmapPeak(points, 10_000, -1)?.start_ms).toBe(30_000);
+  });
+});
+
+describe('IME-safe shortcuts', () => {
+  test('uses physical KeyboardEvent.code for review keys regardless of layout', () => {
+    expect(resolveShortcut({ ...baseKey, code: 'KeyL' }, 'quick', 'macos')).toEqual({
+      kind: 'toggle_ab_loop',
+    });
+    expect(
+      resolveShortcut({ ...baseKey, code: 'Comma', shiftKey: true }, 'quick', 'windows'),
+    ).toEqual({
+      kind: 'step_playback_rate',
+      delta: -1,
+    });
+    expect(
+      resolveShortcut({ ...baseKey, code: 'Period', shiftKey: true }, 'workbench', 'macos'),
+    ).toEqual({
+      kind: 'step_playback_rate',
+      delta: 1,
+    });
+  });
+
+  test('blocks all actions while IME is composing or keyCode is 229', () => {
+    for (const code of ['Enter', 'KeyL', 'Comma', 'Period', 'Space']) {
+      expect(
+        resolveShortcut({ ...baseKey, code, shiftKey: true, isComposing: true }, 'quick', 'macos'),
+      ).toBeNull();
+      expect(resolveShortcut({ ...baseKey, code, keyCode: 229 }, 'quick', 'windows')).toBeNull();
+    }
+  });
+
+  test('respects text_input and interactive focus guards', () => {
+    expect(
+      resolveShortcut({ ...baseKey, code: 'KeyL', targetKind: 'text_input' }, 'quick', 'macos'),
+    ).toBeNull();
+    expect(
+      resolveShortcut(
+        { ...baseKey, code: 'Period', shiftKey: true, targetKind: 'text_input' },
+        'quick',
+        'macos',
+      ),
+    ).toBeNull();
+    expect(
+      resolveShortcut(
+        { ...baseKey, code: 'Enter', metaKey: true, targetKind: 'text_input' },
+        'quick',
+        'macos',
+      ),
+    ).toEqual({ kind: 'export_now' });
+    expect(
+      resolveShortcut({ ...baseKey, code: 'Space', targetKind: 'interactive' }, 'quick', 'windows'),
+    ).toBeNull();
+    expect(
+      resolveShortcut({ ...baseKey, code: 'Enter', targetKind: 'interactive' }, 'quick', 'windows'),
+    ).toBeNull();
+    expect(
+      resolveShortcut({ ...baseKey, code: 'Tab', targetKind: 'none' }, 'workbench', 'macos'),
+    ).toBeNull();
+  });
+});

@@ -44,6 +44,7 @@ fn render() -> String {
         SubtitleTrack,
         SubtitleKind,
         Chapter,
+        HeatmapPoint,
         OriginalContainer,
         PreviewTier,
         Candidate,
