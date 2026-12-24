@@ -354,3 +354,17 @@ macOS 실기기(Apple Silicon, FFmpeg 9.1_1) 로컬 실행과 Windows Server 202
 | 개별 일괄(`BoardIndividual`) 부분 실패·`retry_failed`·치명적 오류 중단 | 5건 중 2건 실패 시 3건 보존 + `PARTIALLY_COMPLETED`, `retry_failed`로 실패 2건만 `parent_job_id` 연결 새 Job으로 재실행(기존 파일 비덮어쓰기). `DISK_SPACE_LOW`는 남은 항목을 시도하지 않고 즉시 실패 | — |
 | 정체 감시(`StallMonitor`), `RollbackIncomplete` 복구, 정리기 안전성 | 정체 시 `JOB_STALLED`로 프로세스 트리 종료·폴더 정리. `.owner.lock` 없는 폴더·심볼릭 링크·활성 Job 폴더는 지우지 않고 기록만 함 | — |
 | 설정 복구·격리, 캐시 LRU/TTL/지문 검증, 마스킹 링 로그 | 손상·상위 버전 설정은 `SETTINGS_UNREADABLE`(원본 불변), `reset` 시 `.corrupt.<ts>` 격리, 알 수 없는·무효 필드만 기본값 복구. 캐시는 사용 중 lease 보호, 변조 시 `INPUT_CHANGED_DURING_JOB`, 7일 만료, `<cache>/cache/` 밖 파일 불변 확인 | 문서 05 §2.2 |
+
+### 6.8 2026-12-24 (WU 0-9 Tool Doctor · WU 0-3 macOS WebView 스파이크)
+
+macOS 실기기(macOS 27.4 arm64, FFmpeg 9.1 `ffmpeg-full 9.1_1`, Node 26.8.2, Tauri 2.13.1 / WKWebView) 로컬 실행과 Windows Server 2025 CI(`check (windows-2025)`, Rust 101건·TS 211건)·macOS 15 CI(`check (macos-15)`, Rust 104건·TS 211건)·Linux `cargo-deny` CI(run `51501747381`)에서 확인했다. Windows WebView2 실측(③④)은 macOS 환경 제한으로 아직 실행하지 않았다.
+
+| 확인 | 결과 | 반영 |
+| --- | --- | --- |
+| 가짜 실행 파일(`ask2clip-harness` 자체 복제)로 Tool Doctor 전 상태·사유 코드 재현(`crates/harness/tests/doctor.rs`, 양 OS CI) | `missing`·`rejected`(비실행·손상·Windows `.cmd` 심·Unix 세계 쓰기 가능)·`unsupported_version`(구버전·필터 누락·버전 판독 불가)·`degraded`(JS 런타임·인코더·`ffprobe` 쌍 누락)·`unknown`(시간 초과)·`ready` 및 기능 사유 코드 6종 전부 재현. `cwd` 제외·HDR 필터 보유 FFmpeg 쌍 우선 선택·요구 사양 해시(`spec_hash`)·SHA-256 지문 캐시 무효화·비-`ready` 미캐시 확인 | 문서 03 §2.1·§2.2 |
+| 실제 FFmpeg로 `ask2clip-harness doctor`·`cut`(정밀·빠른·`slides.mp4` 긴 정지 프레임·`section.mkv` 비영 시작 시각·잘못된 구간) 실행(양 OS CI) | 두 OS CI 모두 `ffmpeg` `ready`·`libx264` 확인, 정밀·빠른·`slides.mp4`·`section.mkv` 컷 생성 및 `section.mkv` 시작 전 구간 `RANGE_INVALID` 거부 확인 | — |
+| macOS Apple Silicon `h264_videotoolbox` 실제 인코딩(`other_encoders` ignored 테스트, FFmpeg 9.1) | `libx264`와 `h264_videotoolbox` 모두 정밀 컷·합본·프록시 3용도 통과 | 문서 02 §6.2 |
+| [③ WebView 코덱](spikes/3-codecs.md)(macOS WKWebView, 오프스크린 표시 창) | H.264/AAC·HEVC/AAC·MKV→WebM 재다중화 VP9/Opus·AV1/AAC MP4·AV1/Opus WebM·무음·90° 회전 7종 모두 실제 프레임 디코딩 성공(`h264_rot90.mp4`는 360×640 표시). `visible: false` 숨김 창에서는 AVFoundation이 MP4 프레임 디코딩을 건너뜀(`totalVideoFrames == 0`)을 발견 | 문서 02 §2.1·§5.2 |
+| [④ 커스텀 URI 스킴 `Range`/206](spikes/4-range.md)(macOS WKWebView, `a2cmedia://localhost/<128비트 토큰>`) | 209.8 MiB MP4 첫 재생(598 ms)·탐색 10/10곳(순수 탐색 5~13 ms) 성공. `<video>` 206 요청 611건 모두 `Origin` 미포함(`no-cors`). 256 KiB 상한 재시험에서도 절단된 11건 모두 정상 이어받기. 잘못된 토큰 `403`, 범위 이탈 `416`, 10 MiB 요청 4 MiB 절단·CORS 본문 차단 확인 | 문서 02 §5.3 |
+
+**확인하지 못한 것**: Windows WebView2에서의 스파이크 ③(코덱)·④(200 MB `Range`/206·`http://a2cmedia.localhost/…`) 실측(환경 제한, Windows 실기기에서 후속 확인 필요), macOS 실기기에서 실제 `yt-dlp`·Deno 설치 상태 진단.
