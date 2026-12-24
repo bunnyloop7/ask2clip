@@ -302,8 +302,10 @@ fn read_windows_registry_path() -> Vec<PathBuf> {
             return None;
         }
         let words: Vec<u16> = buf
-            .chunks_exact(2)
-            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&chunk| u16::from_le_bytes(chunk))
             .collect();
         let end = words.iter().position(|&c| c == 0).unwrap_or(words.len());
         Some(String::from_utf16_lossy(&words[..end]))
