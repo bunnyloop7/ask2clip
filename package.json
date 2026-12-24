@@ -5,7 +5,8 @@
   "license": "Apache-2.0",
   "type": "module",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "apps/*"
   ],
   "engines": {
     "node": ">=22.12"
@@ -13,7 +14,7 @@
   "scripts": {
     "check": "npm run check:repo && npm run check:ts && npm run check:rust",
     "check:repo": "node scripts/check-repo.mjs",
-    "check:ts": "tsc -p packages/core && biome ci . && vitest run",
+    "check:ts": "tsc -p packages/core && tsc -p apps/desktop --noEmit && npm run build --workspace=@ask2clip/desktop && biome ci . && vitest run",
     "check:rust": "node scripts/gen-media.mjs && cargo fmt --all --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --locked",
     "media:gen": "node scripts/gen-media.mjs",
     "gen:types": "cargo test --locked --package=ask2clip-core --lib -- --ignored write_typescript",

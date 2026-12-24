@@ -1,0 +1,6 @@
+{
+  "identifier": "quick-capability",
+  "description": "Quick Clip popup: no fs/shell/http, quick-clip commands only",
+  "windows": ["quick"],
+  "permissions": ["core:event:default", "quick-clip-commands"]
+}

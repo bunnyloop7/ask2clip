@@ -8,6 +8,7 @@ import {
   checkDocs,
   checkFiles,
   checkGeneratedTypes,
+  checkIpcCommands,
   checkPrivateData,
   checkShellUse,
 } from './lib/repo-checks.mjs';
@@ -127,4 +128,59 @@ test.each([
   ['did not build', '', 1],
 ])('generated types: %s', (_name, output, problems) => {
   expect(checkGeneratedTypes(output)).toHaveLength(problems);
+});
+
+test('ipc commands: catches missing, extra, wrong-window, and forbidden capability permissions', () => {
+  const base = [
+    {
+      file: 'docs/02_ARCHITECTURE_AND_CONTRACTS.md',
+      text: [
+        '### 4.1 명령',
+        '| 명령 | 호출 창 | 입력 | 비고 |',
+        '| --- | --- | --- | --- |',
+        '| `app_boot` | 공통 | | |',
+        '| `quick_only` | quick | | |',
+        '| `wb_only` | workbench | | |',
+        '### 4.2 이벤트',
+      ].join('\n'),
+    },
+    {
+      file: 'apps/desktop/src-tauri/build.rs',
+      text: 'const COMMANDS: &[&str] = &["app_boot", "quick_only", "wb_only"];',
+    },
+    {
+      file: 'apps/desktop/src-tauri/src/ipc/mod.rs',
+      text: 'tauri::generate_handler![app_boot, quick_only, wb_only]',
+    },
+    {
+      file: 'apps/desktop/src-tauri/permissions/quick.toml',
+      text: 'permissions = ["allow-app-boot", "allow-quick-only"]',
+    },
+    {
+      file: 'apps/desktop/src-tauri/permissions/workbench.toml',
+      text: 'permissions = ["allow-app-boot", "allow-wb-only"]',
+    },
+    {
+      file: 'apps/desktop/src-tauri/capabilities/quick.json',
+      text: '{"permissions":["core:event:default","quick-clip-commands"]}',
+    },
+    {
+      file: 'apps/desktop/src-tauri/capabilities/workbench.json',
+      text: '{"permissions":["core:event:default","workbench-commands"]}',
+    },
+  ];
+  expect(checkIpcCommands(base)).toEqual([]);
+
+  const broken = base.map((entry) =>
+    entry.file.endsWith('quick.toml')
+      ? { ...entry, text: 'permissions = ["allow-app-boot", "allow-wb-only"]' }
+      : entry.file.endsWith('quick.json')
+        ? { ...entry, text: '{"permissions":["fs:default","quick-clip-commands"]}' }
+        : entry,
+  );
+  expect(checkIpcCommands(broken).sort()).toEqual([
+    'capabilities/quick.json grants forbidden WebView plugin permission',
+    'permissions/quick.toml missing command quick_only',
+    'permissions/quick.toml unexpected command wb_only',
+  ]);
 });

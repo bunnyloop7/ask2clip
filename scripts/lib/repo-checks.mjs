@@ -130,11 +130,92 @@ export function readRepoFiles(root) {
     });
 }
 
+export function checkIpcCommands(files) {
+  const byPath = new Map(files.map(({ file, text }) => [file, text]));
+  const doc = byPath.get('docs/02_ARCHITECTURE_AND_CONTRACTS.md');
+  const buildRs = byPath.get('apps/desktop/src-tauri/build.rs');
+  const ipcRs = byPath.get('apps/desktop/src-tauri/src/ipc/mod.rs');
+  const quickToml = byPath.get('apps/desktop/src-tauri/permissions/quick.toml');
+  const workbenchToml = byPath.get('apps/desktop/src-tauri/permissions/workbench.toml');
+  const quickCap = byPath.get('apps/desktop/src-tauri/capabilities/quick.json');
+  const workbenchCap = byPath.get('apps/desktop/src-tauri/capabilities/workbench.json');
+
+  if (!buildRs && !ipcRs) return [];
+
+  const problems = [];
+  for (const [name, content] of [
+    ['docs/02_ARCHITECTURE_AND_CONTRACTS.md', doc],
+    ['apps/desktop/src-tauri/build.rs', buildRs],
+    ['apps/desktop/src-tauri/src/ipc/mod.rs', ipcRs],
+    ['apps/desktop/src-tauri/permissions/quick.toml', quickToml],
+    ['apps/desktop/src-tauri/permissions/workbench.toml', workbenchToml],
+    ['apps/desktop/src-tauri/capabilities/quick.json', quickCap],
+    ['apps/desktop/src-tauri/capabilities/workbench.json', workbenchCap],
+  ]) {
+    if (!content) problems.push(`${name} missing for IPC command check`);
+  }
+  if (problems.length > 0) return problems;
+
+  const docSection = /### 4\.1 명령([\s\S]*?)### 4\.2/.exec(doc)?.[1] ?? '';
+  const docQuick = new Set();
+  const docWorkbench = new Set();
+  const docAll = new Set();
+  for (const line of docSection.split('\n')) {
+    if (!line.startsWith('| `')) continue;
+    const cols = line.split('|').map((c) => c.trim());
+    const cmdCell = cols[1] ?? '';
+    const windowCell = cols[2] ?? '';
+    const names = [...cmdCell.matchAll(/`([a-z][a-z0-9_]+)`/g)].map((m) => m[1]);
+    for (const name of names) {
+      docAll.add(name);
+      if (windowCell === '공통' || windowCell === 'quick') docQuick.add(name);
+      if (windowCell === '공통' || windowCell === 'workbench') docWorkbench.add(name);
+    }
+  }
+
+  const buildBlock = /const COMMANDS:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/.exec(buildRs)?.[1] ?? '';
+  const buildSet = new Set([...buildBlock.matchAll(/"([a-z][a-z0-9_]+)"/g)].map((m) => m[1]));
+
+  const handlerBlock = /tauri::generate_handler!\[([\s\S]*?)\]/.exec(ipcRs)?.[1] ?? '';
+  const handlerSet = new Set([...handlerBlock.matchAll(/\b([a-z][a-z0-9_]+)\b/g)].map((m) => m[1]));
+
+  const parsePermToml = (text) =>
+    new Set([...text.matchAll(/"allow-([a-z][a-z0-9-]+)"/g)].map((m) => m[1].replaceAll('-', '_')));
+  const quickSet = parsePermToml(quickToml);
+  const workbenchSet = parsePermToml(workbenchToml);
+
+  const compare = (label, actual, expected) => {
+    for (const name of expected) {
+      if (!actual.has(name)) problems.push(`${label} missing command ${name}`);
+    }
+    for (const name of actual) {
+      if (!expected.has(name)) problems.push(`${label} unexpected command ${name}`);
+    }
+  };
+
+  compare('build.rs', buildSet, docAll);
+  compare('invoke_handler', handlerSet, docAll);
+  compare('permissions/quick.toml', quickSet, docQuick);
+  compare('permissions/workbench.toml', workbenchSet, docWorkbench);
+
+  for (const [name, raw] of [
+    ['capabilities/quick.json', quickCap],
+    ['capabilities/workbench.json', workbenchCap],
+  ]) {
+    if (/"(?:fs|shell|http|dialog|opener|autostart|core:window):/.test(raw)) {
+      problems.push(`${name} grants forbidden WebView plugin permission`);
+    }
+  }
+
+  return problems;
+}
+
 export function checkFiles(root) {
   const files = readRepoFiles(root);
   return [
     ...checkPrivateData(files),
     ...checkShellUse(files),
     ...checkDocs(files, (file) => existsSync(path.join(root, file))),
+    ...checkIpcCommands(files),
   ];
 }

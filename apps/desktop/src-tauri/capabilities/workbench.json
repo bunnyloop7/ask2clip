@@ -1,0 +1,6 @@
+{
+  "identifier": "workbench-capability",
+  "description": "Workbench window: no fs/shell/http, workbench commands only",
+  "windows": ["workbench"],
+  "permissions": ["core:event:default", "workbench-commands"]
+}
