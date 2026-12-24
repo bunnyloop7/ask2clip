@@ -132,11 +132,12 @@
 | 자막 (영상 1개씩) | `--skip-download --write-subs --write-auto-subs --sub-langs "<lang>" --sub-format vtt --extractor-args "youtube:skip=translated_subs" -o "subs.%(ext)s" <url>` | 60초 |
 | 전체 받기 | `<공통 다운로드 인자> -S "res[:<짧은 변>],fps,proto" <url>` | 정체 감시(문서 02 §2.3) |
 | 구간 확보 (L 등급) | `<공통 다운로드 인자> -S "res[:<짧은 변>],fps,proto" --download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts" <url>` | 정체 감시 |
-| 미리보기 구간 (L 등급) | 위와 같고 정렬은 `-S "hdr:SDR,res:480,fps,proto"` | 정체 감시 |
+| 미리보기 구간 (L 등급) | `-f "<미리보기 형식 선택자>"` + 공통 출력·진행 인자 + `-S "hdr:SDR,res:480,fps,proto"` + `--download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts"` `<url>` | 정체 감시 |
 | 쿠키 사용 소스 | 전체 받기 + `--cookies <사본> --downloader "dash,m3u8:native"` (§6) | 정체 감시 |
 
 - `<url>` 자리에는 `-- <표준 URL>`이 들어간다(§3.1).
 - **형식 선택자**: `bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`. YouTube는 AI로 해상도를 키운 형식의 ID 끝에 `-sr`을 붙인다. `yt-dlp` 2026.12.12는 이 형식을 뒤로 미루지 않으므로 직접 뺀다.
+- **미리보기 형식 선택자 (L 등급 구간 미리보기 전용)**: `b[ext=mp4][vcodec^=avc1][acodec!=none][height<=480]/bv*[protocol^=m3u8][height<=480]+ba[protocol^=m3u8]/b[height<=480]/bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`. 분리 DASH HTTPS의 구간 탐색 속도 제한(스파이크 ⑤ 1시간 영상 p50 39.1초)을 피해 단일 병합 H.264/AAC MP4를 우선하고 HLS·기본 선택자로 폴백해 p50 3.6초와 네이티브 재생을 확보한다. 최종 내보내기는 기존 형식 선택자와 D30을 그대로 쓴다.
 - **정렬**: `proto`는 해상도와 프레임레이트가 같을 때 HTTPS 형식을 HLS보다 먼저 고르게 한다(문서 04 D30). 형식 선택자로 HTTPS만 고르게 하면 큰 화질이 HLS로만 있을 때 화질이 떨어지므로 정렬로 처리한다.
 - **공통 다운로드 인자**: `-f "<형식 선택자>" -o "source.%(ext)s" --merge-output-format mp4/mkv --newline --progress --progress-template "download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s" --print "after_move:A2CF %(format_id)s %(ext)s"`
   - `--print`는 조용한 모드를 함께 켜므로 `--progress`가 없으면 진행률이 나오지 않는다. 함께 쓰면 표준 출력에는 아래 두 형식의 줄만 나온다(문서 04 §6.3).

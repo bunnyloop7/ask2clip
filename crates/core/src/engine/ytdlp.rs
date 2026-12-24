@@ -9,6 +9,9 @@ use crate::source::SourceUrl;
 
 /// YouTube marks formats that it enlarged with AI by `-sr`. They are not the original.
 const FORMAT: &str = "bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]";
+const PREVIEW_FORMAT: &str = "b[ext=mp4][vcodec^=avc1][acodec!=none][height<=480]/\
+    bv*[protocol^=m3u8][height<=480]+ba[protocol^=m3u8]/\
+    b[height<=480]/bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]";
 const CONTAINERS: &str = "mp4/mkv";
 /// Read by [`super::progress`].
 const PROGRESS: &str = "download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s \
@@ -41,6 +44,13 @@ pub enum Pick {
 }
 
 impl Pick {
+    fn format(self) -> &'static str {
+        match self {
+            Self::Preview => PREVIEW_FORMAT,
+            Self::Copy(_) | Self::Encode(_) => FORMAT,
+        }
+    }
+
     fn sort(self) -> String {
         let size = |quality| match quality {
             Quality::Original => "res".to_owned(),
@@ -121,7 +131,7 @@ impl YtDlp<'_> {
     pub fn download(&self, url: &SourceUrl, pick: Pick, fetch: Fetch) -> Args {
         let mut args = self
             .common(extractors(url.platform()))
-            .with(["-f", FORMAT, "-S"])
+            .with(["-f", pick.format(), "-S"])
             .value(pick.sort())
             .option("-P", self.job_dir)
             .with(["-o", "source.%(ext)s", "--merge-output-format", CONTAINERS])

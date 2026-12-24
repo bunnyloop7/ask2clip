@@ -19,6 +19,8 @@ import {
 const wanted = process.argv[3];
 const list = videos('5', wanted);
 const WINDOW_SEC = 60;
+const PREVIEW_FORMAT =
+  'b[ext=mp4][vcodec^=avc1][acodec!=none][height<=480]/bv*[protocol^=m3u8][height<=480]+ba[protocol^=m3u8]/b[height<=480]/bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]';
 
 const percentile = (values, ratio) => {
   if (values.length === 0) return null;
@@ -134,7 +136,7 @@ for (const video of list) {
   const end = Math.min(duration || start + WINDOW_SEC, start + WINDOW_SEC);
 
   const fetched = await ytdlp(job, [
-    ...downloadArgs(job),
+    ...downloadArgs(job, PREVIEW_FORMAT),
     ...sortArgs(480, { sdr: true }),
     ...sectionArgs(start, end),
     '--load-info-json',
