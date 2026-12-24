@@ -39,7 +39,8 @@ ask2clip/
 │   │   ├── ai/                    # Mode 1·2 어댑터, 요청 조립, DLP, 출력 검증
 │   │   ├── vault/                 # OS 키체인, 쿠키 파일 격리
 │   │   └── storage/               # 설정·보드·저널 저장, 원자적 쓰기, 이관
-│   └── harness/src/main.rs        # 창 없는 개발용 실행기 (강제 종료·취소 시험, 배포물 제외)
+│   └── harness/src/               # 창 없는 개발용 실행기 (강제 종료·취소 시험, 배포물 제외)
+│       └── main.rs, stub.rs       # 명령 해석, 손자 프로세스를 만드는 시험용 도구
 ├── apps/desktop/
 │   ├── src/                       # React UI: quick/, workbench/, settings/, doctor/, onboarding/
 │   └── src-tauri/

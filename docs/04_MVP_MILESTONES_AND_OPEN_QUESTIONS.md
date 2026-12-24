@@ -329,13 +329,14 @@ Windows 11, FFmpeg 9.0 full build. `npm run media:gen`이 만든 합성 영상 2
 
 ### 6.6 2026-12-24 (WU 0-7: 프로세스 소유)
 
-Windows 11, `yt-dlp` 2026.12.12, FFmpeg 9.0 full build. 손자 프로세스까지 만드는 시험용 실행 파일로 확인하며, 같은 확인이 `crates/harness/tests/process.rs`에 있고 CI가 두 OS에서 반복한다. 앱 강제 종료와 이탈 차단은 Windows에서만, `SIGTERM`을 무시하는 프로세스와 그룹을 벗어난 자식은 macOS에서만 시험한다. 실제 `yt-dlp` 행은 한 번만 실행했다.
+Windows 11, `yt-dlp` 2026.12.12, FFmpeg 9.0 full build. 손자 프로세스까지 만드는 시험용 실행 파일로 확인하며, 같은 확인이 `crates/harness/tests/process.rs`에 있고 CI가 두 OS에서 반복한다. 앱 강제 종료와 이탈 차단은 Windows에서만, `SIGTERM`을 무시하는 프로세스와 그룹을 벗어난 자식은 macOS에서만 시험한다. 실제 `yt-dlp` 행은 한 번씩만 실행했다.
 
 | 확인 | 결과 | 반영 |
 | --- | --- | --- |
 | 취소, 제한 시간 초과, 실행 객체를 버림, 부모만 먼저 끝남, 앱 강제 종료 | 모두 1초 안에 손자 프로세스까지 끝남 | — |
 | Job Object를 벗어나 실행하기(`CREATE_BREAKAWAY_FROM_JOB`) | OS가 거부함 | — |
 | Job 등록, 닫힐 때 종료, 이탈 차단, 환경 변수 비우기, 버릴 때 종료를 하나씩 뺀 코드 | 다섯 경우 모두 테스트가 실패함 | — |
+| 줄인 환경 변수로 실제 YouTube 조회 | Deno가 실행되고 캐시는 Job 폴더 안에만 생김. 2160p까지 형식 61개를 받음 | — |
 | 실제 YouTube 구간 다운로드를 도중에 취소 | `yt-dlp` 2개와 그 아래 FFmpeg가 12ms 만에 끝나고 남은 프로세스 0개. Job 폴더는 62ms 만에 지워짐 | — |
 | 줄인 환경 변수로 `libx264`·`h264_nvenc`·`h264_mf` 인코딩 | 정밀 컷·합본·프록시 모두 통과 | — |
 | 실행 1회에 걸리는 시간(`ffprobe -version`, 60회 중앙값) | 71ms. 그냥 실행하면 44ms이고, 차이 중 21ms는 콘솔 창을 숨기는 `CREATE_NO_WINDOW` 때문 | — |
