@@ -7,22 +7,29 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ask2clip_core::board::{
+    BoardApplyResult, BoardManager, BoardOp, BoardView, RecoverAction, ResolvedSourceInput,
+};
+use ask2clip_core::cookies::{
+    cookie_copy_path, install_isolated_cookie_file, remove_isolated_cookie_file,
+};
 use ask2clip_core::doctor::plan::{
     BoundDoctorPlan, DoctorAction, DoctorPlanPreview, DoctorPlanStore,
 };
 use ask2clip_core::doctor::{Doctor, ScanReport, SearchEnv};
 use ask2clip_core::dto::{
-    AiMode, AiSettings, AppError, AppStatus, Bootstrap, CacheLimits, CookieFiles, DetectSettings,
-    ErrorCode, FeatureId, FeatureState, JobKind, JobState, JobSummary, JsRuntime, LinkId, Locale,
-    Os, QuickPrefs, Settings, ToolId, ToolReport, ToolState, ToolStatus,
+    AiMode, AiSettings, AppError, AppStatus, Bootstrap, CacheLimits, CookieFiles, Cue,
+    DetectSettings, ErrorCode, FeatureId, FeatureState, JobKind, JobState, JobSummary, JsRuntime,
+    LinkId, Locale, Os, Platform, QuickPrefs, Settings, ToolId, ToolReport, ToolState, ToolStatus,
 };
+use ask2clip_core::edl::ClipEdl;
 use ask2clip_core::jobs::{JobEngine, JobEvent, is_terminal};
 use ask2clip_core::media_pipeline::{SourceDescriptor, ToolRuntime};
 use ask2clip_core::preview::{CodecSupport, MediaEntry, MediaTokenStore, generate_media_token};
 use ask2clip_core::process::CancelToken;
 use ask2clip_core::source::{ProbedSource, SourceRegistry};
 use ask2clip_core::storage::StoragePaths;
-use ask2clip_core::storage::cache::CacheStore;
+use ask2clip_core::storage::cache::{CacheKind, CacheStore, CacheUsage};
 use ask2clip_core::storage::log::{LogRing, RedactionConfig};
 use ask2clip_core::storage::safe_fs::compute_fingerprint;
 use ask2clip_core::storage::settings::SettingsStore;
@@ -98,6 +105,9 @@ struct AppInner {
     job_outputs: HashMap<String, PathBuf>,
     active_requests: HashMap<String, CancelToken>,
     doctor_plans: DoctorPlanStore,
+    board: BoardManager,
+    transcripts: HashMap<(String, String), Vec<Cue>>,
+    logs: LogRing,
 }
 
 pub struct AppState {
@@ -117,9 +127,10 @@ impl AppState {
             }
         };
         let logs = LogRing::new(RedactionConfig::default());
-        let job_engine = JobEngine::new(paths.clone(), logs);
+        let job_engine = JobEngine::new(paths.clone(), logs.clone());
         let _ = job_engine.startup_cleanup();
         let cache = CacheStore::new(paths.clone());
+        let board = BoardManager::load(&paths);
         let session_id = generate_media_token().unwrap_or_else(|_| "0".repeat(32));
         Self {
             inner: Mutex::new(AppInner {
@@ -140,6 +151,9 @@ impl AppState {
                 job_outputs: HashMap::new(),
                 active_requests: HashMap::new(),
                 doctor_plans: DoctorPlanStore::default(),
+                board,
+                transcripts: HashMap::new(),
+                logs,
             }),
             job_engine,
             cache,
@@ -444,6 +458,215 @@ impl AppState {
         inner
             .doctor_plans
             .take_plan(plan_id, active, current_fp.as_deref())
+    }
+
+    pub fn board_get(&self) -> Result<BoardView, AppError> {
+        self.lock().board.get()
+    }
+
+    pub fn board_snapshot(&self) -> Result<Arc<ClipEdl>, AppError> {
+        self.lock().board.snapshot()
+    }
+
+    pub fn board_recover(&self, action: RecoverAction) -> Result<BoardView, AppError> {
+        self.lock().board.recover(action)
+    }
+
+    pub fn board_apply_ops(
+        &self,
+        base_rev: u64,
+        ops: &[BoardOp],
+    ) -> Result<BoardApplyResult, AppError> {
+        let mut inner = self.lock();
+        let sources_snapshot: HashMap<String, ResolvedSourceInput> = ops
+            .iter()
+            .filter_map(|op| match op {
+                BoardOp::AddSource { source_key } => Some(source_key.clone()),
+                BoardOp::AddClip {
+                    source: ask2clip_core::board::ClipSourceRef::ByKey { source_key },
+                    ..
+                } => Some(source_key.clone()),
+                _ => None,
+            })
+            .filter_map(|key| {
+                inner.sources.get_fresh(&key).map(|probed| {
+                    (
+                        key.clone(),
+                        ResolvedSourceInput {
+                            source_key: key,
+                            platform: probed.info.platform,
+                            url: probed.info.url.clone(),
+                            media_id: probed.info.media_id.clone(),
+                            title: probed.info.title.clone(),
+                            duration_ms: probed.info.duration_ms,
+                            login_required: probed.info.login_required,
+                        },
+                    )
+                })
+            })
+            .collect();
+        inner.board.apply_ops(
+            base_rev,
+            ops,
+            |key| {
+                sources_snapshot.get(key).cloned().ok_or_else(|| AppError {
+                    code: ErrorCode::SourceNotProbed,
+                    retryable: true,
+                    detail_redacted: "source must be probed before adding to board".into(),
+                })
+            },
+            |_| {
+                Err(AppError {
+                    code: ErrorCode::AiProposalStale,
+                    retryable: false,
+                    detail_redacted: "AI proposal store not active".into(),
+                })
+            },
+        )
+    }
+
+    pub fn board_undo(&self) -> Result<u64, AppError> {
+        self.lock().board.undo()
+    }
+
+    pub fn board_redo(&self) -> Result<u64, AppError> {
+        self.lock().board.redo()
+    }
+
+    pub fn board_export_bytes(&self) -> Result<Vec<u8>, AppError> {
+        self.lock().board.export_bytes()
+    }
+
+    pub fn board_import_bytes(&self, bytes: &[u8]) -> Result<BoardView, AppError> {
+        self.lock().board.import_bytes(bytes)
+    }
+
+    pub fn store_transcript(&self, source_key: String, lang: String, cues: Vec<Cue>) {
+        self.lock().transcripts.insert((source_key, lang), cues);
+    }
+
+    pub fn get_transcript(&self, source_key: &str, lang: &str) -> Option<Vec<Cue>> {
+        let inner = self.lock();
+        if let Some(cues) = inner
+            .transcripts
+            .get(&(source_key.to_owned(), lang.to_owned()))
+        {
+            return Some(cues.clone());
+        }
+        if lang.is_empty() {
+            return inner
+                .transcripts
+                .iter()
+                .find(|((k, _), _)| k == source_key)
+                .map(|(_, v)| v.clone());
+        }
+        None
+    }
+
+    pub fn platform_cookie_path(&self, platform: Platform) -> Option<PathBuf> {
+        let inner = self.lock();
+        let configured = match platform {
+            Platform::Youtube => inner.settings.cookies.youtube.is_some(),
+            Platform::Tiktok => inner.settings.cookies.tiktok.is_some(),
+            Platform::X => inner.settings.cookies.x.is_some(),
+            Platform::Threads => false,
+        };
+        if !configured {
+            return None;
+        }
+        cookie_copy_path(&inner.paths, platform).filter(|p| p.is_file())
+    }
+
+    pub fn set_cookie_file(
+        &self,
+        platform: Platform,
+        src_path: &Path,
+    ) -> Result<Settings, AppError> {
+        let paths = self.storage_paths();
+        let dest = install_isolated_cookie_file(&paths, platform, src_path)?;
+        let dest_str = dest.to_string_lossy().into_owned();
+        let mut inner = self.lock();
+        if inner.settings_unreadable {
+            return Err(AppError {
+                code: ErrorCode::SettingsUnreadable,
+                retryable: false,
+                detail_redacted: "settings file could not be read; reset required".into(),
+            });
+        }
+        let mut next = inner.settings.clone();
+        match platform {
+            Platform::Youtube => next.cookies.youtube = Some(dest_str),
+            Platform::Tiktok => next.cookies.tiktok = Some(dest_str),
+            Platform::X => next.cookies.x = Some(dest_str),
+            Platform::Threads => {
+                return Err(AppError {
+                    code: ErrorCode::CookieFileInvalid,
+                    retryable: false,
+                    detail_redacted: "cookies are not supported for Threads".into(),
+                });
+            }
+        }
+        inner.store.save(&next)?;
+        inner.settings = next;
+        Ok(mask_settings(&inner.settings))
+    }
+
+    pub fn clear_cookie_file(&self, platform: Platform) -> Result<Settings, AppError> {
+        let paths = self.storage_paths();
+        remove_isolated_cookie_file(&paths, platform)?;
+        let mut inner = self.lock();
+        if inner.settings_unreadable {
+            return Err(AppError {
+                code: ErrorCode::SettingsUnreadable,
+                retryable: false,
+                detail_redacted: "settings file could not be read; reset required".into(),
+            });
+        }
+        let mut next = inner.settings.clone();
+        match platform {
+            Platform::Youtube => next.cookies.youtube = None,
+            Platform::Tiktok => next.cookies.tiktok = None,
+            Platform::X => next.cookies.x = None,
+            Platform::Threads => {}
+        }
+        inner.store.save(&next)?;
+        inner.settings = next;
+        Ok(mask_settings(&inner.settings))
+    }
+
+    pub fn cache_usage(&self) -> CacheUsage {
+        self.cache.usage(None).unwrap_or_default()
+    }
+
+    pub fn cache_clear(&self, kind: Option<CacheKind>) -> CacheUsage {
+        let _ = self.cache.clear(kind);
+        self.cache.usage(None).unwrap_or_default()
+    }
+
+    pub fn export_diagnostics_json(&self) -> Result<Vec<u8>, AppError> {
+        let inner = self.lock();
+        let logs: Vec<String> = inner
+            .logs
+            .snapshot()
+            .into_iter()
+            .map(|entry| {
+                format!(
+                    "{} {:?} {} {}",
+                    entry.timestamp, entry.level, entry.target, entry.message
+                )
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "app_version": env!("CARGO_PKG_VERSION"),
+            "os": if cfg!(target_os = "macos") { "macos" } else { "windows" },
+            "tools": inner.last_scan.as_ref().map(|s| &s.reports),
+            "logs": logs,
+        });
+        serde_json::to_vec_pretty(&payload).map_err(|_| AppError {
+            code: ErrorCode::InternalStateError,
+            retryable: false,
+            detail_redacted: "failed to format diagnostics report".into(),
+        })
     }
 
     pub fn register_request(&self, request_id: String) -> CancelToken {

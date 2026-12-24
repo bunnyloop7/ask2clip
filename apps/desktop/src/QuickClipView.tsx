@@ -182,6 +182,30 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     [requestPreview],
   );
 
+  const sendToWorkbench = useCallback(async () => {
+    if (!source || !rangeValid || inMs === null || outMs === null) return;
+    setErrorCode(null);
+    try {
+      const board = await invoke<{ rev: number }>('edl_get_board');
+      await invoke('edl_apply_ops', {
+        baseRev: board.rev,
+        ops: [
+          {
+            op: 'add_clip',
+            source: { source_key: source.source_key },
+            in_ms: inMs,
+            out_ms: outMs,
+            label: null,
+            before_clip_id: null,
+          },
+        ],
+      });
+      await invoke('window_open_workbench', { route: 'board' });
+    } catch (err: unknown) {
+      setErrorCode(parseAppError(err));
+    }
+  }, [inMs, outMs, rangeValid, source]);
+
   const startExport = useCallback(
     async (fullVideo: boolean) => {
       if (!source) return;
@@ -325,6 +349,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         case 'export_now':
           if (rangeValid) void startExport(false);
           break;
+        case 'send_to_workbench':
+          if (rangeValid) void sendToWorkbench();
+          break;
         default:
           break;
       }
@@ -340,6 +367,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     persistPrefs,
     quality,
     rangeValid,
+    sendToWorkbench,
     source,
     startExport,
   ]);
@@ -589,6 +617,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             </button>
             <button type="button" onClick={() => void startExport(true)}>
               {t.exportFull}
+            </button>
+            <button type="button" disabled={!rangeValid} onClick={() => void sendToWorkbench()}>
+              {t.sendToWorkbench}
             </button>
             {activeJob &&
               !['COMPLETED', 'FAILED', 'CANCELLED', 'ROLLBACK_INCOMPLETE'].includes(

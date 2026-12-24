@@ -1,24 +1,47 @@
 import {
   type AppError,
   type Bootstrap,
+  type Candidate,
+  type ClipEdl,
+  type Cue,
+  cuesToRange,
   errorGuidance,
+  type Fit,
+  formatTime,
+  type Hit,
   type JsRuntime,
   type Locale,
+  MAX_BOARD_CLIP_MS,
   messagesFor,
+  type Platform,
   type Settings,
+  type SourceInfo,
   type ToolReport,
 } from '@ask2clip/core';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useState } from 'react';
 
-type WorkbenchTab = 'onboarding' | 'settings' | 'doctor';
+type WorkbenchTab = 'board' | 'onboarding' | 'settings' | 'doctor';
 
 interface DoctorPlanPreview {
   plan_id: string;
   manager: string;
   command_preview: string;
   rollback_hint?: string | null;
+}
+
+interface BoardView {
+  rev: number;
+  edl: ClipEdl;
+}
+
+interface CacheUsageView {
+  sources_bytes: number;
+  proxies_bytes: number;
+  transcripts_bytes: number;
+  ytdlp_bytes: number;
+  total_bytes: number;
 }
 
 interface WorkbenchViewProps {
@@ -32,25 +55,55 @@ function parseErrorCode(err: unknown): string {
   return 'INTERNAL_STATE_ERROR';
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+}
+
 export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const t = messagesFor(bootstrap.locale);
-  const [tab, setTab] = useState<WorkbenchTab>(
-    bootstrap.onboarding_done ? 'settings' : 'onboarding',
-  );
+  const [tab, setTab] = useState<WorkbenchTab>(bootstrap.onboarding_done ? 'board' : 'onboarding');
   const [settings, setSettings] = useState<Settings | null>(null);
   const [tools, setTools] = useState<ToolReport[]>([]);
   const [planPreview, setPlanPreview] = useState<DoctorPlanPreview | null>(null);
+  const [board, setBoard] = useState<BoardView | null>(null);
+  const [boardCorrupted, setBoardCorrupted] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [candidates, setCandidates] = useState<Candidate[]>([]);
+  const [selectedSource, setSelectedSource] = useState<SourceInfo | null>(null);
+  const [cues, setCues] = useState<Cue[]>([]);
+  const [cueAnchor, setCueAnchor] = useState<number | null>(null);
+  const [localTerm, setLocalTerm] = useState('');
+  const [hits, setHits] = useState<Hit[]>([]);
+  const [cacheUsage, setCacheUsage] = useState<CacheUsageView | null>(null);
   const [acceptedUse, setAcceptedUse] = useState(bootstrap.onboarding_done);
   const [autostartChoice, setAutostartChoice] = useState(true);
   const [shortcutDraft, setShortcutDraft] = useState(bootstrap.shortcut_global);
   const [outputDisplay, setOutputDisplay] = useState('Videos/ask2clip');
   const [errorCode, setErrorCode] = useState<string | null>(null);
 
+  const loadBoard = useCallback(async () => {
+    try {
+      const view = await invoke<BoardView>('edl_get_board');
+      setBoard(view);
+      setBoardCorrupted(false);
+    } catch (err: unknown) {
+      const code = parseErrorCode(err);
+      if (code === 'EDL_CORRUPTED') {
+        setBoardCorrupted(true);
+      }
+      setErrorCode(code);
+    }
+  }, []);
+
   const loadSettings = useCallback(async () => {
     try {
       const loaded = await invoke<Settings>('settings_get');
       setSettings(loaded);
       setShortcutDraft(loaded.shortcut_global);
+      const usage = await invoke<CacheUsageView>('cache_get_usage');
+      setCacheUsage(usage);
       setErrorCode(null);
     } catch (err: unknown) {
       setErrorCode(parseErrorCode(err));
@@ -68,27 +121,43 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   }, []);
 
   useEffect(() => {
+    void loadBoard();
     void loadSettings();
     void runDoctor();
     const unlistenRoute = listen<{ route: string }>('workbench://route', (event) => {
       const next = event.payload.route;
-      if (next === 'onboarding' || next === 'settings' || next === 'doctor') {
+      if (next === 'board' || next === 'onboarding' || next === 'settings' || next === 'doctor') {
         setTab(next);
       }
     });
     const unlistenDoctor = listen<ToolReport[]>('doctor://changed', (event) => {
       setTools(event.payload);
     });
+    const unlistenEdl = listen<{ rev: number }>('edl://changed', () => {
+      void loadBoard();
+    });
     return () => {
       void unlistenRoute.then((fn) => fn());
       void unlistenDoctor.then((fn) => fn());
+      void unlistenEdl.then((fn) => fn());
     };
-  }, [loadSettings, runDoctor]);
+  }, [loadBoard, loadSettings, runDoctor]);
 
   const updateSettings = async (patch: Record<string, unknown>) => {
     try {
       const updated = await invoke<Settings>('settings_update', { patch });
       setSettings(updated);
+      setErrorCode(null);
+    } catch (err: unknown) {
+      setErrorCode(parseErrorCode(err));
+    }
+  };
+
+  const applyBoardOps = async (ops: Record<string, unknown>[]) => {
+    if (!board) return;
+    try {
+      await invoke('edl_apply_ops', { baseRev: board.rev, ops });
+      await loadBoard();
       setErrorCode(null);
     } catch (err: unknown) {
       setErrorCode(parseErrorCode(err));
@@ -102,6 +171,13 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       <header className="header-row">
         <h1>{t.workbenchTitle}</h1>
         <nav className="row" aria-label="Workbench navigation">
+          <button
+            type="button"
+            aria-current={tab === 'board' ? 'page' : undefined}
+            onClick={() => setTab('board')}
+          >
+            {t.navBoard}
+          </button>
           <button
             type="button"
             aria-current={tab === 'onboarding' ? 'page' : undefined}
@@ -130,6 +206,349 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         <section className="alert" role="alert">
           <strong>{guidance.cause}</strong>
           <span>{guidance.nextAction}</span>
+        </section>
+      )}
+
+      {tab === 'board' && (
+        <section className="card">
+          {boardCorrupted && (
+            <div className="row wrap">
+              <button
+                type="button"
+                onClick={async () => {
+                  await invoke('edl_recover_board', { action: 'restore_backup' });
+                  await loadBoard();
+                }}
+              >
+                Restore backup
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await invoke('edl_recover_board', { action: 'start_fresh' });
+                  await loadBoard();
+                }}
+              >
+                Start fresh
+              </button>
+            </div>
+          )}
+
+          <form
+            className="row"
+            onSubmit={async (event) => {
+              event.preventDefault();
+              if (!searchQuery.trim()) return;
+              try {
+                const found = await invoke<Candidate[]>('search_sources', {
+                  requestId: `search_${Date.now()}`,
+                  queries: [searchQuery.trim()],
+                });
+                setCandidates(found);
+                setErrorCode(null);
+              } catch (err: unknown) {
+                setErrorCode(parseErrorCode(err));
+              }
+            }}
+          >
+            <input
+              className="grow"
+              value={searchQuery}
+              onChange={(event) => setSearchQuery(event.target.value)}
+              placeholder={t.searchPlaceholder}
+              aria-label={t.searchPlaceholder}
+            />
+            <button type="submit">{t.searchBtn}</button>
+          </form>
+
+          {candidates.length > 0 && (
+            <div className="tool-list">
+              {candidates.map((cand) => (
+                <div key={cand.source_key} className="tool-row">
+                  <strong className="ellipsis">{cand.title}</strong>
+                  <span className="muted">
+                    {cand.duration_ms ? formatTime(cand.duration_ms) : '-'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const info = await invoke<SourceInfo>('probe_source', {
+                          requestId: `cand_${Date.now()}`,
+                          url: null,
+                          sourceKey: cand.source_key,
+                        });
+                        setSelectedSource(info);
+                        if (info.subtitles.length > 0) {
+                          await invoke('fetch_transcripts', {
+                            items: [{ source_key: info.source_key, lang: null }],
+                          });
+                        }
+                      } catch (err: unknown) {
+                        setErrorCode(parseErrorCode(err));
+                      }
+                    }}
+                  >
+                    {t.probeSource}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {selectedSource && (
+            <div className="card">
+              <div className="header-row">
+                <strong className="ellipsis">{selectedSource.title}</strong>
+                <span>{formatTime(selectedSource.duration_ms)}</span>
+              </div>
+              <div className="row">
+                <input
+                  className="grow"
+                  value={localTerm}
+                  onChange={(event) => setLocalTerm(event.target.value)}
+                  placeholder={t.transcriptSearch}
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const loadedCues = await invoke<Cue[]>('transcript_get', {
+                      sourceKey: selectedSource.source_key,
+                      lang: '',
+                      range: null,
+                    }).catch(() => [] as Cue[]);
+                    setCues(loadedCues);
+                    const foundHits = await invoke<Hit[]>('transcript_search_local', {
+                      sourceKey: selectedSource.source_key,
+                      terms: localTerm
+                        .split(/\s+/)
+                        .map((s) => s.trim())
+                        .filter(Boolean),
+                    });
+                    setHits(foundHits);
+                  }}
+                >
+                  {t.transcriptSearch}
+                </button>
+              </div>
+              {hits.length > 0 && (
+                <div className="tool-list">
+                  {hits.slice(0, 8).map((hit) => (
+                    <div key={`${hit.kind}-${hit.start_ms}`} className="tool-row">
+                      <span className="badge">{formatTime(hit.start_ms)}</span>
+                      <span className="ellipsis">{hit.text}</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void applyBoardOps([
+                            {
+                              op: 'add_clip',
+                              source: { source_key: selectedSource.source_key },
+                              in_ms: hit.start_ms,
+                              out_ms: Math.min(
+                                selectedSource.duration_ms,
+                                Math.max(hit.end_ms, hit.start_ms + 500),
+                              ),
+                              label: null,
+                              before_clip_id: null,
+                            },
+                          ])
+                        }
+                      >
+                        {t.sendToWorkbench}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {cues.length > 0 && (
+                <div className="tool-list">
+                  {cues.slice(0, 20).map((cue, idx) => (
+                    <button
+                      key={`${cue.start_ms}-${cue.end_ms}-${cue.text.slice(0, 12)}`}
+                      type="button"
+                      className="chip"
+                      onClick={(event) => {
+                        if (event.shiftKey && cueAnchor !== null) {
+                          const selected = cuesToRange(
+                            cues,
+                            cueAnchor,
+                            idx,
+                            selectedSource.duration_ms,
+                            MAX_BOARD_CLIP_MS,
+                          );
+                          if (selected) {
+                            void applyBoardOps([
+                              {
+                                op: 'add_clip',
+                                source: { source_key: selectedSource.source_key },
+                                in_ms: selected.inMs,
+                                out_ms: selected.outMs,
+                                label: null,
+                                before_clip_id: null,
+                              },
+                            ]);
+                          }
+                        } else {
+                          setCueAnchor(idx);
+                        }
+                      }}
+                    >
+                      {formatTime(cue.start_ms)} {cue.text}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="row wrap">
+            <button type="button" onClick={() => void invoke('edl_undo')}>
+              {t.boardUndo}
+            </button>
+            <button type="button" onClick={() => void invoke('edl_redo')}>
+              {t.boardRedo}
+            </button>
+            <button type="button" onClick={() => void invoke('edl_export_file')}>
+              {t.boardExport}
+            </button>
+            <button type="button" onClick={() => void invoke('edl_import_file')}>
+              {t.boardImport}
+            </button>
+          </div>
+
+          {board && (
+            <>
+              <div className="row wrap">
+                <label className="row">
+                  <span>{t.exportMode}</span>
+                  <select
+                    value={board.edl.export.mode}
+                    onChange={(event) => {
+                      const mode = event.target.value as 'individual' | 'composite';
+                      const nextExport =
+                        mode === 'composite'
+                          ? {
+                              ...board.edl.export,
+                              mode,
+                              cut: 'precise',
+                              composite: board.edl.export.composite ?? {
+                                frame: { kind: 'fixed', aspect: '9:16', width: 1080, height: 1920 },
+                                fps: { kind: 'fixed', num: 30, den: 1 },
+                                fit: 'blur_pad',
+                                video_codec: 'h264',
+                                audio_codec: 'aac',
+                                container: 'mp4',
+                              },
+                            }
+                          : { ...board.edl.export, mode };
+                      void applyBoardOps([{ op: 'set_export', export: nextExport }]);
+                    }}
+                  >
+                    <option value="individual">{t.modeIndividual}</option>
+                    <option value="composite">{t.modeComposite}</option>
+                  </select>
+                </label>
+                {board.edl.export.mode === 'composite' && board.edl.export.composite && (
+                  <label className="row">
+                    <span>{t.fitMode}</span>
+                    <select
+                      value={board.edl.export.composite.fit}
+                      onChange={(event) => {
+                        const fit = event.target.value as Fit;
+                        if (!board.edl.export.composite) return;
+                        void applyBoardOps([
+                          {
+                            op: 'set_export',
+                            export: {
+                              ...board.edl.export,
+                              composite: { ...board.edl.export.composite, fit },
+                            },
+                          },
+                        ]);
+                      }}
+                    >
+                      <option value="blur_pad">Blur Pad</option>
+                      <option value="letterbox">Letterbox</option>
+                      <option value="crop_center">Crop Center</option>
+                    </select>
+                  </label>
+                )}
+                <button
+                  type="button"
+                  disabled={board.edl.sequence.length === 0}
+                  onClick={async () => {
+                    try {
+                      await invoke('export_board', {
+                        idempotencyKey: `bd_${board.rev}_${Date.now()}`,
+                        baseRev: board.rev,
+                      });
+                      setErrorCode(null);
+                    } catch (err: unknown) {
+                      setErrorCode(parseErrorCode(err));
+                    }
+                  }}
+                >
+                  {t.exportClip}
+                </button>
+              </div>
+
+              <div className="tool-list">
+                {board.edl.sequence.map((clipId, index) => {
+                  const clip = board.edl.clips.find((c) => c.clip_id === clipId);
+                  if (!clip) return null;
+                  const src = board.edl.sources.find((s) => s.source_id === clip.source_id);
+                  return (
+                    <div key={clip.clip_id} className="tool-row">
+                      <strong>#{index + 1}</strong>
+                      <span className="ellipsis">{clip.label || src?.title || clip.clip_id}</span>
+                      <span className="badge">
+                        {formatTime(clip.in_ms)} - {formatTime(clip.out_ms)}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={index === 0}
+                        onClick={() =>
+                          void applyBoardOps([
+                            {
+                              op: 'move_clip',
+                              clip_id: clip.clip_id,
+                              before_clip_id: board.edl.sequence[index - 1] ?? null,
+                            },
+                          ])
+                        }
+                      >
+                        {t.moveUp}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={index === board.edl.sequence.length - 1}
+                        onClick={() =>
+                          void applyBoardOps([
+                            {
+                              op: 'move_clip',
+                              clip_id: clip.clip_id,
+                              before_clip_id: board.edl.sequence[index + 2] ?? null,
+                            },
+                          ])
+                        }
+                      >
+                        {t.moveDown}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void applyBoardOps([{ op: 'remove_clip', clip_id: clip.clip_id }])
+                        }
+                      >
+                        {t.removeClip}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
         </section>
       )}
 
@@ -287,6 +706,64 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
             />
             <span>{t.remoteComponentsLabel}</span>
           </label>
+
+          <div className="card">
+            <strong>{t.cookiesSection}</strong>
+            {(['youtube', 'tiktok', 'x'] as Platform[]).map((plat) => (
+              <div key={plat} className="row wrap">
+                <span>{plat}</span>
+                <span className="muted">
+                  {plat === 'youtube'
+                    ? (settings?.cookies.youtube ?? '-')
+                    : plat === 'tiktok'
+                      ? (settings?.cookies.tiktok ?? '-')
+                      : (settings?.cookies.x ?? '-')}
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const updated = await invoke<Settings | null>('cookies_set_file', {
+                        platform: plat,
+                      });
+                      if (updated) setSettings(updated);
+                    } catch (err: unknown) {
+                      setErrorCode(parseErrorCode(err));
+                    }
+                  }}
+                >
+                  {t.cookiePick}
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const updated = await invoke<Settings>('cookies_clear', { platform: plat });
+                    setSettings(updated);
+                  }}
+                >
+                  {t.cookieClear}
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <div className="row wrap">
+            <span>
+              {t.cacheSection}: {cacheUsage ? formatBytes(cacheUsage.total_bytes) : '-'}
+            </span>
+            <button
+              type="button"
+              onClick={async () => {
+                const next = await invoke<CacheUsageView>('cache_clear', { kind: null });
+                setCacheUsage(next);
+              }}
+            >
+              {t.cacheClear}
+            </button>
+            <button type="button" onClick={() => void invoke('diagnostics_export')}>
+              {t.diagnosticsExport}
+            </button>
+          </div>
 
           <button
             type="button"

@@ -1,0 +1,450 @@
+use std::collections::HashSet;
+
+use serde_json::Value;
+
+use crate::dto::{
+    AppError, Candidate, CandidateDetail, Chapter, Cue, ErrorCode, EvidenceKind, Hit, SubtitleKind,
+    SubtitleTrack,
+};
+use crate::source::deduplicate_rolling_cues;
+
+const MAX_SEARCH_CANDIDATES: usize = 10;
+const SEARCH_WINDOW_MS: u64 = 45_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawStoryboardSheet {
+    pub url: String,
+    pub cols: u32,
+    pub rows: u32,
+    pub tile_w: u32,
+    pub tile_h: u32,
+    pub start_ms: u64,
+    pub interval_ms: u64,
+    pub count: u32,
+}
+
+pub fn pick_subtitle_lang(tracks: &[SubtitleTrack], preferred: Option<&str>) -> Option<String> {
+    if let Some(pref) = preferred {
+        if tracks
+            .iter()
+            .any(|t| t.lang == pref && t.kind == SubtitleKind::Manual)
+        {
+            return Some(pref.to_owned());
+        }
+        if tracks.iter().any(|t| t.lang == pref) {
+            return Some(pref.to_owned());
+        }
+    }
+    if let Some(manual) = tracks.iter().find(|t| t.kind == SubtitleKind::Manual) {
+        return Some(manual.lang.clone());
+    }
+    tracks.first().map(|t| t.lang.clone())
+}
+
+pub fn parse_vtt(raw: &str) -> Vec<Cue> {
+    let mut cues = Vec::new();
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if let Some((start_ms, end_ms)) = parse_vtt_timing(line) {
+            i += 1;
+            let mut text_lines = Vec::new();
+            while i < lines.len() && !lines[i].trim().is_empty() {
+                let cleaned = strip_vtt_tags(lines[i]);
+                if !cleaned.is_empty() {
+                    text_lines.push(cleaned);
+                }
+                i += 1;
+            }
+            if end_ms > start_ms && !text_lines.is_empty() {
+                cues.push(Cue {
+                    start_ms,
+                    end_ms,
+                    text: text_lines.join("\n"),
+                });
+            }
+        } else {
+            i += 1;
+        }
+    }
+    deduplicate_rolling_cues(&cues)
+}
+
+fn parse_vtt_timing(line: &str) -> Option<(u64, u64)> {
+    let (left, right_rest) = line.split_once("-->")?;
+    let right = right_rest.split_whitespace().next()?;
+    Some((parse_vtt_ts(left.trim())?, parse_vtt_ts(right.trim())?))
+}
+
+fn parse_vtt_ts(ts: &str) -> Option<u64> {
+    let ts = ts.replace(',', ".");
+    let (hms, ms_str) = match ts.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (ts.as_str(), "0"),
+    };
+    let parts: Vec<u64> = hms
+        .split(':')
+        .map(|p| p.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    let secs = match parts.as_slice() {
+        [m, s] => m.checked_mul(60)?.checked_add(*s)?,
+        [h, m, s] => h
+            .checked_mul(3600)?
+            .checked_add(m.checked_mul(60)?)?
+            .checked_add(*s)?,
+        _ => return None,
+    };
+    let mut ms_norm = ms_str.chars().take(3).collect::<String>();
+    while ms_norm.len() < 3 {
+        ms_norm.push('0');
+    }
+    let ms: u64 = ms_norm.parse().ok()?;
+    secs.checked_mul(1000)?.checked_add(ms)
+}
+
+fn strip_vtt_tags(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut inside = false;
+    for ch in line.chars() {
+        match ch {
+            '<' => inside = true,
+            '>' => inside = false,
+            _ if !inside => out.push(ch),
+            _ => {}
+        }
+    }
+    out.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&nbsp;", " ")
+        .trim()
+        .to_owned()
+}
+
+pub fn normalize_search_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let mapped = match ch {
+            '\u{3000}' => ' ',
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(ch as u32 - 0xFEE0).unwrap_or(ch),
+            _ => ch,
+        };
+        for lower in mapped.to_lowercase() {
+            out.push(lower);
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn extract_ngrams(text: &str) -> HashSet<String> {
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut set = HashSet::new();
+    for pair in chars.windows(2) {
+        let s: String = pair.iter().collect();
+        set.insert(s);
+    }
+    set
+}
+
+fn has_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(
+            c as u32,
+            0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF
+        )
+    })
+}
+
+pub fn search_local_transcript(
+    cues: &[Cue],
+    chapters: &[Chapter],
+    raw_terms: &[String],
+) -> Vec<Hit> {
+    let terms: Vec<String> = raw_terms
+        .iter()
+        .map(|t| normalize_search_text(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if terms.is_empty() {
+        return Vec::new();
+    }
+
+    let mut hits = Vec::new();
+
+    for ch in chapters {
+        let norm_title = normalize_search_text(&ch.title);
+        let (score, matched) = score_text(&norm_title, &terms);
+        if score > 0.0 {
+            hits.push(Hit {
+                kind: EvidenceKind::Chapter,
+                start_ms: ch.start_ms,
+                end_ms: ch.end_ms,
+                text: ch.title.clone(),
+                score: score + 2.0,
+                matched_terms: matched,
+            });
+        }
+    }
+
+    let mut idx = 0usize;
+    while idx < cues.len() {
+        let win_start = cues[idx].start_ms;
+        let win_limit = win_start.saturating_add(SEARCH_WINDOW_MS);
+        let mut win_end = cues[idx].end_ms;
+        let mut combined = String::new();
+        let mut end_idx = idx;
+        while end_idx < cues.len() && cues[end_idx].start_ms < win_limit {
+            if !combined.is_empty() {
+                combined.push(' ');
+            }
+            combined.push_str(&cues[end_idx].text);
+            win_end = win_end.max(cues[end_idx].end_ms);
+            end_idx += 1;
+        }
+        let norm = normalize_search_text(&combined);
+        let (score, matched) = score_text(&norm, &terms);
+        if score > 0.0 {
+            hits.push(Hit {
+                kind: EvidenceKind::Transcript,
+                start_ms: win_start,
+                end_ms: win_end,
+                text: combined.chars().take(240).collect(),
+                score,
+                matched_terms: matched,
+            });
+        }
+        idx = end_idx.max(idx + 1);
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.start_ms.cmp(&b.start_ms))
+    });
+    hits
+}
+
+fn score_text(norm_text: &str, terms: &[String]) -> (f64, Vec<String>) {
+    let mut score = 0.0;
+    let mut matched = Vec::new();
+    let text_ngrams = if has_cjk(norm_text) {
+        Some(extract_ngrams(norm_text))
+    } else {
+        None
+    };
+
+    for term in terms {
+        let exact_count = norm_text.matches(term.as_str()).count();
+        if exact_count > 0 {
+            score += 1.0 + (exact_count as f64).min(5.0) * 0.25;
+            matched.push(term.clone());
+        } else if has_cjk(term)
+            && let Some(ref ng) = text_ngrams
+        {
+            let term_ng = extract_ngrams(term);
+            if !term_ng.is_empty() {
+                let overlap = term_ng.intersection(ng).count();
+                let ratio = overlap as f64 / term_ng.len() as f64;
+                if ratio >= 0.5 {
+                    score += ratio;
+                    matched.push(term.clone());
+                }
+            }
+        }
+    }
+    (score, matched)
+}
+
+pub fn parse_search_candidates(raw_bytes: &[u8]) -> Result<Vec<Candidate>, AppError> {
+    let root: Value = serde_json::from_slice(raw_bytes).map_err(|_| AppError {
+        code: ErrorCode::ToolOutputInvalid,
+        retryable: true,
+        detail_redacted: "yt-dlp search output is not valid JSON".into(),
+    })?;
+    let entries = root
+        .get("entries")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for entry in entries {
+        if out.len() >= MAX_SEARCH_CANDIDATES {
+            break;
+        }
+        let live_status = entry
+            .get("live_status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(live_status, "is_live" | "is_upcoming") {
+            continue;
+        }
+        let Some(id) = entry.get("id").and_then(Value::as_str).filter(|s| {
+            s.len() == 11
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        }) else {
+            continue;
+        };
+        if !seen.insert(id.to_owned()) {
+            continue;
+        }
+        let title = entry
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(300)
+            .collect::<String>();
+        let channel = entry
+            .get("channel")
+            .and_then(Value::as_str)
+            .or_else(|| entry.get("uploader").and_then(Value::as_str))
+            .map(|s| s.trim().chars().take(120).collect::<String>())
+            .filter(|s| !s.is_empty());
+        let duration_ms = entry
+            .get("duration")
+            .and_then(Value::as_f64)
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| (d * 1000.0).round() as u64);
+
+        out.push(Candidate {
+            source_key: format!("youtube:{id}"),
+            title,
+            channel,
+            duration_ms,
+            thumb_token: None,
+            detail: CandidateDetail::None,
+            error: None,
+        });
+    }
+    Ok(out)
+}
+
+pub fn parse_storyboard_sheets(raw_json: &[u8]) -> Vec<RawStoryboardSheet> {
+    let Ok(root) = serde_json::from_slice::<Value>(raw_json) else {
+        return Vec::new();
+    };
+    let Some(formats) = root.get("formats").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let best = formats
+        .iter()
+        .filter(|f| f.get("format_note").and_then(Value::as_str) == Some("storyboard"))
+        .max_by_key(|f| f.get("width").and_then(Value::as_u64).unwrap_or(0));
+    let Some(fmt) = best else {
+        return Vec::new();
+    };
+    let cols = fmt.get("columns").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let rows = fmt.get("rows").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let tile_w = fmt.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let tile_h = fmt.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+    if cols == 0 || rows == 0 || tile_w == 0 || tile_h == 0 {
+        return Vec::new();
+    }
+    let Some(frags) = fmt.get("fragments").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let per_sheet = cols.saturating_mul(rows).max(1);
+    let mut start_ms = 0u64;
+    let mut sheets = Vec::new();
+    for frag in frags {
+        let Some(url) = frag
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|u| u.starts_with("https://"))
+        else {
+            continue;
+        };
+        let dur_s = frag.get("duration").and_then(Value::as_f64).unwrap_or(0.0);
+        if !dur_s.is_finite() || dur_s <= 0.0 {
+            continue;
+        }
+        let dur_ms = (dur_s * 1000.0).round() as u64;
+        let interval_ms = (dur_ms / u64::from(per_sheet)).max(1);
+        sheets.push(RawStoryboardSheet {
+            url: url.to_owned(),
+            cols,
+            rows,
+            tile_w,
+            tile_h,
+            start_ms,
+            interval_ms,
+            count: per_sheet,
+        });
+        start_ms = start_ms.saturating_add(dur_ms);
+    }
+    sheets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_rolling_vtt_and_deduplicates_cues() {
+        let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello <c>world</c>\n\n00:00:03.000 --> 00:00:05.000\nHello world\nnext line\n";
+        let cues = parse_vtt(vtt);
+        assert_eq!(cues.len(), 2);
+        assert_eq!(cues[0].text, "Hello world");
+        assert_eq!(cues[1].text, "next line");
+    }
+
+    #[test]
+    fn searches_cjk_and_prioritizes_chapters() {
+        let cues = vec![
+            Cue {
+                start_ms: 0,
+                end_ms: 5_000,
+                text: "오늘 핵심 결론을 설명합니다".into(),
+            },
+            Cue {
+                start_ms: 50_000,
+                end_ms: 55_000,
+                text: "日本語の字幕テストと全文検索".into(),
+            },
+            Cue {
+                start_ms: 100_000,
+                end_ms: 105_000,
+                text: "中文视频剪辑总结".into(),
+            },
+        ];
+        let chapters = vec![Chapter {
+            start_ms: 0,
+            end_ms: 20_000,
+            title: "핵심 결론".into(),
+        }];
+
+        let ko_hits = search_local_transcript(&cues, &chapters, &["핵심 결론".into()]);
+        assert_eq!(ko_hits[0].kind, EvidenceKind::Chapter);
+
+        let ja_hits = search_local_transcript(&cues, &[], &["字幕テスト".into()]);
+        assert_eq!(ja_hits.len(), 1);
+        assert_eq!(ja_hits[0].start_ms, 50_000);
+
+        let zh_hits = search_local_transcript(&cues, &[], &["视频剪辑".into()]);
+        assert_eq!(zh_hits.len(), 1);
+        assert_eq!(zh_hits[0].start_ms, 100_000);
+    }
+
+    #[test]
+    fn parses_search_candidates_deduping_and_filtering_live() {
+        let json = br#"{
+            "entries": [
+                {"id": "dQw4w9WgXcQ", "title": "First", "duration": 212},
+                {"id": "dQw4w9WgXcQ", "title": "Dup", "duration": 212},
+                {"id": "LiveStream1", "title": "Live", "live_status": "is_live"},
+                {"id": "Upcoming001", "title": "Soon", "live_status": "is_upcoming"},
+                {"id": "abcdefghijk", "title": "Second", "uploader": "Chan", "duration": 45.5}
+            ]
+        }"#;
+        let candidates = parse_search_candidates(json).unwrap();
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].source_key, "youtube:dQw4w9WgXcQ");
+        assert_eq!(candidates[1].duration_ms, Some(45_500));
+    }
+}

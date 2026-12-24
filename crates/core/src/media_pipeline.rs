@@ -19,7 +19,7 @@ use crate::jobs::{ItemContext, ItemOutcome, SlotKind};
 use crate::preview::{CodecSupport, PreviewPath, decide_preview_path, preview_mime_for_ext};
 use crate::process::{CancelToken, Running, StallMonitor};
 use crate::source::SourceUrl;
-use crate::storage::cache::{CacheKey, CacheKind, CacheLookup, CacheStore};
+use crate::storage::cache::{CacheKey, CacheKind, CacheLease, CacheLookup, CacheStore};
 use crate::storage::{StoragePaths, now_utc_secs};
 use crate::time::{SourceFrame, TimeBase, precise_cut};
 
@@ -62,6 +62,7 @@ pub struct QuickExportParams {
     pub range: Option<(u64, u64)>,
     pub cut: Cut,
     pub quality: Quality,
+    pub cookie_file: Option<PathBuf>,
     pub output_dir: PathBuf,
     pub output_name: String,
     pub tools: ToolRuntime,
@@ -128,11 +129,11 @@ pub fn run_quick_export(
     cache: &CacheStore,
     params: &QuickExportParams,
 ) -> Result<ItemOutcome, AppError> {
-    if params.source.login_required {
+    if params.source.login_required && params.cookie_file.is_none() {
         return Err(AppError {
             code: ErrorCode::SourceLoginRequired,
             retryable: false,
-            detail_redacted: "authenticated cookie export is not enabled in Slice 1".into(),
+            detail_redacted: "login-required source needs a platform cookie file".into(),
         });
     }
 
@@ -163,94 +164,25 @@ pub fn run_quick_export(
     } else {
         Pick::Copy(params.quality)
     };
-    let format_key = quality_format_key(pick);
-    let source_url = SourceUrl::new(
-        params.source.platform,
-        &params.source.media_id,
-        &params.source.canonical_url,
-    )
-    .ok_or_else(|| AppError {
-        code: ErrorCode::UrlUnsupported,
-        retryable: false,
-        detail_redacted: "source URL failed canonical validation".into(),
-    })?;
 
     ctx.set_stage(JobState::Fetching)?;
     let _net_permit = ctx.acquire_slot(SlotKind::Download)?;
 
     let mut protected_inputs: Vec<PathBuf> = Vec::new();
-    let (downloaded_path, _lease_guard) = match (params.source.preview_tier, params.range) {
-        (PreviewTier::S, _) | (PreviewTier::L, None) => {
-            let key = CacheKey {
-                platform: params.source.platform,
-                media_id: params.source.media_id.clone(),
-                format_key: format_key.clone(),
-                range_ms: None,
-            };
-            let now = now_utc_secs();
-            match cache.lookup(CacheKind::Sources, &key, now) {
-                CacheLookup::Hit(hit) => {
-                    let p = hit.lease.path().to_path_buf();
-                    protected_inputs.push(p.clone());
-                    (p, Some(hit.lease))
-                }
-                CacheLookup::Changed(err) => return Err(err),
-                CacheLookup::Miss => {
-                    let (dl_path, fmt_id, ext) = download_source(
-                        ctx,
-                        &params.tools,
-                        &params.paths,
-                        &source_url,
-                        pick,
-                        DownloadRange::Whole,
-                        params.source.raw_lookup_json.as_deref(),
-                    )?;
-                    if params.source.preview_tier == PreviewTier::S {
-                        let _ = cache.put(
-                            CacheKind::Sources,
-                            key.clone(),
-                            Some(fmt_id),
-                            Some(ext),
-                            &dl_path,
-                            now_utc_secs(),
-                        );
-                        if let CacheLookup::Hit(hit) =
-                            cache.lookup(CacheKind::Sources, &key, now_utc_secs())
-                        {
-                            let p = hit.lease.path().to_path_buf();
-                            protected_inputs.push(p.clone());
-                            (p, Some(hit.lease))
-                        } else {
-                            (dl_path, None)
-                        }
-                    } else {
-                        (dl_path, None)
-                    }
-                }
-            }
-        }
-        (PreviewTier::L, Some((in_ms, out_ms))) => {
-            let (sec_from, sec_to) = match params.cut {
-                Cut::Fast => (in_ms.saturating_sub(FAST_CUT_PRE_MARGIN_MS), out_ms),
-                Cut::Precise => (
-                    in_ms.saturating_sub(PRECISE_CUT_MARGIN_MS),
-                    out_ms
-                        .saturating_add(PRECISE_CUT_MARGIN_MS)
-                        .min(params.source.duration_ms),
-                ),
-            };
-            let (dl_path, _, _) = download_source(
-                ctx,
-                &params.tools,
-                &params.paths,
-                &source_url,
-                pick,
-                DownloadRange::Section(sec_from, sec_to),
-                params.source.raw_lookup_json.as_deref(),
-            )?;
-            (dl_path, None)
-        }
-    };
+    let (downloaded_path, _lease_guard) = acquire_source_for_cut(
+        ctx,
+        cache,
+        &params.source,
+        params.range,
+        params.cut,
+        pick,
+        params.cookie_file.as_deref(),
+        &params.tools,
+        &params.paths,
+    )?;
+    if let Some(ref lease) = _lease_guard {
+        protected_inputs.push(lease.path().to_path_buf());
+    }
     drop(_net_permit);
 
     ctx.set_stage(JobState::Processing)?;
@@ -811,9 +743,116 @@ fn prepare_playable_file(
 }
 
 #[derive(Debug, Clone, Copy)]
-enum DownloadRange {
+enum DownloadRange<'a> {
     Whole,
     Section(u64, u64),
+    WithCookies(&'a Path),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn acquire_source_for_cut(
+    ctx: &mut ItemContext<'_>,
+    cache: &CacheStore,
+    source: &SourceDescriptor,
+    range: Option<(u64, u64)>,
+    cut: Cut,
+    pick: Pick,
+    cookie_file: Option<&Path>,
+    tools: &ToolRuntime,
+    paths: &StoragePaths,
+) -> Result<(PathBuf, Option<CacheLease>), AppError> {
+    let source_url = SourceUrl::new(source.platform, &source.media_id, &source.canonical_url)
+        .ok_or_else(|| AppError {
+            code: ErrorCode::UrlUnsupported,
+            retryable: false,
+            detail_redacted: "source URL failed canonical validation".into(),
+        })?;
+
+    if source.login_required {
+        let cookie = cookie_file.ok_or_else(|| AppError {
+            code: ErrorCode::SourceLoginRequired,
+            retryable: false,
+            detail_redacted: "login-required source needs a platform cookie file".into(),
+        })?;
+        let job_cookie =
+            crate::cookies::stage_job_cookie_copy(cookie, source.platform, ctx.workspace_dir())?;
+        let (dl_path, _, _) = download_source(
+            ctx,
+            tools,
+            paths,
+            &source_url,
+            pick,
+            DownloadRange::WithCookies(&job_cookie),
+            None,
+        )?;
+        let _ = fs::remove_file(&job_cookie);
+        return Ok((dl_path, None));
+    }
+
+    let format_key = quality_format_key(pick);
+    match (source.preview_tier, range) {
+        (PreviewTier::S, _) | (PreviewTier::L, None) => {
+            let key = CacheKey {
+                platform: source.platform,
+                media_id: source.media_id.clone(),
+                format_key,
+                range_ms: None,
+            };
+            let now = now_utc_secs();
+            match cache.lookup(CacheKind::Sources, &key, now) {
+                CacheLookup::Hit(hit) => Ok((hit.lease.path().to_path_buf(), Some(hit.lease))),
+                CacheLookup::Changed(err) => Err(err),
+                CacheLookup::Miss => {
+                    let (dl_path, fmt_id, ext) = download_source(
+                        ctx,
+                        tools,
+                        paths,
+                        &source_url,
+                        pick,
+                        DownloadRange::Whole,
+                        source.raw_lookup_json.as_deref(),
+                    )?;
+                    if source.preview_tier == PreviewTier::S {
+                        let _ = cache.put(
+                            CacheKind::Sources,
+                            key.clone(),
+                            Some(fmt_id),
+                            Some(ext),
+                            &dl_path,
+                            now_utc_secs(),
+                        );
+                        if let CacheLookup::Hit(hit) =
+                            cache.lookup(CacheKind::Sources, &key, now_utc_secs())
+                        {
+                            return Ok((hit.lease.path().to_path_buf(), Some(hit.lease)));
+                        }
+                    }
+                    Ok((dl_path, None))
+                }
+            }
+        }
+        (PreviewTier::L, Some((in_ms, out_ms))) => {
+            let (sec_from, sec_to) = match cut {
+                Cut::Fast => (in_ms.saturating_sub(FAST_CUT_PRE_MARGIN_MS), out_ms),
+                Cut::Precise => (
+                    in_ms.saturating_sub(PRECISE_CUT_MARGIN_MS),
+                    out_ms
+                        .saturating_add(PRECISE_CUT_MARGIN_MS)
+                        .min(source.duration_ms),
+                ),
+            };
+            let (dl_path, _, _) = download_source(
+                ctx,
+                tools,
+                paths,
+                &source_url,
+                pick,
+                DownloadRange::Section(sec_from, sec_to),
+                source.raw_lookup_json.as_deref(),
+            )?;
+            Ok((dl_path, None))
+        }
+    }
 }
 
 fn download_source(
@@ -822,7 +861,7 @@ fn download_source(
     paths: &StoragePaths,
     source_url: &SourceUrl,
     pick: Pick,
-    range: DownloadRange,
+    range: DownloadRange<'_>,
     raw_lookup_json: Option<&[u8]>,
 ) -> Result<(PathBuf, String, String), AppError> {
     let private = Private::default();
@@ -866,6 +905,7 @@ fn download_source(
                 to_ms,
                 lookup: use_lookup,
             },
+            DownloadRange::WithCookies(cookie) => Fetch::WithCookies(cookie),
         };
         let args = ytdlp.download(source_url, pick, fetch);
         let finished_line: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));

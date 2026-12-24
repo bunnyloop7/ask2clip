@@ -386,3 +386,13 @@ macOS 27.4 (Apple Silicon arm64), Homebrew `yt-dlp 2026.12.12`·`deno 2.9.10`·`
 | [① 조회 지연](spikes/1-lookup.md) | YouTube 20/20 p50 3.32초(p95 3.99초, `storyboard` 20/20, `heatmap` 8/20, 최대 11.8 MiB), TikTok 20/20 p50 1.12초(p95 2.35초), X 유효 11/11 p50 0.94초(p95 1.06초) | 진행 판정, 기존 초기값 유지 |
 | [⑤ 구간 프록시](spikes/5-preview.md) | 기존 분리 DASH HTTPS는 1시간 영상 10건 p50 39.09초(FFmpeg DASH 속도 제한). 단일 병합 MP4 우선 + HLS 폴백 미리보기 선택자로 조정 후 동일 10건 10/10 성공, **p50 3.61초**, `prepareMs=0`(H.264/AAC MP4 네이티브), `start_time` 원본 시각 보존 | D4 채택, OQ-3=(a) 확정, 문서 03 §3.3·`ytdlp.rs` 갱신 |
 | [⑥ Threads](spikes/6-threads.md) | `yt-dlp --list-extractors` Threads 추출기 0건, 공개 게시물 9건 0/9 (`ERROR: Unsupported URL`) | OQ-1=(a) v0.1 제외 확정 |
+
+### 6.10 2026-12-24 (Slice 1 · Slice 2 자동 검증 및 macOS 실플랫폼 스모크)
+
+macOS 27.4 (Apple Silicon arm64), `yt-dlp 2026.12.12`, `deno 2.9.10`, `ffmpeg-full 9.1_1`, Rust 1.100.1, Node 26.8.2 환경과 GitHub Actions CI(`macos-15`·`windows-2025`·`dependencies`)에서 확인했다.
+
+| 확인 | 결과 | 상태 |
+| --- | --- | --- |
+| Slice 1 실플랫폼 정밀 컷 스모크(YouTube·TikTok·X 각 1건, `yt-dlp` + `ask2clip-harness cut --mode precise`) | YouTube 8.04초(317 KB)·TikTok 7.88초(4.73 MB)·X 3.73초(238 KB) 모두 정상 생성, 비영상 X 게시물은 `No video could be found`(`SOURCE_FORMAT_UNAVAILABLE`) 확인 | 실행 통과 |
+| Slice 1·2 전체 저장소 검증(`npm run check`) | `check-repo` 0건(IPC 59개 4-way·4개 언어 i18n·S1 셸 금지·S3 권한·S9 규칙), TS 232건(S12 HTML 싱크 0건·IME 가드·계약·시간/기하), Rust 138건(`board` 200클립 리비전·`transcript` CJK/VTT·`cookies` 도메인 필터·`composite` 캔버스 해석·`net` SSRF·`doctor::plan` 1회용 토큰 포함) 통과 | 실행 통과 |
+| Windows 실기기 전용 항목(WebView2 ③④, UIAutomation 주소창, 30회 팝업 지연, 20건/플랫폼 수동 대조, D33/D34/OQ-8/OQ-12 수동 체감 측정) | macOS 단독 환경에서 실행 불가 | `미검증(환경 제한)` |
