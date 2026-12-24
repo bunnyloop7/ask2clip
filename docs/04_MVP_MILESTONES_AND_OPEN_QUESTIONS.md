@@ -340,3 +340,17 @@ Windows 11, `yt-dlp` 2026.12.12, FFmpeg 9.0 full build. 손자 프로세스까�
 | 실제 YouTube 구간 다운로드를 도중에 취소 | `yt-dlp` 2개와 그 아래 FFmpeg가 12ms 만에 끝나고 남은 프로세스 0개. Job 폴더는 62ms 만에 지워짐 | — |
 | 줄인 환경 변수로 `libx264`·`h264_nvenc`·`h264_mf` 인코딩 | 정밀 컷·합본·프록시 모두 통과 | — |
 | 실행 1회에 걸리는 시간(`ffprobe -version`, 60회 중앙값) | 71ms. 그냥 실행하면 44ms이고, 차이 중 21ms는 콘솔 창을 숨기는 `CREATE_NO_WINDOW` 때문 | — |
+
+### 6.7 2026-12-24 (WU 0-8: 저장소와 Job 엔진)
+
+macOS 실기기(Apple Silicon, FFmpeg 9.1_1) 로컬 실행과 Windows Server 2025 CI(`check (windows-2025)`)·Linux `cargo-deny` CI에서 확인했다. 같은 확인이 `crates/core` 단위 테스트(macOS 47건, Windows 45건)와 `crates/harness/tests/jobs.rs`(macOS 8건, Windows 7건)에 있고 CI가 두 OS에서 반복한다.
+
+| 확인 | 결과 | 반영 |
+| --- | --- | --- |
+| 무작위 단계 취소 50회 연속(`Queued`·`Preparing`·`Fetching`·`Processing`·`Concatenating`·`Finalizing` 직전) | macOS·Windows 모두 고아 프로세스 0건, 임시 폴더·저널·`.ask2clip-partial` 잔존 0건, 회차당 3초 이내 정리 | — |
+| 앱 강제 종료 10회 연속 + 같은 PID를 흉내 낸 거짓 저널 4종(`started_at` 불일치, `exe` 불일치, 잘못된 시각, 자기 자신 PID) | Windows는 강제 종료 즉시 자식·손자 0건, macOS는 `StartupCleaner` 실행 뒤 0건. 두 OS 모두 임시 폴더·partial·저널 0건, 무관한 프로세스 종료 0건 | — |
+| macOS에서 리더가 먼저 종료돼 손자만 남은 프로세스 그룹 | `ppid == 1`·시작 시각 ≥ 기록·동일 `exe`가 모두 맞을 때만 종료하고 다른 `exe`는 건너뜀 확인 | 문서 02 §2.4 |
+| 확정 단계 비덮어쓰기(`renamex_np(RENAME_EXCL)`·배타 자리표시자 폴백·`MoveFileExW`)와 늦은 취소 | 기존 파일·잔여 partial 공존 시 ` (2)`·` (3)`으로 저장. 단일 Job 확정 뒤 취소는 무시하고, 다중 항목(`BoardIndividual`) 첫 항목 확정 직후 취소는 첫 파일을 보존하고 남은 항목을 취소 | — |
+| 개별 일괄(`BoardIndividual`) 부분 실패·`retry_failed`·치명적 오류 중단 | 5건 중 2건 실패 시 3건 보존 + `PARTIALLY_COMPLETED`, `retry_failed`로 실패 2건만 `parent_job_id` 연결 새 Job으로 재실행(기존 파일 비덮어쓰기). `DISK_SPACE_LOW`는 남은 항목을 시도하지 않고 즉시 실패 | — |
+| 정체 감시(`StallMonitor`), `RollbackIncomplete` 복구, 정리기 안전성 | 정체 시 `JOB_STALLED`로 프로세스 트리 종료·폴더 정리. `.owner.lock` 없는 폴더·심볼릭 링크·활성 Job 폴더는 지우지 않고 기록만 함 | — |
+| 설정 복구·격리, 캐시 LRU/TTL/지문 검증, 마스킹 링 로그 | 손상·상위 버전 설정은 `SETTINGS_UNREADABLE`(원본 불변), `reset` 시 `.corrupt.<ts>` 격리, 알 수 없는·무효 필드만 기본값 복구. 캐시는 사용 중 lease 보호, 변조 시 `INPUT_CHANGED_DURING_JOB`, 7일 만료, `<cache>/cache/` 밖 파일 불변 확인 | 문서 05 §2.2 |
