@@ -235,7 +235,7 @@ impl KeyVault for OsKeychainVault {
             return Ok(None);
         }
         // SAFETY: ptr is non-null from a successful CredReadW call.
-        let secret = unsafe {
+        unsafe {
             let cred = &*ptr;
             let bytes = if cred.CredentialBlob.is_null() || cred.CredentialBlobSize == 0 {
                 &[]
@@ -247,8 +247,7 @@ impl KeyVault for OsKeychainVault {
                 .map_err(|_| keychain_err("stored key is not valid UTF-8"));
             CredFree(ptr.cast());
             out
-        };
-        secret
+        }
     }
 
     fn delete_secret(&self, account: &str) -> Result<(), AppError> {
