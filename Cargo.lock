@@ -54,6 +54,7 @@ name = "ask2clip-harness"
 version = "0.1.0"
 dependencies = [
  "ask2clip-core",
+ "serde",
  "serde_json",
 ]
 

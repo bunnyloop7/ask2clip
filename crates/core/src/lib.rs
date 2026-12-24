@@ -1,6 +1,7 @@
 //! Editing, engine, job and validation logic. Must not depend on `tauri`.
 
 pub mod ai;
+pub mod doctor;
 pub mod dto;
 pub mod edl;
 pub mod engine;

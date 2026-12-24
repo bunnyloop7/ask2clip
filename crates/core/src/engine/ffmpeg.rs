@@ -132,6 +132,23 @@ impl Encoder {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|encoder| encoder.name() == name)
+    }
+
+    pub fn probe_args(self, output: &Path) -> Args {
+        Args::new(["-nostdin", "-hide_banner", "-v", "error", "-y"])
+            .with([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=256x144:rate=24:duration=0.5",
+            ])
+            .with(["-frames:v", "12"])
+            .encoder(self, Purpose::Export)
+            .output(output)
+    }
+
     fn options(self, purpose: Purpose) -> &'static str {
         let is_proxy = purpose == Purpose::Proxy;
         match self {
