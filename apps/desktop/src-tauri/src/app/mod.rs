@@ -1,21 +1,34 @@
 pub mod placement;
 pub mod shortcut;
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
+use ask2clip_core::doctor::{Doctor, ScanReport, SearchEnv};
 use ask2clip_core::dto::{
     AiMode, AiSettings, AppError, AppStatus, Bootstrap, CacheLimits, CookieFiles, DetectSettings,
-    ErrorCode, FeatureId, FeatureState, JsRuntime, LinkId, Locale, Os, QuickPrefs, Settings,
-    ToolId, ToolState, ToolStatus,
+    ErrorCode, FeatureId, FeatureState, JobSummary, JsRuntime, LinkId, Locale, Os, QuickPrefs,
+    Settings, ToolId, ToolReport, ToolState, ToolStatus,
 };
+use ask2clip_core::preview::{CodecSupport, MediaTokenStore};
+use ask2clip_core::process::CancelToken;
+use ask2clip_core::source::SourceRegistry;
+use ask2clip_core::storage::StoragePaths;
 use ask2clip_core::storage::settings::SettingsStore;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tauri::http::{Request, Response};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+
+use crate::media_scheme::handle_media_request;
+
+const QUICK_DRAFT_TTL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,8 +65,15 @@ pub struct ToolsPatch {
     pub check_updates_weekly: Option<bool>,
 }
 
+#[derive(Debug, Clone)]
+struct QuickDraftEntry {
+    draft: Value,
+    saved_at: Instant,
+}
+
 #[derive(Debug)]
 struct AppInner {
+    paths: StoragePaths,
     store: SettingsStore,
     settings: Settings,
     settings_unreadable: bool,
@@ -61,6 +81,14 @@ struct AppInner {
     active_jobs: u32,
     next_show_seq: u64,
     last_painted_show_id: Option<String>,
+    media_tokens: MediaTokenStore,
+    sources: SourceRegistry,
+    codec_support: CodecSupport,
+    quick_drafts: HashMap<String, QuickDraftEntry>,
+    last_scan: Option<ScanReport>,
+    jobs: Vec<JobSummary>,
+    job_outputs: HashMap<String, PathBuf>,
+    active_requests: HashMap<String, CancelToken>,
 }
 
 #[derive(Debug)]
@@ -69,8 +97,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn load(settings_path: PathBuf) -> Self {
-        let store = SettingsStore::new(settings_path);
+    pub fn load(paths: StoragePaths) -> Self {
+        let store = SettingsStore::new(paths.settings_file());
         let (settings, settings_unreadable) = match store.load() {
             Ok(loaded) => (loaded.settings, false),
             Err(error) => {
@@ -80,6 +108,7 @@ impl AppState {
         };
         Self {
             inner: Mutex::new(AppInner {
+                paths,
                 store,
                 settings,
                 settings_unreadable,
@@ -87,8 +116,123 @@ impl AppState {
                 active_jobs: 0,
                 next_show_seq: 0,
                 last_painted_show_id: None,
+                media_tokens: MediaTokenStore::default(),
+                sources: SourceRegistry::default(),
+                codec_support: CodecSupport::default(),
+                quick_drafts: HashMap::new(),
+                last_scan: None,
+                jobs: Vec::new(),
+                job_outputs: HashMap::new(),
+                active_requests: HashMap::new(),
             }),
         }
+    }
+
+    pub fn register_request(&self, request_id: String) -> CancelToken {
+        let token = CancelToken::default();
+        self.lock()
+            .active_requests
+            .insert(request_id, token.clone());
+        token
+    }
+
+    pub fn finish_request(&self, request_id: &str) {
+        self.lock().active_requests.remove(request_id);
+    }
+
+    pub fn cancel_request(&self, request_id: &str) {
+        if let Some(token) = self.lock().active_requests.remove(request_id) {
+            token.cancel();
+        }
+    }
+
+    pub fn serve_media(&self, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
+        let inner = self.lock();
+        handle_media_request(&inner.media_tokens, request)
+    }
+
+    pub fn update_codec_support(&self, supported: &[String]) {
+        self.lock().codec_support = CodecSupport::from_probe_list(supported);
+    }
+
+    pub fn save_quick_draft(&self, source_key: String, draft: Value) {
+        let mut inner = self.lock();
+        inner
+            .quick_drafts
+            .retain(|_, entry| entry.saved_at.elapsed() <= QUICK_DRAFT_TTL);
+        inner.quick_drafts.insert(
+            source_key,
+            QuickDraftEntry {
+                draft,
+                saved_at: Instant::now(),
+            },
+        );
+    }
+
+    pub fn get_quick_draft(&self, source_key: &str) -> Option<Value> {
+        let mut inner = self.lock();
+        inner
+            .quick_drafts
+            .retain(|_, entry| entry.saved_at.elapsed() <= QUICK_DRAFT_TTL);
+        inner.quick_drafts.get(source_key).map(|e| e.draft.clone())
+    }
+
+    pub fn list_jobs(&self) -> Vec<JobSummary> {
+        self.lock().jobs.clone()
+    }
+
+    pub fn job_output_path(&self, job_id: &str) -> Option<PathBuf> {
+        self.lock().job_outputs.get(job_id).cloned()
+    }
+
+    pub fn scan_tools(&self) -> Vec<ToolReport> {
+        let (paths, settings) = {
+            let inner = self.lock();
+            (inner.paths.clone(), inner.settings.clone())
+        };
+        let env = SearchEnv::from_system(&settings, false);
+        let report = Doctor::new(paths).scan(&settings, &env);
+        let reports = report.reports.clone();
+        self.lock().last_scan = Some(report);
+        reports
+    }
+
+    pub fn require_onboarding(&self) -> Result<(), AppError> {
+        if self.onboarding_done() {
+            Ok(())
+        } else {
+            Err(AppError {
+                code: ErrorCode::OnboardingRequired,
+                retryable: false,
+                detail_redacted: "complete responsible-use onboarding first".into(),
+            })
+        }
+    }
+
+    pub fn storage_paths(&self) -> StoragePaths {
+        self.lock().paths.clone()
+    }
+
+    pub fn settings_snapshot(&self) -> Settings {
+        self.lock().settings.clone()
+    }
+
+    pub fn cached_scan(&self) -> Option<ScanReport> {
+        self.lock().last_scan.clone()
+    }
+
+    pub fn source_known_url(
+        &self,
+        source_key: &str,
+    ) -> Option<(ask2clip_core::dto::Platform, String)> {
+        self.lock()
+            .sources
+            .known_url(source_key)
+            .map(|(p, u)| (p, u.to_owned()))
+    }
+
+    pub fn cache_probed_source(&self, probed: ask2clip_core::source::ProbedSource) {
+        self.lock().sources.insert(probed);
     }
 
     pub fn onboarding_done(&self) -> bool {
@@ -149,6 +293,21 @@ impl AppState {
 
     pub fn status(&self) -> AppStatus {
         let inner = self.lock();
+        if let Some(scan) = &inner.last_scan {
+            let tools = scan
+                .reports
+                .iter()
+                .map(|r| ToolState {
+                    tool: r.tool,
+                    status: r.status,
+                })
+                .collect();
+            return AppStatus {
+                tools,
+                features: scan.features.clone(),
+                active_jobs: inner.active_jobs,
+            };
+        }
         let tools = [
             ToolId::YtDlp,
             ToolId::Ffmpeg,
@@ -546,7 +705,7 @@ mod tests {
 
     use super::*;
 
-    fn temp_path(name: &str) -> PathBuf {
+    fn temp_paths(name: &str) -> StoragePaths {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -554,16 +713,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ask2clip-app-{name}-{nanos}"));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir.join("settings.json")
+        StoragePaths::new(dir.join("config"), dir.join("data"), dir.join("cache"))
     }
 
     #[test]
     fn corrupted_settings_starts_with_defaults_without_overwriting_disk() {
-        let path = temp_path("corrupt");
+        let paths = temp_paths("corrupt");
+        let path = paths.settings_file();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
         let original = b"{broken json";
         fs::write(&path, original).unwrap();
 
-        let state = AppState::load(path.clone());
+        let state = AppState::load(paths.clone());
         assert!(state.settings_unreadable());
         assert!(!state.onboarding_done());
         assert_eq!(state.bootstrap().locale, Locale::En);
@@ -576,7 +737,23 @@ mod tests {
         let (reset, _) = state.reset_settings().unwrap();
         assert!(!state.settings_unreadable());
         assert_eq!(reset.locale, Locale::En);
-        let _ = fs::remove_dir_all(path.parent().unwrap());
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn quick_draft_is_stored_in_memory_only() {
+        let paths = temp_paths("draft");
+        let state = AppState::load(paths.clone());
+        state.save_quick_draft(
+            "youtube:EXAMPLE0001".into(),
+            serde_json::json!({ "in_ms": 1000, "out_ms": 5000 }),
+        );
+        assert_eq!(
+            state.get_quick_draft("youtube:EXAMPLE0001"),
+            Some(serde_json::json!({ "in_ms": 1000, "out_ms": 5000 }))
+        );
+        assert!(!paths.data_dir.exists());
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 
     #[test]

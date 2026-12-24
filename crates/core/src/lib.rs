@@ -7,6 +7,7 @@ pub mod edl;
 pub mod engine;
 pub mod geometry;
 pub mod jobs;
+pub mod preview;
 pub mod process;
 pub mod schema;
 pub mod source;

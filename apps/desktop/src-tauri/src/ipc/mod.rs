@@ -1,4 +1,14 @@
-use ask2clip_core::dto::{AppError, AppStatus, Bootstrap, ErrorCode, LinkId, QuickPrefs, Settings};
+use std::time::Duration;
+
+use ask2clip_core::dto::{
+    AppError, AppStatus, Bootstrap, ErrorCode, JobSummary, JsRuntime, LinkId, QuickPrefs, Settings,
+    SourceInfo, ToolReport,
+};
+use ask2clip_core::engine::failure::{Private, ytdlp_error};
+use ask2clip_core::engine::ytdlp::YtDlp;
+use ask2clip_core::jobs::JobWorkspace;
+use ask2clip_core::process::Running;
+use ask2clip_core::source::{SourceUrl, UrlInputOrigin, normalize_url, parse_probe_json};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, State, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt;
@@ -296,6 +306,207 @@ pub fn shortcut_set(
     Ok(boot)
 }
 
+#[tauri::command]
+pub fn codec_probe_report(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    _webview_version: String,
+    supported: Vec<String>,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.update_codec_support(&supported);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn request_cancel(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.cancel_request(&request_id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn quick_draft_save(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    source_key: String,
+    draft: Value,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::QuickOnly)?;
+    state.save_quick_draft(source_key, draft);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn quick_draft_get(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    source_key: String,
+) -> Result<Option<Value>, AppError> {
+    check_window_allowed(window.label(), WindowScope::QuickOnly)?;
+    Ok(state.get_quick_draft(&source_key))
+}
+
+#[tauri::command]
+pub fn doctor_scan(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<ToolReport>, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let reports = state.scan_tools();
+    let _ = app.emit("doctor://changed", &reports);
+    Ok(reports)
+}
+
+#[tauri::command]
+pub fn job_list(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<Vec<JobSummary>, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    Ok(state.list_jobs())
+}
+
+#[tauri::command]
+pub fn job_reveal_output(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    let Some(path) = state.job_output_path(&job_id) else {
+        return Err(AppError {
+            code: ErrorCode::OutputWriteFailed,
+            retryable: false,
+            detail_redacted: "output file is not available for this job".into(),
+        });
+    };
+    app.opener().reveal_item_in_dir(path).map_err(|_| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: true,
+        detail_redacted: "failed to reveal output file in system file manager".into(),
+    })
+}
+
+#[tauri::command]
+pub fn probe_source(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    request_id: String,
+    url: Option<String>,
+    source_key: Option<String>,
+) -> Result<SourceInfo, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    state.require_onboarding()?;
+
+    let (platform, canonical, expected_id, start_hint_ms) = if let Some(raw_url) = url {
+        let norm = normalize_url(&raw_url, UrlInputOrigin::Manual)?;
+        (
+            norm.platform,
+            norm.canonical_url,
+            norm.media_id,
+            norm.start_hint_ms,
+        )
+    } else if let Some(key) = source_key {
+        let Some((platform, known)) = state.source_known_url(&key) else {
+            return Err(AppError {
+                code: ErrorCode::SourceNotProbed,
+                retryable: true,
+                detail_redacted: "source is not in registry".into(),
+            });
+        };
+        let norm = normalize_url(&known, UrlInputOrigin::Manual)?;
+        (platform, norm.canonical_url, norm.media_id, None)
+    } else {
+        return Err(AppError {
+            code: ErrorCode::UrlUnsupported,
+            retryable: false,
+            detail_redacted: "url or source_key is required".into(),
+        });
+    };
+
+    let scan = match state.cached_scan() {
+        Some(existing) => existing,
+        None => {
+            let _ = state.scan_tools();
+            state.cached_scan().ok_or_else(|| AppError {
+                code: ErrorCode::ToolNotFound,
+                retryable: false,
+                detail_redacted: "tool scan unavailable".into(),
+            })?
+        }
+    };
+    let yt_dlp_path = scan.resolved.yt_dlp.ok_or_else(|| AppError {
+        code: ErrorCode::ToolNotFound,
+        retryable: false,
+        detail_redacted: "yt-dlp is not available".into(),
+    })?;
+
+    let settings = state.settings_snapshot();
+    let paths = state.storage_paths();
+    let ws = JobWorkspace::create(&paths, &format!("probe-{request_id}"))?;
+    let js_runtime = match settings.tools.js_runtime {
+        JsRuntime::Deno => scan.resolved.deno.as_deref().map(|p| (JsRuntime::Deno, p)),
+        JsRuntime::Node => scan.resolved.node.as_deref().map(|p| (JsRuntime::Node, p)),
+    };
+    let ffmpeg_dir = scan.resolved.ffmpeg.as_deref().and_then(|p| p.parent());
+    let ytdlp_cache = paths.ytdlp_cache_dir();
+    let tool = YtDlp {
+        js_runtime,
+        allow_remote_components: settings.tools.allow_remote_components,
+        ffmpeg_dir,
+        cache_dir: &ytdlp_cache,
+        job_dir: ws.dir(),
+        paced: false,
+    };
+
+    let Some(ref id_for_url) = expected_id else {
+        let _ = ws.cleanup();
+        return Err(AppError {
+            code: ErrorCode::UrlUnsupported,
+            retryable: false,
+            detail_redacted: "short URL resolution not yet wired".into(),
+        });
+    };
+    let source_url = SourceUrl::new(platform, id_for_url, &canonical).ok_or_else(|| AppError {
+        code: ErrorCode::UrlUnsupported,
+        retryable: false,
+        detail_redacted: "canonical URL validation failed".into(),
+    })?;
+    let args = tool.lookup(&source_url, None);
+    let cancel = state.register_request(request_id.clone());
+    let result = Running::start(&yt_dlp_path, args, ws.dir())
+        .and_then(|running| running.wait_for_output(&cancel, Some(Duration::from_secs(30))));
+    state.finish_request(&request_id);
+    let _ = ws.cleanup();
+
+    let finished = result?;
+    if !finished.status.success() {
+        let private = Private {
+            home: None,
+            cookies: None,
+        };
+        return Err(ytdlp_error(&finished.log, &private));
+    }
+
+    let probed = parse_probe_json(
+        &finished.stdout,
+        platform,
+        expected_id.as_deref(),
+        start_hint_ms,
+        false,
+    )?;
+    let info = probed.info.clone();
+    state.cache_probed_source(probed);
+    Ok(info)
+}
+
 macro_rules! stub_command {
     ($name:ident, $scope:expr) => {
         #[tauri::command]
@@ -305,12 +516,8 @@ macro_rules! stub_command {
     };
 }
 
-stub_command!(codec_probe_report, WindowScope::Common);
-stub_command!(probe_source, WindowScope::Common);
 stub_command!(fetch_storyboard, WindowScope::WorkbenchOnly);
 stub_command!(prepare_preview, WindowScope::Common);
-stub_command!(quick_draft_save, WindowScope::QuickOnly);
-stub_command!(quick_draft_get, WindowScope::QuickOnly);
 stub_command!(quick_export, WindowScope::QuickOnly);
 stub_command!(edl_get_board, WindowScope::Common);
 stub_command!(edl_recover_board, WindowScope::WorkbenchOnly);
@@ -320,7 +527,6 @@ stub_command!(edl_redo, WindowScope::Common);
 stub_command!(edl_export_file, WindowScope::WorkbenchOnly);
 stub_command!(edl_import_file, WindowScope::WorkbenchOnly);
 stub_command!(search_sources, WindowScope::WorkbenchOnly);
-stub_command!(request_cancel, WindowScope::Common);
 stub_command!(fetch_transcripts, WindowScope::Common);
 stub_command!(transcript_get, WindowScope::Common);
 stub_command!(transcript_search_local, WindowScope::Common);
@@ -332,13 +538,10 @@ stub_command!(ai_submit, WindowScope::Common);
 stub_command!(ai_get_result, WindowScope::Common);
 stub_command!(ai_cancel, WindowScope::Common);
 stub_command!(export_board, WindowScope::WorkbenchOnly);
-stub_command!(job_list, WindowScope::Common);
 stub_command!(job_retry_failed, WindowScope::WorkbenchOnly);
 stub_command!(job_cancel, WindowScope::Common);
-stub_command!(job_reveal_output, WindowScope::Common);
 stub_command!(cache_get_usage, WindowScope::WorkbenchOnly);
 stub_command!(cache_clear, WindowScope::WorkbenchOnly);
-stub_command!(doctor_scan, WindowScope::WorkbenchOnly);
 stub_command!(doctor_pick_tool, WindowScope::WorkbenchOnly);
 stub_command!(doctor_reset_tool, WindowScope::WorkbenchOnly);
 stub_command!(doctor_plan, WindowScope::WorkbenchOnly);

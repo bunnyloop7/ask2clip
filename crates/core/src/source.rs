@@ -1,9 +1,16 @@
 //! Video addresses.
 
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use serde_json::Value;
 use url::Url;
 
-use crate::dto::{AppError, Cue, ErrorCode, HeatmapPoint, Platform};
+use crate::dto::{
+    AppError, Chapter, Cue, DurationPrecision, ErrorCode, HeatmapPoint, OriginalContainer,
+    Platform, SourceInfo, SubtitleKind, SubtitleTrack,
+};
+use crate::preview::classify_preview_tier;
 
 pub const MAX_HEATMAP_POINTS: usize = 200;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024;
@@ -537,6 +544,409 @@ fn strip_rolling_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     None
 }
 
+pub const SOURCE_REGISTRY_TTL: Duration = Duration::from_secs(10 * 60);
+
+#[derive(Debug, Clone)]
+pub struct ProbedSource {
+    pub info: SourceInfo,
+    pub thumbnail_url: Option<String>,
+    pub raw_json: Vec<u8>,
+}
+
+pub fn parse_probe_json(
+    raw_bytes: &[u8],
+    expected_platform: Platform,
+    expected_post_id: Option<&str>,
+    start_hint_ms: Option<u64>,
+    login_required: bool,
+) -> Result<ProbedSource, AppError> {
+    let raw: Value = serde_json::from_slice(raw_bytes).map_err(|_| AppError {
+        code: ErrorCode::ToolOutputInvalid,
+        retryable: false,
+        detail_redacted: "yt-dlp metadata output is not valid JSON".into(),
+    })?;
+    let Some(obj) = raw.as_object() else {
+        return Err(AppError {
+            code: ErrorCode::ToolOutputInvalid,
+            retryable: false,
+            detail_redacted: "yt-dlp metadata root must be an object".into(),
+        });
+    };
+
+    let is_live = obj.get("is_live").and_then(Value::as_bool).unwrap_or(false)
+        || obj.get("live_status").and_then(Value::as_str) == Some("is_live");
+    if is_live {
+        return Err(AppError {
+            code: ErrorCode::SourceLiveUnsupported,
+            retryable: false,
+            detail_redacted: "live streams are not supported".into(),
+        });
+    }
+
+    let extractor_key = obj
+        .get("extractor_key")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let expected_extractor = match expected_platform {
+        Platform::Youtube => "Youtube",
+        Platform::Tiktok => "TikTok",
+        Platform::X => "Twitter",
+        Platform::Threads => "",
+    };
+    if extractor_key != expected_extractor {
+        return Err(url_unsupported(
+            "extractor_key does not match expected platform",
+        ));
+    }
+
+    let raw_id = obj
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError {
+            code: ErrorCode::ToolOutputInvalid,
+            retryable: false,
+            detail_redacted: "metadata missing id".into(),
+        })?;
+
+    if let Some(expected) = expected_post_id {
+        let actual_post = match expected_platform {
+            Platform::X => obj
+                .get("display_id")
+                .and_then(Value::as_str)
+                .unwrap_or(raw_id),
+            _ => raw_id,
+        };
+        let expected_base = expected.split('_').next().unwrap_or(expected);
+        if actual_post != expected_base {
+            return Err(url_unsupported(
+                "metadata post id does not match requested URL",
+            ));
+        }
+    }
+
+    let (media_id, canonical_url) = match expected_platform {
+        Platform::Youtube => (
+            raw_id.to_owned(),
+            format!("https://www.youtube.com/watch?v={raw_id}"),
+        ),
+        Platform::Tiktok => {
+            let uploader = obj
+                .get("uploader")
+                .and_then(Value::as_str)
+                .or_else(|| obj.get("uploader_id").and_then(Value::as_str))
+                .filter(|u| {
+                    !u.is_empty() && u.bytes().all(|b| is_word(b) || b == b'.' || b == b'-')
+                })
+                .ok_or_else(|| url_unsupported("TikTok metadata missing valid uploader"))?;
+            (
+                raw_id.to_owned(),
+                format!("https://www.tiktok.com/@{uploader}/video/{raw_id}"),
+            )
+        }
+        Platform::X => {
+            let post_id = expected_post_id.unwrap_or(raw_id);
+            let url = match post_id.split_once('_') {
+                Some((base, idx)) if idx != "1" => {
+                    format!("https://x.com/i/status/{base}/video/{idx}")
+                }
+                Some((base, _)) => format!("https://x.com/i/status/{base}"),
+                None => format!("https://x.com/i/status/{post_id}"),
+            };
+            (post_id.to_owned(), url)
+        }
+        Platform::Threads => return Err(url_unsupported("Threads is not supported")),
+    };
+
+    if !is_canonical_url(expected_platform, &media_id, &canonical_url) {
+        return Err(url_unsupported("resolved metadata URL is not canonical"));
+    }
+
+    let raw_title = obj
+        .get("title")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AppError {
+            code: ErrorCode::ToolOutputInvalid,
+            retryable: false,
+            detail_redacted: "metadata missing title".into(),
+        })?;
+    let title = sanitize_metadata_text(raw_title, 300);
+
+    let Some(duration_f) = obj
+        .get("duration")
+        .and_then(Value::as_f64)
+        .filter(|d| d.is_finite() && *d > 0.0)
+    else {
+        return Err(AppError {
+            code: ErrorCode::SourceFormatUnavailable,
+            retryable: false,
+            detail_redacted: "metadata missing playable duration".into(),
+        });
+    };
+    let duration_ms = (duration_f * 1000.0).round() as u64;
+    let duration_precision = if duration_f.fract().abs() < 1e-6 {
+        DurationPrecision::Approx
+    } else {
+        DurationPrecision::Exact
+    };
+
+    let formats = obj
+        .get("formats")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut has_video = false;
+    let mut has_audio = false;
+    let mut has_sdr = false;
+    let mut has_hdr = false;
+    let mut has_storyboard = false;
+    let mut short_edges: Vec<u32> = Vec::new();
+
+    for fmt in formats {
+        if fmt.get("format_note").and_then(Value::as_str) == Some("storyboard") {
+            has_storyboard = true;
+            continue;
+        }
+        let vcodec = fmt.get("vcodec").and_then(Value::as_str).unwrap_or("none");
+        let acodec = fmt.get("acodec").and_then(Value::as_str).unwrap_or("none");
+        if acodec != "none" && !acodec.is_empty() {
+            has_audio = true;
+        }
+        if vcodec != "none" && !vcodec.is_empty() {
+            has_video = true;
+            let width = fmt.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let height = fmt.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let edge = width.min(height);
+            if edge > 0 && !short_edges.contains(&edge) {
+                short_edges.push(edge);
+            }
+            let dr = fmt
+                .get("dynamic_range")
+                .and_then(Value::as_str)
+                .unwrap_or("SDR");
+            if dr.eq_ignore_ascii_case("SDR") {
+                has_sdr = true;
+            } else {
+                has_hdr = true;
+            }
+        }
+    }
+    if !has_video {
+        return Err(AppError {
+            code: ErrorCode::SourceFormatUnavailable,
+            retryable: false,
+            detail_redacted: "no video formats found".into(),
+        });
+    }
+    short_edges.sort_unstable();
+
+    let est_bytes = obj
+        .get("filesize")
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("filesize_approx").and_then(Value::as_u64))
+        .or_else(|| {
+            obj.get("requested_formats")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|f| {
+                            f.get("filesize")
+                                .and_then(Value::as_u64)
+                                .or_else(|| f.get("filesize_approx").and_then(Value::as_u64))
+                        })
+                        .sum::<u64>()
+                })
+        })
+        .filter(|&b| b > 0);
+
+    let original_container = match obj.get("ext").and_then(Value::as_str) {
+        Some("mp4" | "m4v") => Some(OriginalContainer::Mp4),
+        Some("mkv" | "webm") => Some(OriginalContainer::Mkv),
+        _ => None,
+    };
+
+    let chapters = obj
+        .get("chapters")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|ch| {
+                    let s = ch.get("start_time")?.as_f64()?;
+                    let e = ch.get("end_time")?.as_f64()?;
+                    if !s.is_finite() || !e.is_finite() || s < 0.0 || e <= s {
+                        return None;
+                    }
+                    let start_ms = (s * 1000.0).round() as u64;
+                    let end_ms = ((e * 1000.0).round() as u64).min(duration_ms);
+                    if end_ms <= start_ms {
+                        return None;
+                    }
+                    let title = sanitize_metadata_text(
+                        ch.get("title").and_then(Value::as_str).unwrap_or(""),
+                        120,
+                    );
+                    Some(Chapter {
+                        start_ms,
+                        end_ms,
+                        title,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut subtitles = Vec::new();
+    for (field, kind) in [
+        ("subtitles", SubtitleKind::Manual),
+        ("automatic_captions", SubtitleKind::Auto),
+    ] {
+        if let Some(map) = obj.get(field).and_then(Value::as_object) {
+            let mut langs: Vec<&String> = map.keys().collect();
+            langs.sort();
+            for lang in langs {
+                if !subtitles
+                    .iter()
+                    .any(|t: &SubtitleTrack| t.lang == *lang && t.kind == kind)
+                {
+                    subtitles.push(SubtitleTrack {
+                        lang: lang.clone(),
+                        kind,
+                    });
+                }
+            }
+        }
+    }
+
+    let heatmap = obj
+        .get("heatmap")
+        .and_then(|v| parse_heatmap(v, duration_ms));
+
+    let channel = obj
+        .get("channel")
+        .and_then(Value::as_str)
+        .or_else(|| obj.get("uploader").and_then(Value::as_str))
+        .map(|s| sanitize_metadata_text(s, 120))
+        .filter(|s| !s.is_empty());
+
+    let sibling_count = obj
+        .get("playlist_count")
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(1)
+        .max(1);
+
+    let platform_prefix = match expected_platform {
+        Platform::Youtube => "youtube",
+        Platform::Tiktok => "tiktok",
+        Platform::X => "x",
+        Platform::Threads => "threads",
+    };
+    let source_key = format!("{platform_prefix}:{media_id}");
+    let preview_tier = classify_preview_tier(duration_ms, est_bytes);
+
+    let thumbnail_url = obj
+        .get("thumbnail")
+        .and_then(Value::as_str)
+        .filter(|u| u.starts_with("https://"))
+        .map(str::to_owned);
+
+    Ok(ProbedSource {
+        info: SourceInfo {
+            source_key,
+            platform: expected_platform,
+            url: canonical_url,
+            media_id,
+            title,
+            channel,
+            sibling_count,
+            duration_ms,
+            duration_precision,
+            start_hint_ms,
+            thumb_token: None,
+            has_storyboard,
+            subtitles,
+            chapters,
+            heatmap,
+            short_edges,
+            has_sdr,
+            has_hdr,
+            has_audio,
+            est_bytes,
+            original_container,
+            preview_tier,
+            login_required,
+        },
+        thumbnail_url,
+        raw_json: raw_bytes.to_vec(),
+    })
+}
+
+fn sanitize_metadata_text(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if matches!(c, '\t' | '\r' | '\n') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+#[derive(Debug, Clone)]
+struct RegistryEntry {
+    probed: ProbedSource,
+    inserted_at: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct SourceRegistry {
+    entries: HashMap<String, RegistryEntry>,
+    known_urls: HashMap<String, (Platform, String)>,
+}
+
+impl SourceRegistry {
+    pub fn insert(&mut self, probed: ProbedSource) {
+        let key = probed.info.source_key.clone();
+        self.known_urls
+            .insert(key.clone(), (probed.info.platform, probed.info.url.clone()));
+        self.entries.insert(
+            key,
+            RegistryEntry {
+                probed,
+                inserted_at: Instant::now(),
+            },
+        );
+    }
+
+    pub fn get_fresh(&self, source_key: &str) -> Option<&ProbedSource> {
+        let entry = self.entries.get(source_key)?;
+        (entry.inserted_at.elapsed() <= SOURCE_REGISTRY_TTL).then_some(&entry.probed)
+    }
+
+    pub fn known_url(&self, source_key: &str) -> Option<(Platform, &str)> {
+        self.known_urls
+            .get(source_key)
+            .map(|(p, u)| (*p, u.as_str()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -909,6 +1319,85 @@ mod tests {
         let huge = format!("https://youtu.be/EXAMPLE0001?pad={}", "a".repeat(9000));
         assert_eq!(
             normalize_url(&huge, UrlInputOrigin::Clipboard)
+                .unwrap_err()
+                .code,
+            ErrorCode::UrlUnsupported
+        );
+    }
+
+    #[test]
+    fn parse_probe_json_validates_live_extractor_post_id_and_extracts_metadata() {
+        let sample = json!({
+            "extractor_key": "Youtube",
+            "id": "EXAMPLE0001",
+            "title": "Sample\n\u{202e} Talk",
+            "channel": "Demo",
+            "duration": 120.0,
+            "ext": "mkv",
+            "filesize_approx": 15_000_000u64,
+            "thumbnail": "https://i.ytimg.com/vi/EXAMPLE0001/hqdefault.jpg",
+            "formats": [
+                { "format_note": "storyboard", "vcodec": "none", "acodec": "none" },
+                { "vcodec": "vp9", "acodec": "none", "width": 1920, "height": 1080, "dynamic_range": "SDR" },
+                { "vcodec": "none", "acodec": "opus" }
+            ],
+            "chapters": [
+                { "start_time": 0.0, "end_time": 30.0, "title": "Intro" }
+            ],
+            "subtitles": { "en": [] },
+            "automatic_captions": { "ko": [] },
+            "heatmap": [
+                { "start_time": 0.0, "end_time": 60.0, "value": 0.2 },
+                { "start_time": 60.0, "end_time": 120.0, "value": 1.0 }
+            ]
+        });
+        let bytes = serde_json::to_vec(&sample).unwrap();
+        let probed = parse_probe_json(
+            &bytes,
+            Platform::Youtube,
+            Some("EXAMPLE0001"),
+            Some(15_000),
+            false,
+        )
+        .unwrap();
+        assert_eq!(probed.info.source_key, "youtube:EXAMPLE0001");
+        assert_eq!(probed.info.title, "Sample Talk");
+        assert_eq!(probed.info.duration_ms, 120_000);
+        assert_eq!(probed.info.duration_precision, DurationPrecision::Approx);
+        assert_eq!(probed.info.start_hint_ms, Some(15_000));
+        assert!(probed.info.has_storyboard);
+        assert_eq!(probed.info.heatmap.as_ref().map(Vec::len), Some(2));
+        assert_eq!(probed.info.short_edges, vec![1080]);
+        assert_eq!(probed.info.preview_tier, crate::dto::PreviewTier::S);
+
+        let mut registry = SourceRegistry::default();
+        registry.insert(probed);
+        assert!(registry.get_fresh("youtube:EXAMPLE0001").is_some());
+        assert_eq!(
+            registry.known_url("youtube:EXAMPLE0001"),
+            Some((
+                Platform::Youtube,
+                "https://www.youtube.com/watch?v=EXAMPLE0001"
+            ))
+        );
+
+        let live = serde_json::to_vec(&json!({ "is_live": true })).unwrap();
+        assert_eq!(
+            parse_probe_json(&live, Platform::Youtube, None, None, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::SourceLiveUnsupported
+        );
+
+        assert_eq!(
+            parse_probe_json(&bytes, Platform::X, Some("EXAMPLE0001"), None, false)
+                .unwrap_err()
+                .code,
+            ErrorCode::UrlUnsupported
+        );
+
+        assert_eq!(
+            parse_probe_json(&bytes, Platform::Youtube, Some("OTHERID0001"), None, false)
                 .unwrap_err()
                 .code,
             ErrorCode::UrlUnsupported

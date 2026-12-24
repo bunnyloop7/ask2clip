@@ -1,9 +1,11 @@
 pub mod app;
 pub mod detect;
 pub mod ipc;
+pub mod media_scheme;
 
 use std::path::PathBuf;
 
+use ask2clip_core::storage::StoragePaths;
 use tauri::{Emitter, Manager, WindowEvent};
 
 use crate::app::shortcut::register_startup_shortcut;
@@ -45,13 +47,31 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
+        .register_uri_scheme_protocol("a2cmedia", |ctx, request| {
+            let handle = ctx.app_handle();
+            match handle.try_state::<AppState>() {
+                Some(state) => state.serve_media(&request),
+                None => tauri::http::Response::builder()
+                    .status(503)
+                    .body(Vec::new())
+                    .unwrap_or_default(),
+            }
+        })
         .setup(|app| {
             let config_dir = app
                 .path()
                 .app_config_dir()
                 .unwrap_or_else(|_| PathBuf::from("."));
-            let settings_path = config_dir.join("settings.json");
-            let state = AppState::load(settings_path);
+            let data_dir = app
+                .path()
+                .app_local_data_dir()
+                .unwrap_or_else(|_| config_dir.clone());
+            let cache_dir = app
+                .path()
+                .app_cache_dir()
+                .unwrap_or_else(|_| data_dir.clone());
+            let paths = StoragePaths::new(config_dir, data_dir, cache_dir);
+            let state = AppState::load(paths);
             let show_onboarding = !state.onboarding_done();
             let startup_shortcut = state.shortcut_global();
             app.manage(state);
