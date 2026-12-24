@@ -1,4 +1,4 @@
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -137,7 +137,7 @@ pub fn remove_dir_with_budget(path: &Path, interval: Duration, limit: Duration) 
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        File::open(dir)?.sync_all()?;
+        fs::File::open(dir)?.sync_all()?;
     }
     #[cfg(not(unix))]
     {
@@ -197,10 +197,7 @@ fn rename_no_replace_once(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
 
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
-    use windows::core::{HRESULT, PCWSTR};
-
-    const ERROR_FILE_EXISTS: u32 = 80;
-    const ERROR_ALREADY_EXISTS: u32 = 183;
+    use windows::core::PCWSTR;
 
     let from_w: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
     let to_w: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
@@ -214,15 +211,11 @@ fn rename_no_replace_once(from: &Path, to: &Path) -> io::Result<()> {
     match result {
         Ok(()) => Ok(()),
         Err(error) => {
-            if error.code() == HRESULT::from_win32(ERROR_ALREADY_EXISTS)
-                || error.code() == HRESULT::from_win32(ERROR_FILE_EXISTS)
-            {
-                Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    error.to_string(),
-                ))
+            let io_err = io::Error::from(error);
+            if matches!(io_err.raw_os_error(), Some(80 | 183)) {
+                Err(io::Error::new(io::ErrorKind::AlreadyExists, io_err))
             } else {
-                Err(io::Error::from(error))
+                Err(io_err)
             }
         }
     }
