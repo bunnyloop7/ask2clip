@@ -46,6 +46,7 @@ pub fn run() {
         ))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .register_uri_scheme_protocol("a2cmedia", |ctx, request| {
             let handle = ctx.app_handle();
@@ -72,6 +73,7 @@ pub fn run() {
                 .unwrap_or_else(|_| data_dir.clone());
             let paths = StoragePaths::new(config_dir, data_dir, cache_dir);
             let state = AppState::load(paths);
+            state.attach_job_events(app.handle().clone());
             let show_onboarding = !state.onboarding_done();
             let startup_shortcut = state.shortcut_global();
             app.manage(state);

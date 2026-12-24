@@ -297,6 +297,14 @@ impl SourceUrl {
         })
     }
 
+    pub fn tiktok_short(url: &str) -> Option<Self> {
+        let norm = normalize_url(url, UrlInputOrigin::Manual).ok()?;
+        (norm.platform == Platform::Tiktok && norm.needs_short_resolve).then_some(Self {
+            platform: Platform::Tiktok,
+            url: norm.canonical_url,
+        })
+    }
+
     pub fn platform(&self) -> Platform {
         self.platform
     }

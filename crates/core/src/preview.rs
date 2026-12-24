@@ -3,11 +3,30 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use crate::dto::{AppError, ErrorCode, PreviewTier};
+use crate::storage::encode_hex;
 
 pub const MAX_THUMB_BYTES: usize = 5 * 1024 * 1024;
 pub const MAX_RANGE_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 pub const S_TIER_MAX_DURATION_MS: u64 = 180_000;
 pub const S_TIER_MAX_BYTES: u64 = 200 * 1024 * 1024;
+
+pub fn generate_media_token() -> Result<String, AppError> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|_| AppError {
+        code: ErrorCode::InternalStateError,
+        retryable: false,
+        detail_redacted: "failed to generate cryptographic media token".into(),
+    })?;
+    Ok(encode_hex(&bytes))
+}
+
+pub fn preview_mime_for_ext(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "mp4" | "m4v" | "mov" => Some("video/mp4"),
+        "webm" => Some("video/webm"),
+        _ => None,
+    }
+}
 
 pub fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {

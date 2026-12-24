@@ -55,6 +55,17 @@ export const en = {
   aiOff: 'AI: OFF',
   invalidRange: 'Enter valid start and end times within the video duration.',
   heatmapAvailable: 'Most replayed heatmap',
+  exportFull: 'Export full video',
+  revealOutput: 'Show in folder',
+  jobCancel: 'Cancel job',
+  previewLoading: 'Preparing preview…',
+  previewProxyActive: 'Proxy preview',
+  doctorPickTool: 'Pick path',
+  doctorResetTool: 'Reset',
+  doctorInstall: 'Install',
+  doctorUpdate: 'Update',
+  doctorRunPlan: 'Confirm & run',
+  doctorCopyCmd: 'Copy command',
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -7,6 +7,7 @@ import {
   errorGuidance,
   formatCitation,
   formatTime,
+  type JobSummary,
   loopPositionMs,
   messagesFor,
   nextHeatmapPeak,
@@ -27,6 +28,27 @@ interface DetectResult {
   url?: string;
   via: 'clipboard' | 'accessibility' | 'none';
   skipped?: 'protected' | 'denied' | 'busy';
+}
+
+interface PreviewReadyEvent {
+  source_key: string;
+  media_token: string;
+  path: 'native' | 'proxy';
+  window?: { in_ms: number; out_ms: number } | null;
+  media_origin_ms: number;
+}
+
+interface JobProgressEvent {
+  job_id: string;
+  item_index: number;
+  stage: string;
+  pct?: number | null;
+  bytes?: number | null;
+  eta_s?: number | null;
+}
+
+function mediaUrlForToken(os: Bootstrap['os'], token: string): string {
+  return os === 'macos' ? `a2cmedia://localhost/${token}` : `http://a2cmedia.localhost/${token}`;
 }
 
 interface QuickClipViewProps {
@@ -67,6 +89,12 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [abLoop, setAbLoop] = useState(false);
   const [currentMs, setCurrentMs] = useState(0);
   const [probingId, setProbingId] = useState<string | null>(null);
+  const [previewToken, setPreviewToken] = useState<string | null>(null);
+  const [previewPath, setPreviewPath] = useState<'native' | 'proxy' | null>(null);
+  const [mediaOriginMs, setMediaOriginMs] = useState(0);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [activeJob, setActiveJob] = useState<JobSummary | null>(null);
+  const [jobPct, setJobPct] = useState<number | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -90,34 +118,93 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     });
   }, []);
 
-  const loadSource = useCallback(async (rawUrl: string) => {
-    const trimmed = rawUrl.trim();
-    if (!trimmed) return;
-    const requestId = `req_${Date.now()}`;
-    setProbingId(requestId);
-    setErrorCode(null);
-    setNotice(null);
-    try {
-      const info = await invoke<SourceInfo>('probe_source', {
-        requestId,
-        url: trimmed,
-        sourceKey: null,
-      });
-      setSource(info);
-      const draft = await invoke<{ in_ms?: number; out_ms?: number } | null>('quick_draft_get', {
-        sourceKey: info.source_key,
-      });
-      const initialStart = draft?.in_ms ?? info.start_hint_ms ?? 0;
-      const initialEnd = draft?.out_ms ?? info.duration_ms;
-      setStartText(formatTime(initialStart));
-      setEndText(formatTime(initialEnd));
-      setCurrentMs(initialStart);
-    } catch (err: unknown) {
-      setErrorCode(parseAppError(err));
-    } finally {
-      setProbingId(null);
-    }
-  }, []);
+  const requestPreview = useCallback(
+    async (
+      info: SourceInfo,
+      windowRange: { in_ms: number; out_ms: number } | null,
+      forceProxy: boolean,
+    ) => {
+      setPreviewLoading(true);
+      try {
+        await invoke<string>('prepare_preview', {
+          sourceKey: info.source_key,
+          windowRange,
+          forceProxy,
+        });
+      } catch (err: unknown) {
+        setPreviewLoading(false);
+        setErrorCode(parseAppError(err));
+      }
+    },
+    [],
+  );
+
+  const loadSource = useCallback(
+    async (rawUrl: string) => {
+      const trimmed = rawUrl.trim();
+      if (!trimmed) return;
+      const requestId = `req_${Date.now()}`;
+      setProbingId(requestId);
+      setErrorCode(null);
+      setNotice(null);
+      setPreviewToken(null);
+      setPreviewPath(null);
+      setMediaOriginMs(0);
+      try {
+        const info = await invoke<SourceInfo>('probe_source', {
+          requestId,
+          url: trimmed,
+          sourceKey: null,
+        });
+        setSource(info);
+        const draft = await invoke<{ in_ms?: number; out_ms?: number } | null>('quick_draft_get', {
+          sourceKey: info.source_key,
+        });
+        const initialStart = draft?.in_ms ?? info.start_hint_ms ?? 0;
+        const initialEnd = draft?.out_ms ?? info.duration_ms;
+        setStartText(formatTime(initialStart));
+        setEndText(formatTime(initialEnd));
+        setCurrentMs(initialStart);
+        const lWindow =
+          info.preview_tier === 'L'
+            ? {
+                in_ms: initialStart,
+                out_ms: Math.min(info.duration_ms, initialStart + 60_000),
+              }
+            : null;
+        void requestPreview(info, lWindow, false);
+      } catch (err: unknown) {
+        setErrorCode(parseAppError(err));
+      } finally {
+        setProbingId(null);
+      }
+    },
+    [requestPreview],
+  );
+
+  const startExport = useCallback(
+    async (fullVideo: boolean) => {
+      if (!source) return;
+      if (!fullVideo && (!rangeValid || inMs === null || outMs === null)) return;
+      setErrorCode(null);
+      setNotice(null);
+      setJobPct(null);
+      const idempotencyKey = `qe_${source.source_key}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      try {
+        const jobId = await invoke<string>('quick_export', {
+          idempotencyKey,
+          sourceKey: source.source_key,
+          range: fullVideo ? null : { in_ms: inMs, out_ms: outMs },
+          quality,
+          cut,
+        });
+        setNotice(jobId);
+      } catch (err: unknown) {
+        setErrorCode(parseAppError(err));
+      }
+    },
+    [cut, inMs, outMs, quality, rangeValid, source],
+  );
 
   const runDetect = useCallback(async () => {
     setErrorCode(null);
@@ -146,13 +233,36 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   }, [source, inMs, outMs]);
 
   useEffect(() => {
-    const unlisten = listen<{ show_id: string }>('window://shown', () => {
+    const unlistenShown = listen<{ show_id: string }>('window://shown', () => {
       void runDetect();
     });
+    const unlistenPreview = listen<PreviewReadyEvent>('preview://ready', (event) => {
+      if (source && event.payload.source_key !== source.source_key) return;
+      setPreviewToken(event.payload.media_token);
+      setPreviewPath(event.payload.path);
+      setMediaOriginMs(event.payload.media_origin_ms);
+      setPreviewLoading(false);
+    });
+    const unlistenJob = listen<JobSummary>('job://state', (event) => {
+      if (event.payload.kind === 'quick_export') {
+        setActiveJob(event.payload);
+        if (event.payload.error) {
+          setErrorCode(event.payload.error.code);
+        }
+      }
+    });
+    const unlistenProg = listen<JobProgressEvent>('job://progress', (event) => {
+      if (activeJob && event.payload.job_id === activeJob.job_id) {
+        setJobPct(event.payload.pct ?? null);
+      }
+    });
     return () => {
-      void unlisten.then((fn) => fn());
+      void unlistenShown.then((fn) => fn());
+      void unlistenPreview.then((fn) => fn());
+      void unlistenJob.then((fn) => fn());
+      void unlistenProg.then((fn) => fn());
     };
-  }, [runDetect]);
+  }, [activeJob, runDetect, source]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -207,16 +317,32 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         case 'seek': {
           const next = Math.max(0, Math.min(source?.duration_ms ?? 0, currentMs + action.deltaMs));
           setCurrentMs(next);
-          if (videoRef.current) videoRef.current.currentTime = next / 1000;
+          if (videoRef.current) {
+            videoRef.current.currentTime = Math.max(0, (next - mediaOriginMs) / 1000);
+          }
           break;
         }
+        case 'export_now':
+          if (rangeValid) void startExport(false);
+          break;
         default:
           break;
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [bootstrap.os, currentMs, cut, hideQuick, persistPrefs, quality, source]);
+  }, [
+    bootstrap.os,
+    currentMs,
+    cut,
+    hideQuick,
+    mediaOriginMs,
+    persistPrefs,
+    quality,
+    rangeValid,
+    source,
+    startExport,
+  ]);
 
   const copyCitation = async () => {
     if (!source) return;
@@ -294,17 +420,38 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           </div>
           {source.channel && <p className="muted ellipsis">{source.channel}</p>}
 
+          {previewLoading && <p className="muted">{t.previewLoading}</p>}
+          {previewPath === 'proxy' && <span className="badge">{t.previewProxyActive}</span>}
+
           <video
             ref={videoRef}
             className="player"
             controls
+            src={previewToken ? mediaUrlForToken(bootstrap.os, previewToken) : undefined}
+            poster={
+              source.thumb_token ? mediaUrlForToken(bootstrap.os, source.thumb_token) : undefined
+            }
+            onError={() => {
+              if (source && previewToken && previewPath !== 'proxy') {
+                void requestPreview(
+                  source,
+                  source.preview_tier === 'L'
+                    ? {
+                        in_ms: mediaOriginMs,
+                        out_ms: Math.min(source.duration_ms, mediaOriginMs + 60_000),
+                      }
+                    : null,
+                  true,
+                );
+              }
+            }}
             onTimeUpdate={(event) => {
-              const ms = Math.round(event.currentTarget.currentTime * 1000);
+              const ms = mediaOriginMs + Math.round(event.currentTarget.currentTime * 1000);
               setCurrentMs(ms);
               if (abLoop && inMs !== null && outMs !== null) {
                 const target = loopPositionMs(ms, inMs, outMs);
                 if (target !== null) {
-                  event.currentTarget.currentTime = target / 1000;
+                  event.currentTarget.currentTime = Math.max(0, (target - mediaOriginMs) / 1000);
                 }
               }
             }}
@@ -435,6 +582,40 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           </div>
           {cut === 'fast' && <p className="muted">{t.cutFastHint}</p>}
           {showMkvWarning && <p className="warn">{t.mkvWarning}</p>}
+
+          <div className="row wrap">
+            <button type="button" disabled={!rangeValid} onClick={() => void startExport(false)}>
+              {t.exportClip}
+            </button>
+            <button type="button" onClick={() => void startExport(true)}>
+              {t.exportFull}
+            </button>
+            {activeJob &&
+              !['COMPLETED', 'FAILED', 'CANCELLED', 'ROLLBACK_INCOMPLETE'].includes(
+                activeJob.state,
+              ) && (
+                <button
+                  type="button"
+                  onClick={() => void invoke('job_cancel', { jobId: activeJob.job_id })}
+                >
+                  {t.jobCancel}
+                </button>
+              )}
+            {activeJob?.state === 'COMPLETED' && (
+              <button
+                type="button"
+                onClick={() => void invoke('job_reveal_output', { jobId: activeJob.job_id })}
+              >
+                {t.revealOutput}
+              </button>
+            )}
+          </div>
+          {activeJob && (
+            <p className="muted">
+              {activeJob.state}
+              {jobPct !== null ? ` (${Math.round(jobPct * 100)}%)` : ''}
+            </p>
+          )}
         </section>
       )}
 

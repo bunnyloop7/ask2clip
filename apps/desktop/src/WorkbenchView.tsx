@@ -14,6 +14,13 @@ import { useCallback, useEffect, useState } from 'react';
 
 type WorkbenchTab = 'onboarding' | 'settings' | 'doctor';
 
+interface DoctorPlanPreview {
+  plan_id: string;
+  manager: string;
+  command_preview: string;
+  rollback_hint?: string | null;
+}
+
 interface WorkbenchViewProps {
   bootstrap: Bootstrap;
 }
@@ -32,6 +39,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   );
   const [settings, setSettings] = useState<Settings | null>(null);
   const [tools, setTools] = useState<ToolReport[]>([]);
+  const [planPreview, setPlanPreview] = useState<DoctorPlanPreview | null>(null);
   const [acceptedUse, setAcceptedUse] = useState(bootstrap.onboarding_done);
   const [autostartChoice, setAutostartChoice] = useState(true);
   const [shortcutDraft, setShortcutDraft] = useState(bootstrap.shortcut_global);
@@ -68,8 +76,12 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         setTab(next);
       }
     });
+    const unlistenDoctor = listen<ToolReport[]>('doctor://changed', (event) => {
+      setTools(event.payload);
+    });
     return () => {
       void unlistenRoute.then((fn) => fn());
+      void unlistenDoctor.then((fn) => fn());
     };
   }, [loadSettings, runDoctor]);
 
@@ -306,6 +318,51 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 <span className="muted">{report.license}</span>
                 <button
                   type="button"
+                  onClick={async () => {
+                    try {
+                      const action = report.status === 'missing' ? 'install' : 'update';
+                      const plan = await invoke<DoctorPlanPreview>('doctor_plan', {
+                        action,
+                        tool: report.tool,
+                        target: null,
+                      });
+                      setPlanPreview(plan);
+                      setErrorCode(null);
+                    } catch (err: unknown) {
+                      setErrorCode(parseErrorCode(err));
+                    }
+                  }}
+                >
+                  {report.status === 'missing' ? t.doctorInstall : t.doctorUpdate}
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await invoke('doctor_pick_tool', { tool: report.tool });
+                      setErrorCode(null);
+                    } catch (err: unknown) {
+                      setErrorCode(parseErrorCode(err));
+                    }
+                  }}
+                >
+                  {t.doctorPickTool}
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await invoke('doctor_reset_tool', { tool: report.tool });
+                      setErrorCode(null);
+                    } catch (err: unknown) {
+                      setErrorCode(parseErrorCode(err));
+                    }
+                  }}
+                >
+                  {t.doctorResetTool}
+                </button>
+                <button
+                  type="button"
                   onClick={() => void invoke('app_open_link', { linkId: report.homepage })}
                 >
                   {t.doctorHomepage}
@@ -313,6 +370,34 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               </div>
             ))}
           </div>
+          {planPreview && (
+            <div className="card">
+              <code>{planPreview.command_preview}</code>
+              {planPreview.rollback_hint && <p className="muted">{planPreview.rollback_hint}</p>}
+              <div className="row">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await invoke<string>('doctor_run_plan', { planId: planPreview.plan_id });
+                      setPlanPreview(null);
+                      setErrorCode(null);
+                    } catch (err: unknown) {
+                      setErrorCode(parseErrorCode(err));
+                    }
+                  }}
+                >
+                  {t.doctorRunPlan}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void navigator.clipboard.writeText(planPreview.command_preview)}
+                >
+                  {t.doctorCopyCmd}
+                </button>
+              </div>
+            </div>
+          )}
         </section>
       )}
     </main>

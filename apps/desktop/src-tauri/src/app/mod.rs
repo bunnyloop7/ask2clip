@@ -4,19 +4,27 @@ pub mod shortcut;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use ask2clip_core::doctor::plan::{
+    BoundDoctorPlan, DoctorAction, DoctorPlanPreview, DoctorPlanStore,
+};
 use ask2clip_core::doctor::{Doctor, ScanReport, SearchEnv};
 use ask2clip_core::dto::{
     AiMode, AiSettings, AppError, AppStatus, Bootstrap, CacheLimits, CookieFiles, DetectSettings,
-    ErrorCode, FeatureId, FeatureState, JobSummary, JsRuntime, LinkId, Locale, Os, QuickPrefs,
-    Settings, ToolId, ToolReport, ToolState, ToolStatus,
+    ErrorCode, FeatureId, FeatureState, JobKind, JobState, JobSummary, JsRuntime, LinkId, Locale,
+    Os, QuickPrefs, Settings, ToolId, ToolReport, ToolState, ToolStatus,
 };
-use ask2clip_core::preview::{CodecSupport, MediaTokenStore};
+use ask2clip_core::jobs::{JobEngine, JobEvent, is_terminal};
+use ask2clip_core::media_pipeline::{SourceDescriptor, ToolRuntime};
+use ask2clip_core::preview::{CodecSupport, MediaEntry, MediaTokenStore, generate_media_token};
 use ask2clip_core::process::CancelToken;
-use ask2clip_core::source::SourceRegistry;
+use ask2clip_core::source::{ProbedSource, SourceRegistry};
 use ask2clip_core::storage::StoragePaths;
+use ask2clip_core::storage::cache::CacheStore;
+use ask2clip_core::storage::log::{LogRing, RedactionConfig};
+use ask2clip_core::storage::safe_fs::compute_fingerprint;
 use ask2clip_core::storage::settings::SettingsStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +33,7 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+use tauri_plugin_notification::NotificationExt;
 
 use crate::media_scheme::handle_media_request;
 
@@ -71,7 +80,6 @@ struct QuickDraftEntry {
     saved_at: Instant,
 }
 
-#[derive(Debug)]
 struct AppInner {
     paths: StoragePaths,
     store: SettingsStore,
@@ -81,19 +89,21 @@ struct AppInner {
     active_jobs: u32,
     next_show_seq: u64,
     last_painted_show_id: Option<String>,
+    session_id: String,
     media_tokens: MediaTokenStore,
     sources: SourceRegistry,
     codec_support: CodecSupport,
     quick_drafts: HashMap<String, QuickDraftEntry>,
     last_scan: Option<ScanReport>,
-    jobs: Vec<JobSummary>,
     job_outputs: HashMap<String, PathBuf>,
     active_requests: HashMap<String, CancelToken>,
+    doctor_plans: DoctorPlanStore,
 }
 
-#[derive(Debug)]
 pub struct AppState {
     inner: Mutex<AppInner>,
+    job_engine: JobEngine,
+    cache: CacheStore,
 }
 
 impl AppState {
@@ -106,6 +116,11 @@ impl AppState {
                 (Settings::default(), true)
             }
         };
+        let logs = LogRing::new(RedactionConfig::default());
+        let job_engine = JobEngine::new(paths.clone(), logs);
+        let _ = job_engine.startup_cleanup();
+        let cache = CacheStore::new(paths.clone());
+        let session_id = generate_media_token().unwrap_or_else(|_| "0".repeat(32));
         Self {
             inner: Mutex::new(AppInner {
                 paths,
@@ -116,16 +131,319 @@ impl AppState {
                 active_jobs: 0,
                 next_show_seq: 0,
                 last_painted_show_id: None,
+                session_id,
                 media_tokens: MediaTokenStore::default(),
                 sources: SourceRegistry::default(),
                 codec_support: CodecSupport::default(),
                 quick_drafts: HashMap::new(),
                 last_scan: None,
-                jobs: Vec::new(),
                 job_outputs: HashMap::new(),
                 active_requests: HashMap::new(),
+                doctor_plans: DoctorPlanStore::default(),
             }),
+            job_engine,
+            cache,
         }
+    }
+
+    pub fn job_engine(&self) -> JobEngine {
+        self.job_engine.clone()
+    }
+
+    pub fn cache(&self) -> CacheStore {
+        self.cache.clone()
+    }
+
+    pub fn attach_job_events(&self, app: AppHandle) {
+        let last_progress: Arc<Mutex<HashMap<String, Instant>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        self.job_engine.on_event(move |event| match event {
+            JobEvent::State(summary) => {
+                if let Some(state) = app.try_state::<AppState>() {
+                    let count = state
+                        .job_engine
+                        .list()
+                        .into_iter()
+                        .filter(|j| !is_terminal(j.state))
+                        .count() as u32;
+                    state.lock().active_jobs = count;
+                }
+                if summary.kind == JobKind::QuickExport && summary.state == JobState::Completed {
+                    let quick_hidden = app
+                        .get_webview_window("quick")
+                        .and_then(|w| w.is_visible().ok())
+                        .is_some_and(|visible| !visible);
+                    if quick_hidden {
+                        let out = summary
+                            .items
+                            .first()
+                            .and_then(|i| i.output_name.as_deref())
+                            .unwrap_or("clip");
+                        let _ = app
+                            .notification()
+                            .builder()
+                            .title("ask2clip")
+                            .body(format!("Export completed: {out}"))
+                            .show();
+                    }
+                }
+                let _ = app.emit("job://state", &summary);
+            }
+            JobEvent::Progress(progress) => {
+                let mut guard = last_progress.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let should_emit = guard
+                    .get(&progress.job_id)
+                    .is_none_or(|prev| now.duration_since(*prev) >= Duration::from_millis(100));
+                if should_emit {
+                    guard.insert(progress.job_id.clone(), now);
+                    let _ = app.emit(
+                        "job://progress",
+                        serde_json::json!({
+                            "job_id": progress.job_id,
+                            "item_index": progress.item_index,
+                            "stage": progress.stage,
+                            "pct": progress.pct,
+                            "bytes": progress.bytes,
+                            "eta_s": progress.eta_s,
+                        }),
+                    );
+                }
+            }
+        });
+    }
+
+    pub fn register_media_file(
+        &self,
+        path: PathBuf,
+        mime: &'static str,
+    ) -> Result<String, AppError> {
+        let token = generate_media_token()?;
+        let mut inner = self.lock();
+        let session_id = inner.session_id.clone();
+        inner.media_tokens.insert(
+            token.clone(),
+            MediaEntry {
+                path,
+                mime,
+                session_id,
+            },
+        )?;
+        Ok(token)
+    }
+
+    pub fn codec_support(&self) -> CodecSupport {
+        self.lock().codec_support.clone()
+    }
+
+    pub fn register_job_output(&self, job_id: String, path: PathBuf) {
+        self.lock().job_outputs.insert(job_id, path);
+    }
+
+    pub fn cancel_job(&self, job_id: &str) -> bool {
+        self.job_engine.cancel(job_id)
+    }
+
+    pub fn resolve_output_dir(&self) -> PathBuf {
+        let configured = self.lock().settings.output_dir.clone();
+        if let Some(raw) = configured {
+            let p = PathBuf::from(raw);
+            if p.is_dir() {
+                return p;
+            }
+        }
+        let base = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.storage_paths().data_dir);
+        let default_dir = if cfg!(target_os = "macos") {
+            base.join("Movies").join("ask2clip")
+        } else {
+            base.join("Videos").join("ask2clip")
+        };
+        let _ = fs::create_dir_all(&default_dir);
+        default_dir
+    }
+
+    pub fn resolve_tool_runtime(&self) -> Result<ToolRuntime, AppError> {
+        let scan = match self.cached_scan() {
+            Some(existing) => existing,
+            None => {
+                let _ = self.scan_tools();
+                self.cached_scan().ok_or_else(|| AppError {
+                    code: ErrorCode::ToolNotFound,
+                    retryable: false,
+                    detail_redacted: "tool scan unavailable".into(),
+                })?
+            }
+        };
+        let settings = self.settings_snapshot();
+        let yt_dlp = scan.resolved.yt_dlp.clone().ok_or_else(|| AppError {
+            code: ErrorCode::ToolNotFound,
+            retryable: false,
+            detail_redacted: "yt-dlp not found".into(),
+        })?;
+        let ffmpeg = scan.resolved.ffmpeg.clone().ok_or_else(|| AppError {
+            code: ErrorCode::ToolNotFound,
+            retryable: false,
+            detail_redacted: "ffmpeg not found".into(),
+        })?;
+        let ffprobe = scan.resolved.ffprobe.clone().ok_or_else(|| AppError {
+            code: ErrorCode::ToolNotFound,
+            retryable: false,
+            detail_redacted: "ffprobe not found".into(),
+        })?;
+        let js_runtime = match settings.tools.js_runtime {
+            JsRuntime::Deno => scan.resolved.deno.clone().map(|p| (JsRuntime::Deno, p)),
+            JsRuntime::Node => scan.resolved.node.clone().map(|p| (JsRuntime::Node, p)),
+        };
+        let hdr_available = scan
+            .feature(FeatureId::HdrToSdr)
+            .is_some_and(|f| f.available);
+        Ok(ToolRuntime {
+            yt_dlp,
+            ffmpeg,
+            ffprobe,
+            js_runtime,
+            allow_remote_components: settings.tools.allow_remote_components,
+            preferred_encoder: scan.preferred_encoder(),
+            hdr_available,
+        })
+    }
+
+    pub fn get_fresh_probed_source(&self, source_key: &str) -> Option<ProbedSource> {
+        self.lock().sources.get_fresh(source_key).cloned()
+    }
+
+    pub fn source_descriptor(&self, source_key: &str) -> Option<SourceDescriptor> {
+        let probed = self.get_fresh_probed_source(source_key)?;
+        Some(SourceDescriptor {
+            source_key: probed.info.source_key,
+            platform: probed.info.platform,
+            media_id: probed.info.media_id,
+            canonical_url: probed.info.url,
+            title: probed.info.title,
+            duration_ms: probed.info.duration_ms,
+            duration_precision: probed.info.duration_precision,
+            preview_tier: probed.info.preview_tier,
+            login_required: probed.info.login_required,
+            raw_lookup_json: Some(probed.raw_json),
+        })
+    }
+
+    pub fn set_pinned_tool(
+        &self,
+        tool: ToolId,
+        path: Option<PathBuf>,
+    ) -> Result<ToolReport, AppError> {
+        let (paths, mut candidate_settings) = {
+            let inner = self.lock();
+            if inner.settings_unreadable {
+                return Err(AppError {
+                    code: ErrorCode::SettingsUnreadable,
+                    retryable: false,
+                    detail_redacted: "settings file could not be read; reset required".into(),
+                });
+            }
+            (inner.paths.clone(), inner.settings.clone())
+        };
+        match &path {
+            Some(p) => {
+                let Some(s) = p.to_str() else {
+                    return Err(AppError {
+                        code: ErrorCode::ToolRejectedShim,
+                        retryable: false,
+                        detail_redacted: "selected tool path is not valid UTF-8".into(),
+                    });
+                };
+                candidate_settings
+                    .tools
+                    .pinned_paths
+                    .insert(tool, s.to_owned());
+            }
+            None => {
+                candidate_settings.tools.pinned_paths.remove(&tool);
+            }
+        }
+        let env = SearchEnv::from_system(&candidate_settings, false);
+        let scan = Doctor::new(paths).scan(&candidate_settings, &env);
+        let report = scan.report(tool).cloned().ok_or_else(|| AppError {
+            code: ErrorCode::ToolNotFound,
+            retryable: false,
+            detail_redacted: "tool report missing".into(),
+        })?;
+        if path.is_some() && !matches!(report.status, ToolStatus::Ready | ToolStatus::Degraded) {
+            let code = match report.status {
+                ToolStatus::Rejected => ErrorCode::ToolRejectedShim,
+                ToolStatus::UnsupportedVersion => ErrorCode::ToolUnsupportedVersion,
+                _ => ErrorCode::ToolNotFound,
+            };
+            return Err(AppError {
+                code,
+                retryable: false,
+                detail_redacted: "selected executable did not pass Tool Doctor verification".into(),
+            });
+        }
+        let mut inner = self.lock();
+        inner.store.save(&candidate_settings)?;
+        inner.settings = candidate_settings;
+        inner.last_scan = Some(scan);
+        Ok(report)
+    }
+
+    pub fn current_tool_fingerprint(&self, tool: ToolId) -> Option<String> {
+        let scan = self.cached_scan()?;
+        let path = match tool {
+            ToolId::YtDlp => scan.resolved.yt_dlp,
+            ToolId::Ffmpeg => scan.resolved.ffmpeg,
+            ToolId::Ffprobe => scan.resolved.ffprobe,
+            ToolId::Deno => scan.resolved.deno,
+            ToolId::Node => scan.resolved.node,
+        }?;
+        compute_fingerprint(&path).ok().map(|fp| fp.full_sha256)
+    }
+
+    pub fn create_doctor_plan(
+        &self,
+        action: DoctorAction,
+        tool: ToolId,
+        target: Option<String>,
+    ) -> Result<DoctorPlanPreview, AppError> {
+        let fp = self.current_tool_fingerprint(tool);
+        let mut inner = self.lock();
+        let active = inner.active_jobs;
+        inner
+            .doctor_plans
+            .create_plan(action, tool, target, fp, active, None)
+    }
+
+    pub fn peek_doctor_plan(&self, plan_id: &str) -> Result<BoundDoctorPlan, AppError> {
+        let mut inner = self.lock();
+        if inner.active_jobs > 0 {
+            return Err(AppError {
+                code: ErrorCode::DoctorBusy,
+                retryable: true,
+                detail_redacted: "cannot run tool plan while jobs are active".into(),
+            });
+        }
+        inner
+            .doctor_plans
+            .peek_plan(plan_id)
+            .ok_or_else(|| AppError {
+                code: ErrorCode::DoctorPlanExpired,
+                retryable: false,
+                detail_redacted: "doctor plan not found, already used, or expired".into(),
+            })
+    }
+
+    pub fn take_doctor_plan(&self, plan_id: &str) -> Result<BoundDoctorPlan, AppError> {
+        let peeked = self.peek_doctor_plan(plan_id)?;
+        let current_fp = self.current_tool_fingerprint(peeked.tool);
+        let mut inner = self.lock();
+        let active = inner.active_jobs;
+        inner
+            .doctor_plans
+            .take_plan(plan_id, active, current_fp.as_deref())
     }
 
     pub fn register_request(&self, request_id: String) -> CancelToken {
@@ -178,7 +496,7 @@ impl AppState {
     }
 
     pub fn list_jobs(&self) -> Vec<JobSummary> {
-        self.lock().jobs.clone()
+        self.job_engine.list()
     }
 
     pub fn job_output_path(&self, job_id: &str) -> Option<PathBuf> {
