@@ -15,6 +15,13 @@ function searchFolders() {
       encoding: 'utf8',
     });
     folders.push(...(/REG_\w+\s+(.*)/.exec(output)?.[1].trim().split(';') ?? []));
+  } else {
+    folders.push(
+      '/opt/homebrew/opt/ffmpeg-full/bin',
+      '/usr/local/opt/ffmpeg-full/bin',
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+    );
   }
   return folders.filter(Boolean);
 }
