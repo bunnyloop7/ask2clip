@@ -2,32 +2,51 @@ import type { AppStatus, Bootstrap } from '@ask2clip/core';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect, useState } from 'react';
+import { QuickClipView } from './QuickClipView';
+import { WorkbenchView } from './WorkbenchView';
 
-type WindowKind = 'quick' | 'workbench';
+const CODEC_PROBES = [
+  'video/mp4; codecs="avc1.640028"',
+  'video/mp4; codecs="hvc1.1.6.L120.90"',
+  'video/webm; codecs="vp9"',
+  'video/mp4; codecs="av01.0.08M.08"',
+  'video/webm; codecs="av01.0.08M.08"',
+  'audio/mp4; codecs="mp4a.40.2"',
+  'audio/webm; codecs="opus"',
+];
 
-function currentWindowKind(): WindowKind {
+function currentWindowKind(): 'quick' | 'workbench' {
   const value = new URLSearchParams(window.location.search).get('window');
   return value === 'quick' ? 'quick' : 'workbench';
+}
+
+function probeCodecs(): string[] {
+  const video = document.createElement('video');
+  return CODEC_PROBES.filter(
+    (mime) =>
+      (typeof MediaSource !== 'undefined' && MediaSource.isTypeSupported(mime)) ||
+      video.canPlayType(mime) !== '',
+  );
 }
 
 export function App() {
   const kind = currentWindowKind();
   const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
   const [status, setStatus] = useState<AppStatus | null>(null);
-  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
-    Promise.all([invoke<Bootstrap>('app_get_bootstrap'), invoke<AppStatus>('app_get_status')])
-      .then(([boot, appStatus]) => {
+    Promise.all([invoke<Bootstrap>('app_get_bootstrap'), invoke<AppStatus>('app_get_status')]).then(
+      ([boot, appStatus]) => {
         if (!active) return;
         setBootstrap(boot);
         setStatus(appStatus);
-      })
-      .catch((err: unknown) => {
-        if (!active) return;
-        setError(err instanceof Error ? err.message : String(err));
-      });
+        void invoke('codec_probe_report', {
+          webviewVersion: navigator.userAgent,
+          supported: probeCodecs(),
+        });
+      },
+    );
 
     const unlistenShown = listen<{ show_id: string }>('window://shown', (event) => {
       requestAnimationFrame(() => {
@@ -46,35 +65,13 @@ export function App() {
     };
   }, []);
 
-  return (
-    <main className="shell" data-window={kind}>
-      <h1>{kind === 'quick' ? 'Quick Clip' : 'ask2clip Workbench'}</h1>
-      {error && <p role="alert">{error}</p>}
-      {bootstrap && (
-        <section>
-          <p>
-            v{bootstrap.app_version} · {bootstrap.locale} · {bootstrap.shortcut_global}
-          </p>
-          <p>
-            Onboarding: {bootstrap.onboarding_done ? 'done' : 'pending'} · AI:{' '}
-            {bootstrap.ai_destination ?? 'OFF'}
-          </p>
-        </section>
-      )}
-      {status && <p>Active jobs: {status.active_jobs}</p>}
-      {kind === 'quick' && (
-        <div className="row">
-          <button
-            type="button"
-            onClick={() => void invoke('window_open_workbench', { route: 'settings' })}
-          >
-            Settings
-          </button>
-          <button type="button" onClick={() => void invoke('window_hide_quick')}>
-            Close
-          </button>
-        </div>
-      )}
-    </main>
+  if (!bootstrap) {
+    return <main className="shell">ask2clip</main>;
+  }
+
+  return kind === 'quick' ? (
+    <QuickClipView bootstrap={bootstrap} status={status} />
+  ) : (
+    <WorkbenchView bootstrap={bootstrap} />
   );
 }

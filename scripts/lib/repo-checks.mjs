@@ -210,6 +210,40 @@ export function checkIpcCommands(files) {
   return problems;
 }
 
+export function checkI18nCatalogs(files) {
+  const locales = ['en', 'zh', 'ja', 'ko'];
+  const entries = locales.map((loc) => [
+    loc,
+    files.find(({ file }) => file === `packages/core/src/i18n/${loc}.ts`)?.text,
+  ]);
+  if (entries.every(([, text]) => !text)) return [];
+
+  const problems = [];
+  const keySets = new Map();
+  for (const [loc, text] of entries) {
+    if (!text) {
+      problems.push(`packages/core/src/i18n/${loc}.ts missing`);
+      continue;
+    }
+    const body =
+      /export const \w+(?::\s*\w+)?\s*=\s*\{([\s\S]*?)\}(?:\s*as const)?;/m.exec(text)?.[1] ?? '';
+    const keys = new Set([...body.matchAll(/^\s*([A-Za-z][A-Za-z0-9_]*)\s*:/gm)].map((m) => m[1]));
+    keySets.set(loc, keys);
+  }
+  const base = keySets.get('en');
+  if (!base) return problems;
+  for (const [loc, keys] of keySets) {
+    if (loc === 'en') continue;
+    for (const key of base) {
+      if (!keys.has(key)) problems.push(`packages/core/src/i18n/${loc}.ts missing key ${key}`);
+    }
+    for (const key of keys) {
+      if (!base.has(key)) problems.push(`packages/core/src/i18n/${loc}.ts extra key ${key}`);
+    }
+  }
+  return problems;
+}
+
 export function checkFiles(root) {
   const files = readRepoFiles(root);
   return [
@@ -217,5 +251,6 @@ export function checkFiles(root) {
     ...checkShellUse(files),
     ...checkDocs(files, (file) => existsSync(path.join(root, file))),
     ...checkIpcCommands(files),
+    ...checkI18nCatalogs(files),
   ];
 }

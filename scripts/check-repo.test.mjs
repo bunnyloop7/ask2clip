@@ -8,6 +8,7 @@ import {
   checkDocs,
   checkFiles,
   checkGeneratedTypes,
+  checkI18nCatalogs,
   checkIpcCommands,
   checkPrivateData,
   checkShellUse,
@@ -182,5 +183,23 @@ test('ipc commands: catches missing, extra, wrong-window, and forbidden capabili
     'capabilities/quick.json grants forbidden WebView plugin permission',
     'permissions/quick.toml missing command quick_only',
     'permissions/quick.toml unexpected command wb_only',
+  ]);
+});
+
+test('i18n catalogs: catches missing and extra locale keys', () => {
+  const valid = ['en', 'zh', 'ja', 'ko'].map((loc) => ({
+    file: `packages/core/src/i18n/${loc}.ts`,
+    text: `export const ${loc} = {\n  hello: 'hi',\n  bye: 'bye',\n};`,
+  }));
+  expect(checkI18nCatalogs(valid)).toEqual([]);
+
+  const broken = valid.map((entry) =>
+    entry.file.endsWith('ko.ts')
+      ? { ...entry, text: "export const ko = {\n  hello: '안녕',\n  extra: 'x',\n};" }
+      : entry,
+  );
+  expect(checkI18nCatalogs(broken)).toEqual([
+    'packages/core/src/i18n/ko.ts missing key bye',
+    'packages/core/src/i18n/ko.ts extra key extra',
   ]);
 });
