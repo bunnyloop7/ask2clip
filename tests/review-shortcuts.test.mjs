@@ -6,11 +6,14 @@ import {
   cuesToRange,
   findHeatmapPeaks,
   formatCitation,
+  isTargetInPreviewWindow,
+  L_PREVIEW_WINDOW_MS,
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
   MIN_CLIP_MS,
   nextHeatmapPeak,
   PLAYBACK_RATES,
+  previewWindowForTarget,
   resolveShortcut,
   sanitizeInlineText,
   stepPlaybackRate,
@@ -266,5 +269,40 @@ describe('IME-safe shortcuts', () => {
     expect(
       resolveShortcut({ ...baseKey, code: 'Tab', targetKind: 'none' }, 'workbench', 'macos'),
     ).toBeNull();
+  });
+});
+
+describe('L-tier preview window navigation', () => {
+  test('computes clamped 60s preview windows across source duration', () => {
+    expect(previewWindowForTarget(0, 300_000)).toEqual({
+      in_ms: 0,
+      out_ms: L_PREVIEW_WINDOW_MS,
+    });
+    expect(previewWindowForTarget(125_000, 300_000)).toEqual({
+      in_ms: 125_000,
+      out_ms: 185_000,
+    });
+    expect(previewWindowForTarget(280_000, 300_000)).toEqual({
+      in_ms: 240_000,
+      out_ms: 300_000,
+    });
+    expect(previewWindowForTarget(10_000, 20_000)).toEqual({
+      in_ms: 0,
+      out_ms: 20_000,
+    });
+    expect(previewWindowForTarget(0, 0)).toBeNull();
+  });
+
+  test('detects in-window vs out-of-window seek targets', () => {
+    const win = { in_ms: 0, out_ms: 60_000 };
+    expect(isTargetInPreviewWindow(0, win, 300_000)).toBe(true);
+    expect(isTargetInPreviewWindow(59_999, win, 300_000)).toBe(true);
+    expect(isTargetInPreviewWindow(60_000, win, 300_000)).toBe(false);
+    expect(isTargetInPreviewWindow(90_000, win, 300_000)).toBe(false);
+
+    const tail = { in_ms: 240_000, out_ms: 300_000 };
+    expect(isTargetInPreviewWindow(239_999, tail, 300_000)).toBe(false);
+    expect(isTargetInPreviewWindow(300_000, tail, 300_000)).toBe(true);
+    expect(isTargetInPreviewWindow(10_000, null, 300_000)).toBe(false);
   });
 });

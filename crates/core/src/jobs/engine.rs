@@ -505,7 +505,42 @@ impl JobEngine {
         };
 
         if target_terminal == JobState::Completed {
-            let _ = self.set_job_state(job_id, JobState::Completed, None);
+            let needs_finalizing = self
+                .summary(job_id)
+                .is_some_and(|summary| summary.state != JobState::Finalizing);
+            let complete_res = if needs_finalizing {
+                self.set_job_state(job_id, JobState::Finalizing, None)
+                    .and_then(|()| {
+                        journal.state = JobState::Finalizing;
+                        let _ = self.journals.write(&journal);
+                        self.set_job_state(job_id, JobState::Completed, None)
+                    })
+            } else {
+                self.set_job_state(job_id, JobState::Completed, None)
+            };
+            if let Err(err) = complete_res {
+                let cancelled_now = cancel.is_cancelled();
+                let (fallback_state, fallback_err) = if cancelled_now {
+                    (
+                        JobState::Cancelled,
+                        Some(AppError {
+                            code: ErrorCode::JobCancelled,
+                            retryable: false,
+                            detail_redacted: "job cancelled".into(),
+                        }),
+                    )
+                } else {
+                    (JobState::Failed, Some(err))
+                };
+                return self.rollback_and_finish_to(
+                    job_id,
+                    workspace,
+                    &mut journal,
+                    fallback_state,
+                    cancelled_now,
+                    fallback_err,
+                );
+            }
             journal.state = JobState::Completed;
             let _ = self.journals.write(&journal);
             match workspace.cleanup() {
@@ -923,5 +958,88 @@ fn map_job_error(error: AppError) -> AppError {
 fn emit(listeners: &[EventListener], event: JobEvent) {
     for listener in listeners {
         listener(event.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::log::RedactionConfig;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_engine() -> (JobEngine, PathBuf) {
+        let id = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "ask2clip_engine_test_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let paths = StoragePaths::under_root(&root);
+        let engine = JobEngine::new(paths, LogRing::new(RedactionConfig::default()));
+        (engine, root)
+    }
+
+    fn simple_request(kind: JobKind, out_dir: &Path) -> JobRequest {
+        JobRequest {
+            idempotency_key: None,
+            parent_job_id: None,
+            snapshot: JobSnapshot {
+                kind,
+                edl_rev: None,
+                items: vec![JobSnapshotItem {
+                    index: 0,
+                    clip_id: None,
+                    source_key: Some("youtube:dQw4w9WgXcQ".into()),
+                    output_dir: out_dir.to_path_buf(),
+                    output_name: "preview.mp4".into(),
+                    estimated_bytes: None,
+                    payload: "{}".into(),
+                }],
+            },
+            available_space_override: Some(1024 * 1024 * 1024),
+        }
+    }
+
+    #[test]
+    fn non_export_jobs_finalize_and_clear_active_count_from_every_active_stage() {
+        let (engine, root) = temp_engine();
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let cases = [
+            (JobKind::Preview, None),
+            (JobKind::Preview, Some(JobState::Fetching)),
+            (JobKind::Preview, Some(JobState::Processing)),
+            (JobKind::Transcripts, Some(JobState::Fetching)),
+        ];
+
+        for (kind, stage) in cases {
+            let (job_id, is_new) = engine.register(&simple_request(kind, &out_dir)).unwrap();
+            assert!(is_new);
+            let summary = engine.execute_registered(&job_id, None, |ctx, _| {
+                if let Some(target_stage) = stage {
+                    ctx.set_stage(target_stage)?;
+                }
+                Ok(ItemOutcome {
+                    output_name: None,
+                    actual_in_ms: None,
+                    actual_out_ms: None,
+                    qc: None,
+                })
+            });
+            assert_eq!(summary.state, JobState::Completed);
+            assert!(summary.error.is_none());
+            let active = engine
+                .list()
+                .iter()
+                .filter(|job| !is_terminal(job.state))
+                .count();
+            assert_eq!(active, 0);
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

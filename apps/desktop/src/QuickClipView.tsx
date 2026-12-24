@@ -7,13 +7,16 @@ import {
   errorGuidance,
   formatCitation,
   formatTime,
+  isTargetInPreviewWindow,
   type JobSummary,
   loopPositionMs,
   messagesFor,
   nextHeatmapPeak,
   PLAYBACK_RATES,
   type PlaybackRate,
+  type PreviewWindow,
   parseTime,
+  previewWindowForTarget,
   type Quality,
   resolveShortcut,
   type ShortcutTargetKind,
@@ -91,6 +94,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [probingId, setProbingId] = useState<string | null>(null);
   const [previewToken, setPreviewToken] = useState<string | null>(null);
   const [previewPath, setPreviewPath] = useState<'native' | 'proxy' | null>(null);
+  const [previewWindow, setPreviewWindow] = useState<PreviewWindow | null>(null);
   const [mediaOriginMs, setMediaOriginMs] = useState(0);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [activeJob, setActiveJob] = useState<JobSummary | null>(null);
@@ -98,6 +102,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
+  const pendingSeekMsRef = useRef<number | null>(null);
+  const requestedWindowRef = useRef<PreviewWindow | null>(null);
+  const activePreviewJobIdRef = useRef<string | null>(null);
+  const previewPendingRef = useRef(false);
 
   const inMs = parseTime(startText);
   const outMs = parseTime(endText);
@@ -118,25 +126,76 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     });
   }, []);
 
+  const cancelPendingPreview = useCallback(() => {
+    const prevJobId = activePreviewJobIdRef.current;
+    activePreviewJobIdRef.current = null;
+    previewPendingRef.current = false;
+    requestedWindowRef.current = null;
+    if (prevJobId) {
+      void invoke('job_cancel', { jobId: prevJobId });
+    }
+  }, []);
+
   const requestPreview = useCallback(
-    async (
-      info: SourceInfo,
-      windowRange: { in_ms: number; out_ms: number } | null,
-      forceProxy: boolean,
-    ) => {
+    async (info: SourceInfo, windowRange: PreviewWindow | null, forceProxy: boolean) => {
+      cancelPendingPreview();
+      previewPendingRef.current = true;
+      requestedWindowRef.current = windowRange;
       setPreviewLoading(true);
       try {
-        await invoke<string>('prepare_preview', {
+        const jobId = await invoke<string>('prepare_preview', {
           sourceKey: info.source_key,
           windowRange,
           forceProxy,
         });
+        if (previewPendingRef.current) {
+          activePreviewJobIdRef.current = jobId;
+        } else {
+          void invoke('job_cancel', { jobId });
+        }
       } catch (err: unknown) {
+        activePreviewJobIdRef.current = null;
+        previewPendingRef.current = false;
+        requestedWindowRef.current = null;
+        pendingSeekMsRef.current = null;
         setPreviewLoading(false);
         setErrorCode(parseAppError(err));
       }
     },
-    [],
+    [cancelPendingPreview],
+  );
+
+  const seekTo = useCallback(
+    (targetMs: number) => {
+      if (!source) return;
+      const clamped = Math.max(0, Math.min(source.duration_ms, Math.round(targetMs)));
+      setCurrentMs(clamped);
+      if (
+        source.preview_tier === 'L' &&
+        !isTargetInPreviewWindow(clamped, previewWindow, source.duration_ms)
+      ) {
+        pendingSeekMsRef.current = clamped;
+        if (
+          !previewPendingRef.current ||
+          !isTargetInPreviewWindow(clamped, requestedWindowRef.current, source.duration_ms)
+        ) {
+          const nextWindow = previewWindowForTarget(clamped, source.duration_ms);
+          if (nextWindow) {
+            void requestPreview(source, nextWindow, previewPath === 'proxy');
+          }
+        }
+        return;
+      }
+      if (previewPendingRef.current) {
+        cancelPendingPreview();
+        setPreviewLoading(false);
+      }
+      pendingSeekMsRef.current = null;
+      if (videoRef.current) {
+        videoRef.current.currentTime = Math.max(0, (clamped - mediaOriginMs) / 1000);
+      }
+    },
+    [cancelPendingPreview, mediaOriginMs, previewPath, previewWindow, requestPreview, source],
   );
 
   const loadSource = useCallback(
@@ -149,7 +208,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       setNotice(null);
       setPreviewToken(null);
       setPreviewPath(null);
+      setPreviewWindow(null);
       setMediaOriginMs(0);
+      pendingSeekMsRef.current = null;
+      cancelPendingPreview();
       try {
         const info = await invoke<SourceInfo>('probe_source', {
           requestId,
@@ -165,13 +227,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         setStartText(formatTime(initialStart));
         setEndText(formatTime(initialEnd));
         setCurrentMs(initialStart);
+        pendingSeekMsRef.current = initialStart > 0 ? initialStart : null;
         const lWindow =
-          info.preview_tier === 'L'
-            ? {
-                in_ms: initialStart,
-                out_ms: Math.min(info.duration_ms, initialStart + 60_000),
-              }
-            : null;
+          info.preview_tier === 'L' ? previewWindowForTarget(initialStart, info.duration_ms) : null;
         void requestPreview(info, lWindow, false);
       } catch (err: unknown) {
         setErrorCode(parseAppError(err));
@@ -179,7 +237,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         setProbingId(null);
       }
     },
-    [requestPreview],
+    [cancelPendingPreview, requestPreview],
   );
 
   const sendToWorkbench = useCallback(async () => {
@@ -262,8 +320,22 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     });
     const unlistenPreview = listen<PreviewReadyEvent>('preview://ready', (event) => {
       if (source && event.payload.source_key !== source.source_key) return;
+      if (!previewPendingRef.current) return;
+      const pending = pendingSeekMsRef.current;
+      if (
+        source?.preview_tier === 'L' &&
+        pending !== null &&
+        event.payload.window &&
+        !isTargetInPreviewWindow(pending, event.payload.window, source.duration_ms)
+      ) {
+        return;
+      }
+      activePreviewJobIdRef.current = null;
+      previewPendingRef.current = false;
+      requestedWindowRef.current = null;
       setPreviewToken(event.payload.media_token);
       setPreviewPath(event.payload.path);
+      setPreviewWindow(event.payload.window ?? null);
       setMediaOriginMs(event.payload.media_origin_ms);
       setPreviewLoading(false);
     });
@@ -271,6 +343,19 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       if (event.payload.kind === 'quick_export') {
         setActiveJob(event.payload);
         if (event.payload.error) {
+          setErrorCode(event.payload.error.code);
+        }
+      } else if (
+        event.payload.kind === 'preview' &&
+        event.payload.job_id === activePreviewJobIdRef.current &&
+        ['FAILED', 'CANCELLED', 'ROLLBACK_INCOMPLETE'].includes(event.payload.state)
+      ) {
+        activePreviewJobIdRef.current = null;
+        previewPendingRef.current = false;
+        requestedWindowRef.current = null;
+        pendingSeekMsRef.current = null;
+        setPreviewLoading(false);
+        if (event.payload.state !== 'CANCELLED' && event.payload.error) {
           setErrorCode(event.payload.error.code);
         }
       }
@@ -339,11 +424,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           break;
         }
         case 'seek': {
-          const next = Math.max(0, Math.min(source?.duration_ms ?? 0, currentMs + action.deltaMs));
-          setCurrentMs(next);
-          if (videoRef.current) {
-            videoRef.current.currentTime = Math.max(0, (next - mediaOriginMs) / 1000);
-          }
+          seekTo(currentMs + action.deltaMs);
           break;
         }
         case 'export_now':
@@ -363,12 +444,11 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     currentMs,
     cut,
     hideQuick,
-    mediaOriginMs,
     persistPrefs,
     quality,
     rangeValid,
+    seekTo,
     sendToWorkbench,
-    source,
     startExport,
   ]);
 
@@ -384,8 +464,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     if (!source?.heatmap) return;
     const peak = nextHeatmapPeak(source.heatmap, currentMs, direction);
     if (!peak) return;
-    setCurrentMs(peak.start_ms);
-    if (videoRef.current) videoRef.current.currentTime = peak.start_ms / 1000;
+    seekTo(peak.start_ms);
   };
 
   const guidance = errorCode ? errorGuidance(errorCode, bootstrap.locale) : null;
@@ -459,27 +538,36 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             poster={
               source.thumb_token ? mediaUrlForToken(bootstrap.os, source.thumb_token) : undefined
             }
+            onLoadedMetadata={(event) => {
+              const target = pendingSeekMsRef.current;
+              if (target === null) return;
+              if (
+                source.preview_tier !== 'L' ||
+                isTargetInPreviewWindow(target, previewWindow, source.duration_ms)
+              ) {
+                event.currentTarget.currentTime = Math.max(0, (target - mediaOriginMs) / 1000);
+                pendingSeekMsRef.current = null;
+              }
+            }}
             onError={() => {
               if (source && previewToken && previewPath !== 'proxy') {
                 void requestPreview(
                   source,
                   source.preview_tier === 'L'
-                    ? {
-                        in_ms: mediaOriginMs,
-                        out_ms: Math.min(source.duration_ms, mediaOriginMs + 60_000),
-                      }
+                    ? (previewWindow ?? previewWindowForTarget(mediaOriginMs, source.duration_ms))
                     : null,
                   true,
                 );
               }
             }}
             onTimeUpdate={(event) => {
+              if (pendingSeekMsRef.current !== null) return;
               const ms = mediaOriginMs + Math.round(event.currentTarget.currentTime * 1000);
               setCurrentMs(ms);
               if (abLoop && inMs !== null && outMs !== null) {
                 const target = loopPositionMs(ms, inMs, outMs);
                 if (target !== null) {
-                  event.currentTarget.currentTime = Math.max(0, (target - mediaOriginMs) / 1000);
+                  seekTo(target);
                 }
               }
             }}
@@ -555,7 +643,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                       if (!clamped) return;
                       setStartText(formatTime(clamped.inMs));
                       setEndText(formatTime(clamped.outMs));
-                      setCurrentMs(clamped.inMs);
+                      seekTo(clamped.inMs);
                     }}
                   >
                     {chapter.title || formatTime(chapter.start_ms)}

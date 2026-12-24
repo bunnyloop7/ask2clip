@@ -1,5 +1,7 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,6 +32,36 @@ const PRECISE_CUT_MARGIN_MS: u64 = 2_000;
 const L_PREVIEW_WINDOW_MS: u64 = 60_000;
 const AUDIO_COVERAGE_TOLERANCE_MS: u64 = 100;
 const APPROX_EOF_TOLERANCE_MS: u64 = 1_000;
+
+static DOWNLOAD_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn allocate_download_dir(workspace_dir: &Path) -> Result<PathBuf, AppError> {
+    fs::create_dir_all(workspace_dir).map_err(|_| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: true,
+        detail_redacted: "failed to prepare download workspace".into(),
+    })?;
+    for _ in 0..1024 {
+        let seq = DOWNLOAD_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = workspace_dir.join(format!("dl_{seq:04}"));
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                return Err(AppError {
+                    code: ErrorCode::OutputWriteFailed,
+                    retryable: true,
+                    detail_redacted: "failed to create download subdirectory".into(),
+                });
+            }
+        }
+    }
+    Err(AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: true,
+        detail_redacted: "exhausted download subdirectory allocation attempts".into(),
+    })
+}
 
 #[derive(Debug, Clone)]
 pub struct ToolRuntime {
@@ -447,39 +479,40 @@ pub fn run_prepare_preview(
             };
             ctx.set_stage(JobState::Fetching)?;
             let _net = ctx.acquire_slot(SlotKind::Download)?;
-            let (source_path, ext) = match cache.lookup(CacheKind::Sources, &source_key, now) {
-                CacheLookup::Hit(hit) => {
-                    let ext = hit.meta.ext.clone().unwrap_or_else(|| "mp4".into());
-                    (hit.lease.path().to_path_buf(), ext)
-                }
-                CacheLookup::Changed(err) => return Err(err),
-                CacheLookup::Miss => {
-                    let (dl_path, fmt_id, ext) = download_source(
-                        ctx,
-                        &params.tools,
-                        &params.paths,
-                        &source_url,
-                        Pick::Copy(Quality::Original),
-                        DownloadRange::Whole,
-                        params.source.raw_lookup_json.as_deref(),
-                    )?;
-                    let _ = cache.put(
-                        CacheKind::Sources,
-                        source_key.clone(),
-                        Some(fmt_id),
-                        Some(ext.clone()),
-                        &dl_path,
-                        now_utc_secs(),
-                    );
-                    if let CacheLookup::Hit(hit) =
-                        cache.lookup(CacheKind::Sources, &source_key, now_utc_secs())
-                    {
-                        (hit.lease.path().to_path_buf(), ext)
-                    } else {
-                        (dl_path, ext)
+            let (source_path, ext, _raw_lease) =
+                match cache.lookup(CacheKind::Sources, &source_key, now) {
+                    CacheLookup::Hit(hit) => {
+                        let ext = hit.meta.ext.clone().unwrap_or_else(|| "mp4".into());
+                        (hit.lease.path().to_path_buf(), ext, Some(hit.lease))
                     }
-                }
-            };
+                    CacheLookup::Changed(err) => return Err(err),
+                    CacheLookup::Miss => {
+                        let (dl_path, fmt_id, ext) = download_source(
+                            ctx,
+                            &params.tools,
+                            &params.paths,
+                            &source_url,
+                            Pick::Copy(Quality::Original),
+                            DownloadRange::Whole,
+                            params.source.raw_lookup_json.as_deref(),
+                        )?;
+                        let _ = cache.put(
+                            CacheKind::Sources,
+                            source_key.clone(),
+                            Some(fmt_id),
+                            Some(ext.clone()),
+                            &dl_path,
+                            now_utc_secs(),
+                        );
+                        if let CacheLookup::Hit(hit) =
+                            cache.lookup(CacheKind::Sources, &source_key, now_utc_secs())
+                        {
+                            (hit.lease.path().to_path_buf(), ext, Some(hit.lease))
+                        } else {
+                            (dl_path, ext, None)
+                        }
+                    }
+                };
             drop(_net);
 
             prepare_playable_file(ctx, cache, &source_path, &ext, params, None, 0, &private)
@@ -491,58 +524,53 @@ pub fn run_prepare_preview(
                     retryable: false,
                     detail_redacted: "invalid preview window".into(),
                 })?;
-            let proxy_key = CacheKey {
+            let raw_key = CacheKey {
                 platform: params.source.platform,
                 media_id: params.source.media_id.clone(),
-                format_key: if params.force_proxy {
-                    "preview:480:proxy".into()
-                } else {
-                    quality_format_key(Pick::Preview)
-                },
+                format_key: quality_format_key(Pick::Preview),
                 range_ms: Some(window),
             };
-            if let CacheLookup::Hit(hit) = cache.lookup(CacheKind::Proxies, &proxy_key, now) {
-                let path = hit.lease.path().to_path_buf();
-                let ext = hit.meta.ext.as_deref().unwrap_or("mp4");
-                let info = probe_media_info(
-                    &params.tools.ffprobe,
-                    &path,
-                    ctx.workspace_dir(),
-                    ctx.cancel_token(),
-                )?;
-                let origin_ms = info
-                    .start_us
-                    .map(|us| u64::try_from(us.max(0)).unwrap_or(0) / 1000)
-                    .unwrap_or(window.0);
-                return Ok(PreparedPreview {
-                    file_path: path,
-                    mime: preview_mime_for_ext(ext).unwrap_or("video/mp4"),
-                    ready_path: if params.force_proxy {
-                        PreviewReadyPath::Proxy
-                    } else {
-                        PreviewReadyPath::Native
-                    },
-                    media_origin_ms: origin_ms,
-                    window: Some(window),
-                });
-            }
+            let (raw_path, ext, _raw_lease) = match cache.lookup(CacheKind::Proxies, &raw_key, now)
+            {
+                CacheLookup::Hit(hit) => {
+                    let ext = hit.meta.ext.clone().unwrap_or_else(|| "mp4".into());
+                    (hit.lease.path().to_path_buf(), ext, Some(hit.lease))
+                }
+                CacheLookup::Changed(err) => return Err(err),
+                CacheLookup::Miss => {
+                    ctx.set_stage(JobState::Fetching)?;
+                    let _net = ctx.acquire_slot(SlotKind::Download)?;
+                    let (dl_path, fmt_id, ext) = download_source(
+                        ctx,
+                        &params.tools,
+                        &params.paths,
+                        &source_url,
+                        Pick::Preview,
+                        DownloadRange::Section(window.0, window.1),
+                        params.source.raw_lookup_json.as_deref(),
+                    )?;
+                    drop(_net);
 
-            ctx.set_stage(JobState::Fetching)?;
-            let _net = ctx.acquire_slot(SlotKind::Download)?;
-            let (dl_path, fmt_id, ext) = download_source(
-                ctx,
-                &params.tools,
-                &params.paths,
-                &source_url,
-                Pick::Preview,
-                DownloadRange::Section(window.0, window.1),
-                params.source.raw_lookup_json.as_deref(),
-            )?;
-            drop(_net);
+                    let _ = cache.put(
+                        CacheKind::Proxies,
+                        raw_key.clone(),
+                        Some(fmt_id),
+                        Some(ext.clone()),
+                        &dl_path,
+                        now_utc_secs(),
+                    );
+                    match cache.lookup(CacheKind::Proxies, &raw_key, now_utc_secs()) {
+                        CacheLookup::Hit(hit) => {
+                            (hit.lease.path().to_path_buf(), ext, Some(hit.lease))
+                        }
+                        _ => (dl_path, ext, None),
+                    }
+                }
+            };
 
             let info = probe_media_info(
                 &params.tools.ffprobe,
-                &dl_path,
+                &raw_path,
                 ctx.workspace_dir(),
                 ctx.cancel_token(),
             )?;
@@ -551,23 +579,10 @@ pub fn run_prepare_preview(
                 .map(|us| u64::try_from(us.max(0)).unwrap_or(0) / 1000)
                 .unwrap_or(window.0);
 
-            let _ = cache.put(
-                CacheKind::Proxies,
-                proxy_key.clone(),
-                Some(fmt_id),
-                Some(ext.clone()),
-                &dl_path,
-                now_utc_secs(),
-            );
-            let cached_path = match cache.lookup(CacheKind::Proxies, &proxy_key, now_utc_secs()) {
-                CacheLookup::Hit(hit) => hit.lease.path().to_path_buf(),
-                _ => dl_path,
-            };
-
             prepare_playable_file(
                 ctx,
                 cache,
-                &cached_path,
+                &raw_path,
                 &ext,
                 params,
                 Some(window),
@@ -871,39 +886,33 @@ fn download_source(
         .as_ref()
         .map(|(kind, path)| (*kind, path.as_path()));
     let ffmpeg_dir = tools.ffmpeg.parent();
-    let ws_dir = ctx.workspace_dir().to_path_buf();
-    let ytdlp = YtDlp {
-        js_runtime: js_ref,
-        allow_remote_components: tools.allow_remote_components,
-        ffmpeg_dir,
-        cache_dir: &ytdlp_cache,
-        job_dir: &ws_dir,
-        paced: false,
-    };
-
-    let lookup_file = if let Some(raw) = raw_lookup_json {
-        let p = ctx.workspace_dir().join("lookup.info.json");
-        if fs::write(&p, raw).is_ok() {
-            Some(p)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
 
     for attempt in 0..2 {
-        let use_lookup = if attempt == 0 {
-            lookup_file.as_deref()
+        let dl_dir = allocate_download_dir(ctx.workspace_dir())?;
+        let ytdlp = YtDlp {
+            js_runtime: js_ref,
+            allow_remote_components: tools.allow_remote_components,
+            ffmpeg_dir,
+            cache_dir: &ytdlp_cache,
+            job_dir: &dl_dir,
+            paced: false,
+        };
+        let lookup_file = if attempt == 0 {
+            raw_lookup_json.and_then(|raw| {
+                let p = dl_dir.join("lookup.info.json");
+                fs::write(&p, raw).ok().map(|()| p)
+            })
         } else {
             None
         };
         let fetch = match range {
-            DownloadRange::Whole => Fetch::Whole { lookup: use_lookup },
+            DownloadRange::Whole => Fetch::Whole {
+                lookup: lookup_file.as_deref(),
+            },
             DownloadRange::Section(from_ms, to_ms) => Fetch::Section {
                 from_ms,
                 to_ms,
-                lookup: use_lookup,
+                lookup: lookup_file.as_deref(),
             },
             DownloadRange::WithCookies(cookie) => Fetch::WithCookies(cookie),
         };
@@ -943,6 +952,7 @@ fn download_source(
 
         if !res.status.success() {
             if attempt == 0 && is_address_refused(&res.log) {
+                let _ = fs::remove_dir_all(&dl_dir);
                 continue;
             }
             return Err(ytdlp_error(&res.log, &private));
@@ -957,7 +967,7 @@ fn download_source(
                 retryable: true,
                 detail_redacted: "download ended without A2CF completion marker".into(),
             })?;
-        let candidate = ctx.workspace_dir().join(format!("source.{}", marker.1));
+        let candidate = dl_dir.join(format!("source.{}", marker.1));
         if !candidate.is_file() {
             return Err(AppError {
                 code: ErrorCode::ToolOutputInvalid,
@@ -1292,5 +1302,186 @@ mod tests {
             DurationPrecision::Exact,
         );
         assert_eq!(exact_err.unwrap_err().code, ErrorCode::OutputVerifyFailed);
+    }
+
+    #[test]
+    fn allocate_download_dir_isolates_multiple_clip_downloads() {
+        let root =
+            std::env::temp_dir().join(format!("ask2clip_dl_iso_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let next_seq = DOWNLOAD_DIR_SEQ.load(Ordering::Relaxed);
+        let occupied = root.join(format!("dl_{next_seq:04}"));
+        fs::create_dir(&occupied).unwrap();
+
+        let d1 = allocate_download_dir(&root).unwrap();
+        let d2 = allocate_download_dir(&root).unwrap();
+        assert_ne!(d1, occupied);
+        assert_ne!(d1, d2);
+
+        let f1 = d1.join("source.mp4");
+        let f2 = d2.join("source.mp4");
+        fs::write(&f1, b"clip-one").unwrap();
+        fs::write(&f2, b"clip-two").unwrap();
+        assert_eq!(fs::read(&f1).unwrap(), b"clip-one");
+        assert_eq!(fs::read(&f2).unwrap(), b"clip-two");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cached_l_tier_download_applies_playback_preparation_for_force_proxy() {
+        use crate::dto::JobKind;
+        use crate::jobs::{JobEngine, JobRequest, JobSnapshot, JobSnapshotItem, is_terminal};
+        use crate::storage::log::{LogRing, RedactionConfig};
+        use std::process::Command;
+
+        fn find_tool(name: &str) -> PathBuf {
+            let paths = std::env::var_os("PATH").unwrap();
+            std::env::split_paths(&paths)
+                .map(|dir| {
+                    dir.join(name)
+                        .with_extension(std::env::consts::EXE_EXTENSION)
+                })
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| panic!("{name} not found on PATH"))
+        }
+
+        let ffmpeg = find_tool("ffmpeg");
+        let ffprobe = find_tool("ffprobe");
+
+        let root = std::env::temp_dir().join(format!(
+            "ask2clip_l_cache_proxy_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let paths = StoragePaths::under_root(&root);
+        let cache = CacheStore::new(paths.clone());
+        let engine = JobEngine::new(paths.clone(), LogRing::new(RedactionConfig::default()));
+
+        let raw_mkv = root.join("raw_sample.mkv");
+        fs::create_dir_all(&root).unwrap();
+        let status = Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=320x180:d=0.4:r=25",
+                "-c:v",
+                "mpeg4",
+                raw_mkv.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let window = (0, 60_000);
+        let raw_key = CacheKey {
+            platform: Platform::Youtube,
+            media_id: "dQw4w9WgXcQ".into(),
+            format_key: quality_format_key(Pick::Preview),
+            range_ms: Some(window),
+        };
+        cache
+            .put(
+                CacheKind::Proxies,
+                raw_key.clone(),
+                Some("fmt1".into()),
+                Some("mkv".into()),
+                &raw_mkv,
+                now_utc_secs(),
+            )
+            .unwrap();
+        let cached_raw_path = match cache.lookup(CacheKind::Proxies, &raw_key, now_utc_secs()) {
+            CacheLookup::Hit(hit) => hit.lease.path().to_path_buf(),
+            _ => panic!("expected raw cache hit"),
+        };
+
+        let params = PreviewParams {
+            source: SourceDescriptor {
+                source_key: "youtube:dQw4w9WgXcQ".into(),
+                platform: Platform::Youtube,
+                media_id: "dQw4w9WgXcQ".into(),
+                canonical_url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ".into(),
+                title: "Test".into(),
+                duration_ms: 120_000,
+                duration_precision: DurationPrecision::Exact,
+                preview_tier: PreviewTier::L,
+                login_required: false,
+                raw_lookup_json: None,
+            },
+            window: Some(window),
+            force_proxy: true,
+            codec_support: CodecSupport::default(),
+            tools: ToolRuntime {
+                yt_dlp: PathBuf::from("yt-dlp-unused"),
+                ffmpeg: ffmpeg.clone(),
+                ffprobe: ffprobe.clone(),
+                js_runtime: None,
+                allow_remote_components: false,
+                preferred_encoder: Some(Encoder::Libx264),
+                hdr_available: false,
+            },
+            paths: paths.clone(),
+        };
+
+        let request = JobRequest {
+            idempotency_key: None,
+            parent_job_id: None,
+            snapshot: JobSnapshot {
+                kind: JobKind::Preview,
+                edl_rev: None,
+                items: vec![JobSnapshotItem {
+                    index: 0,
+                    clip_id: None,
+                    source_key: Some(params.source.source_key.clone()),
+                    output_dir: paths.proxies_cache_dir(),
+                    output_name: "preview.mp4".into(),
+                    estimated_bytes: None,
+                    payload: "{}".into(),
+                }],
+            },
+            available_space_override: Some(1024 * 1024 * 1024),
+        };
+        let (job_id, _) = engine.register(&request).unwrap();
+        let result_holder: Arc<Mutex<Option<PreparedPreview>>> = Arc::new(Mutex::new(None));
+        let holder_clone = Arc::clone(&result_holder);
+        let summary = engine.execute_registered(&job_id, None, |ctx, _| {
+            let prepared = run_prepare_preview(ctx, &cache, &params)?;
+            *holder_clone.lock().unwrap() = Some(prepared);
+            Ok(ItemOutcome {
+                output_name: None,
+                actual_in_ms: None,
+                actual_out_ms: None,
+                qc: None,
+            })
+        });
+        assert_eq!(summary.state, JobState::Completed);
+        let active = engine
+            .list()
+            .iter()
+            .filter(|job| !is_terminal(job.state))
+            .count();
+        assert_eq!(active, 0);
+
+        let prepared = result_holder.lock().unwrap().take().unwrap();
+        assert_eq!(prepared.ready_path, PreviewReadyPath::Proxy);
+        assert_eq!(prepared.mime, "video/mp4");
+        assert_ne!(prepared.file_path, cached_raw_path);
+
+        let info = probe_media_info(
+            &ffprobe,
+            &prepared.file_path,
+            &root,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        assert_eq!(info.video[0].codec, "h264");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

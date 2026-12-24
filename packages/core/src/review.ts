@@ -2,7 +2,13 @@ import type { Chapter, Cue, HeatmapPoint, Platform, SourceInfo } from './generat
 
 export const MIN_CLIP_MS = 500;
 export const MAX_BOARD_CLIP_MS = 30 * 60 * 1000;
+export const L_PREVIEW_WINDOW_MS = 60_000;
 export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+
+export interface PreviewWindow {
+  in_ms: number;
+  out_ms: number;
+}
 
 export type PlaybackRate = (typeof PLAYBACK_RATES)[number];
 
@@ -214,4 +220,35 @@ export function nextHeatmapPeak(
     if (peak && peak.start_ms < currentMs) return peak;
   }
   return peaks[peaks.length - 1] ?? null;
+}
+
+export function previewWindowForTarget(
+  targetMs: number,
+  durationMs: number,
+  windowMs: number = L_PREVIEW_WINDOW_MS,
+): PreviewWindow | null {
+  if (!Number.isFinite(targetMs) || !Number.isFinite(durationMs) || durationMs <= 0) {
+    return null;
+  }
+  const total = Math.floor(durationMs);
+  const clamped = Math.max(0, Math.min(total, Math.floor(targetMs)));
+  const span = Math.max(1, Math.min(total, Math.floor(windowMs)));
+  const maxStart = Math.max(0, total - span);
+  const inMs = Math.min(clamped, maxStart);
+  const outMs = Math.min(total, inMs + span);
+  if (outMs <= inMs) return null;
+  return { in_ms: inMs, out_ms: outMs };
+}
+
+export function isTargetInPreviewWindow(
+  targetMs: number,
+  window: PreviewWindow | null,
+  durationMs?: number,
+): boolean {
+  if (!window || !Number.isFinite(targetMs)) return false;
+  if (targetMs < window.in_ms) return false;
+  if (durationMs !== undefined && window.out_ms >= Math.floor(durationMs)) {
+    return targetMs <= window.out_ms;
+  }
+  return targetMs < window.out_ms;
 }
