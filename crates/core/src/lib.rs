@@ -5,6 +5,7 @@ pub mod dto;
 pub mod edl;
 pub mod engine;
 pub mod geometry;
+pub mod process;
 pub mod schema;
 pub mod source;
 pub mod time;

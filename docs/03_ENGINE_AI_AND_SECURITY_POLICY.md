@@ -91,10 +91,10 @@
 
 ### 3.1 공통 불변식
 
-1. **인자 배열로만 실행**: `Command::new(<절대 경로>).args([...])`. `cmd /c`, `sh -c`, 문자열 연결로 만든 명령은 저장소 전체에서 금지하고 CI 검사로 막는다.
+1. **인자 배열로만 실행**: `Command::new(<절대 경로>).args([...])`. `cmd /c`, `sh -c`, 문자열 연결로 만든 명령은 저장소 전체에서 금지하고 CI 검사로 막는다. 상대 경로와, Windows에서 `.exe`가 아닌 파일은 실행 직전에도 거부한다(Rust 표준 라이브러리는 `.cmd`·`.bat`를 `cmd.exe`로 실행한다).
 2. **값은 Rust가 만든다**: URL은 문서 02 §3.2 규칙을 통과한 표준 URL만, 시간은 정수 ms에서 변환한 문자열만, 형식 선택자·필터 그래프는 열거형과 정수로만 조립한다. AI·사용자 텍스트를 옵션 값에 그대로 넣지 않는다(검색어 예외는 §5.3).
 3. **URL은 옵션으로 해석될 수 없다**: `https://`로 시작하는 URL만 허용하므로 `-`로 시작하는 값이 위치 인자로 들어가지 않는다. URL 바로 앞에는 옵션 종료 구분자(`--`)도 넣는다.
-4. **환경 변수 허용 목록**: 실행에 필요한 최소 변수(Windows `SYSTEMROOT`, macOS `HOME`, 로캘, 사용자 프록시 변수, `NO_COLOR=1`, Windows 비ASCII 출력 깨짐 방지용 `PYTHONUTF8=1`·`PYTHONIOENCODING=utf-8`)만 넘긴다. 임시 폴더 변수(`TEMP`·`TMP`·`TMPDIR`)와 Deno 캐시 변수(`DENO_DIR`)는 Job 임시 폴더 안으로 바꿔 넘겨, 도구가 만든 임시 파일도 롤백 때 함께 지운다. 단일 실행 파일형 `yt-dlp`는 강제 종료되면 압축 해제 폴더(`_MEI…`)를 남기고, `DENO_DIR`이 없으면 Deno가 사용자 프로필에 캐시를 쓴다(문서 04 §6.3). API 키·토큰 변수는 외부 도구 프로세스에 절대 넘기지 않는다.
+4. **환경 변수 허용 목록**: 실행에 필요한 최소 변수(Windows `SYSTEMROOT`, macOS `HOME`과 로캘 `LANG`·`LC_*`, 사용자 프록시 변수 `HTTP_PROXY`·`HTTPS_PROXY`·`ALL_PROXY`·`NO_PROXY`(대소문자 무시), `NO_COLOR=1`, Windows 비ASCII 출력 깨짐 방지용 `PYTHONUTF8=1`·`PYTHONIOENCODING=utf-8`)만 넘긴다. 임시 폴더 변수(`TEMP`·`TMP`·`TMPDIR`)와 Deno 캐시 변수(`DENO_DIR`)는 Job 임시 폴더 안의 `temp/`와 `temp/deno/`로 바꿔 넘겨, 도구가 만든 임시 파일도 롤백 때 함께 지운다. 단일 실행 파일형 `yt-dlp`는 강제 종료되면 압축 해제 폴더(`_MEI…`)를 남기고, `DENO_DIR`이 없으면 Deno가 사용자 프로필에 캐시를 쓴다(문서 04 §6.3). API 키·토큰 변수는 외부 도구 프로세스에 절대 넘기지 않는다.
 5. **작업 폴더 = Job 임시 폴더**, 표준 입력은 닫는다(`ffmpeg`는 `-nostdin`).
 6. **프로세스 트리 소유**: 문서 02 §2.4의 Job Object / 프로세스 그룹 규칙을 따른다.
 

@@ -201,11 +201,12 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
 
 ### 2.4 자식 프로세스 트리 소유
 
-- **Windows**: 프로세스를 일시 정지 상태로 만든 뒤 `Job Object`(`KILL_ON_JOB_CLOSE`, `BREAKAWAY_OK` 미설정으로 자식 이탈 차단)에 넣고 재개한다. `yt-dlp`가 띄우는 FFmpeg·JS 런타임까지 같은 Job에 묶인다. 핸들 상속은 표준 입출력에 필요한 것만 허용한다.
+- **Windows**: 프로세스를 일시 정지 상태로 만든 뒤 `Job Object`(`KILL_ON_JOB_CLOSE`, `BREAKAWAY_OK` 미설정으로 자식 이탈 차단)에 넣고 재개한다. `yt-dlp`가 띄우는 FFmpeg·JS 런타임까지 같은 Job에 묶인다. 핸들 상속은 표준 입출력에 필요한 것만 허용한다. Rust 표준 라이브러리로 연 핸들과 Job Object 핸들은 상속되지 않는다. 다른 라이브러리가 상속 가능으로 연 핸들은 막지 못한다(핸들 목록을 지정하는 기능이 Rust 안정판에 아직 없다). 취소하면 유예 없이 Job 전체를 끝낸다.
 - **macOS**: 새 프로세스 그룹으로 실행한다. 취소 시 `SIGTERM`(그룹) → 2초 유예 → `SIGKILL`(그룹) → 회수 확인 순서로 처리한다.
 - **앱이 비정상 종료된 경우**: Windows는 Job Object 핸들이 닫히면서 자식이 함께 끝난다. macOS에는 같은 기능이 없어 자식이 남을 수 있다. Job 저널(§2.3)에 프로세스 그룹 ID·시작 시각·실행 파일 경로를 기록해 두고, 다음 시작 때 세 값이 모두 일치하는 프로세스만 종료한다. 하나라도 다르면 종료하지 않고 기록만 한다.
 - Windows에서는 콘솔 창이 뜨지 않게 `CREATE_NO_WINDOW`로 실행한다.
-- 종료 확인 실패는 `PROCESS_KILL_FAILED`로 독립 보고한다.
+- 도구가 스스로 끝나도 그 자식이 남아 있으면 같은 방법으로 끝낸다. 제한 시간을 넘으면 `REQUEST_TIMED_OUT`, 취소하면 `REQUEST_CANCELLED`로 실패하며, Job에서는 이를 `JOB_CANCELLED`로 바꾼다.
+- 종료 확인은 강제 종료 뒤 5초(초기값)까지 기다린다. Windows는 Job Object의 활성 프로세스가 0개, macOS는 프로세스 그룹이 없어진 것을 기준으로 한다. 확인하지 못하면 `PROCESS_KILL_FAILED`로 독립 보고한다. 그룹을 벗어난 macOS 자식이 출력 파이프를 계속 잡고 있을 때도 같다. 그룹을 벗어나면서 출력까지 닫은 자식은 알아낼 수 없다.
 - **출력 읽기는 용도별로 나눈다.**
   - 진행률·로그: 256 KiB 링 버퍼. 넘치면 오래된 줄을 버린다.
   - 결과 데이터(`yt-dlp -J`, `ffprobe` 출력): 표준 출력을 별도로 끝까지 읽되 상한(초기값 32 MiB)을 둔다. 넘거나 JSON이 완결되지 않으면 잘라 쓰지 않고 `TOOL_OUTPUT_INVALID`로 실패한다.

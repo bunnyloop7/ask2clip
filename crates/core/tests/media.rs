@@ -1,9 +1,10 @@
 //! Runs the generated arguments with the real FFmpeg and checks the results as docs/02 §6.3 asks.
 //! The videos come from `npm run media:gen`. Without them or without FFmpeg the tests fail.
 
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 
 use ask2clip_core::dto::ErrorCode;
 use ask2clip_core::edl::Fit;
@@ -13,19 +14,32 @@ use ask2clip_core::engine::ffmpeg::{self, Canvas, ClipLength, Color, Encoder, So
 use ask2clip_core::engine::ffprobe::{self, MediaInfo, StreamKind, VideoStream};
 use ask2clip_core::engine::progress::{EncodeProgress, Encoded};
 use ask2clip_core::geometry::display_ratio;
+use ask2clip_core::process::{CancelToken, Finished, Running};
 use ask2clip_core::time::{FrameRate, PreciseCut, precise_cut};
 
 const X264: Encoder = Encoder::Libx264;
 const SECOND: i64 = 1_000_000;
 
-fn start(tool: &str, args: Args) -> Output {
-    let output = Command::new(tool).args(args).output();
-    output.unwrap_or_else(|error| panic!("{tool}: {error}"))
+fn find(tool: &str) -> PathBuf {
+    let folders = env::var_os("PATH").unwrap();
+    let mut files = env::split_paths(&folders).map(|folder| folder.join(tool));
+    let file = files.find_map(|file| {
+        let file = file.with_extension(env::consts::EXE_EXTENSION);
+        file.is_file().then_some(file)
+    });
+    file.unwrap_or_else(|| panic!("{tool} is not installed"))
+}
+
+fn start(tool: &str, args: Args) -> Finished {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let running = Running::start(&find(tool), args, folder).unwrap();
+    let finished = running.wait_for_output(&CancelToken::default(), None);
+    finished.unwrap()
 }
 
 fn run(tool: &str, args: Args) -> Vec<u8> {
     let output = start(tool, args.clone());
-    let errors = String::from_utf8_lossy(&output.stderr);
+    let errors = &output.log;
     assert!(output.status.success(), "{args:?}\n{errors}");
     assert_eq!(errors, "", "{args:?}");
     output.stdout
@@ -510,7 +524,7 @@ fn failures_are_noticed() {
     let fail = |args, stage| {
         let output = start("ffmpeg", args);
         assert!(!output.status.success());
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let stderr = output.log;
         ffmpeg_error(&stderr, stage, &Private::default()).code
     };
 
@@ -540,7 +554,7 @@ fn other_encoders() {
         let args = ffmpeg::precise_cut(&source.source(), &cut, encoder, &output);
         let result = start("ffmpeg", args);
         if !result.status.success() {
-            let errors = String::from_utf8_lossy(&result.stderr);
+            let errors = result.log;
             println!("{name}: {}", errors.lines().next().unwrap_or(""));
             continue;
         }
