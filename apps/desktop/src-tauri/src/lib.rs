@@ -1,10 +1,12 @@
 pub mod app;
+pub mod detect;
 pub mod ipc;
 
 use std::path::PathBuf;
 
 use tauri::{Emitter, Manager, WindowEvent};
 
+use crate::app::shortcut::register_startup_shortcut;
 use crate::app::{AppState, SecondInstanceAction, parse_second_instance_args, setup_tray};
 
 pub fn run() {
@@ -41,6 +43,7 @@ pub fn run() {
             Some(vec!["--hidden"]),
         ))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let config_dir = app
@@ -50,9 +53,11 @@ pub fn run() {
             let settings_path = config_dir.join("settings.json");
             let state = AppState::load(settings_path);
             let show_onboarding = !state.onboarding_done();
+            let startup_shortcut = state.shortcut_global();
             app.manage(state);
 
             setup_tray(app.handle())?;
+            register_startup_shortcut(app.handle(), &startup_shortcut);
 
             let hidden_start = std::env::args().any(|arg| arg == "--hidden");
             if show_onboarding

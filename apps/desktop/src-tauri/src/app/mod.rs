@@ -1,3 +1,6 @@
+pub mod placement;
+pub mod shortcut;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -98,6 +101,35 @@ impl AppState {
 
     pub fn active_jobs(&self) -> u32 {
         self.lock().active_jobs
+    }
+
+    pub fn shortcut_global(&self) -> String {
+        self.lock().settings.shortcut_global.clone()
+    }
+
+    pub fn address_bar_enabled(&self) -> bool {
+        self.lock().settings.detect.address_bar
+    }
+
+    pub fn set_shortcut_registered(&self, registered: bool) {
+        self.lock().shortcut_registered = registered;
+    }
+
+    pub fn set_shortcut_global(&self, accelerator: String) -> Result<Bootstrap, AppError> {
+        let mut inner = self.lock();
+        if inner.settings_unreadable {
+            return Err(AppError {
+                code: ErrorCode::SettingsUnreadable,
+                retryable: false,
+                detail_redacted: "settings file could not be read; reset required".into(),
+            });
+        }
+        let mut next = inner.settings.clone();
+        next.shortcut_global = accelerator;
+        inner.store.save(&next)?;
+        inner.settings = next;
+        inner.shortcut_registered = true;
+        Ok(bootstrap_from(&inner.settings, inner.shortcut_registered))
     }
 
     pub fn next_show_id(&self) -> String {

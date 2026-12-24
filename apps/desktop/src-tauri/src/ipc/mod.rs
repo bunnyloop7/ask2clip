@@ -5,7 +5,9 @@ use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 
+use crate::app::shortcut::rebind_shortcut;
 use crate::app::{AppState, SettingsPatch, WorkbenchRoute, link_url, show_workbench};
+use crate::detect::{self, DetectResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowScope {
@@ -270,6 +272,30 @@ pub fn quick_prefs_update(
     Ok(())
 }
 
+#[tauri::command]
+pub fn detect_source_url(
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+) -> Result<DetectResult, AppError> {
+    check_window_allowed(window.label(), WindowScope::QuickOnly)?;
+    Ok(detect::detect_source_url(state.address_bar_enabled()))
+}
+
+#[tauri::command]
+pub fn shortcut_set(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    accelerator: String,
+) -> Result<Bootstrap, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let previous = state.shortcut_global();
+    rebind_shortcut(&app, &previous, &accelerator)?;
+    let boot = state.set_shortcut_global(accelerator)?;
+    let _ = app.emit("settings://changed", &boot);
+    Ok(boot)
+}
+
 macro_rules! stub_command {
     ($name:ident, $scope:expr) => {
         #[tauri::command]
@@ -279,7 +305,6 @@ macro_rules! stub_command {
     };
 }
 
-stub_command!(detect_source_url, WindowScope::QuickOnly);
 stub_command!(codec_probe_report, WindowScope::Common);
 stub_command!(probe_source, WindowScope::Common);
 stub_command!(fetch_storyboard, WindowScope::WorkbenchOnly);
@@ -324,7 +349,6 @@ stub_command!(secrets_set_key, WindowScope::WorkbenchOnly);
 stub_command!(secrets_clear_key, WindowScope::WorkbenchOnly);
 stub_command!(cookies_set_file, WindowScope::WorkbenchOnly);
 stub_command!(cookies_clear, WindowScope::WorkbenchOnly);
-stub_command!(shortcut_set, WindowScope::WorkbenchOnly);
 
 pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![

@@ -1,12 +1,279 @@
 //! Video addresses.
 
 use serde_json::Value;
+use url::Url;
 
-use crate::dto::{Cue, HeatmapPoint, Platform};
+use crate::dto::{AppError, Cue, ErrorCode, HeatmapPoint, Platform};
 
 pub const MAX_HEATMAP_POINTS: usize = 200;
+pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024;
 const HEATMAP_EOF_TOLERANCE_MS: u64 = 1000;
 const ROLLING_CUE_GAP_MS: u64 = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UrlInputOrigin {
+    Clipboard,
+    AddressBar,
+    Manual,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedUrl {
+    pub platform: Platform,
+    pub media_id: Option<String>,
+    pub canonical_url: String,
+    pub start_hint_ms: Option<u64>,
+    pub needs_short_resolve: bool,
+}
+
+const SCHEME_OPTIONAL_HOSTS: &[&str] = &[
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+    "youtu.be",
+    "tiktok.com",
+    "www.tiktok.com",
+    "m.tiktok.com",
+    "vm.tiktok.com",
+    "vt.tiktok.com",
+    "x.com",
+    "www.x.com",
+    "mobile.x.com",
+    "twitter.com",
+    "www.twitter.com",
+    "mobile.twitter.com",
+];
+
+pub fn normalize_url(raw: &str, origin: UrlInputOrigin) -> Result<NormalizedUrl, AppError> {
+    if origin == UrlInputOrigin::Clipboard && raw.len() > MAX_CLIPBOARD_BYTES {
+        return Err(url_unsupported("clipboard text exceeds 8 KiB limit"));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(url_unsupported("input must be a single URL without spaces"));
+    }
+
+    let candidate = if trimmed.contains("://") {
+        let lower_prefix = trimmed.get(..8).unwrap_or("").to_ascii_lowercase();
+        if !lower_prefix.starts_with("https://") {
+            return Err(url_unsupported("only https URLs are supported"));
+        }
+        trimmed.to_owned()
+    } else if origin == UrlInputOrigin::Clipboard {
+        return Err(url_unsupported("clipboard URL must include https://"));
+    } else {
+        let host_part = trimmed
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !SCHEME_OPTIONAL_HOSTS.contains(&host_part.as_str()) {
+            return Err(url_unsupported("unsupported host"));
+        }
+        format!("https://{trimmed}")
+    };
+
+    let parsed = Url::parse(&candidate).map_err(|_| url_unsupported("invalid URL syntax"))?;
+    if parsed.scheme() != "https"
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.port().is_some()
+    {
+        return Err(url_unsupported(
+            "URL must be plain https without credentials or port",
+        ));
+    }
+
+    let Some(host_raw) = parsed.host_str() else {
+        return Err(url_unsupported("URL missing host"));
+    };
+    let host = host_raw.to_ascii_lowercase();
+    let segments: Vec<&str> = parsed
+        .path_segments()
+        .map(|s| s.filter(|seg| !seg.is_empty()).collect())
+        .unwrap_or_default();
+
+    if matches!(
+        host.as_str(),
+        "threads.net" | "www.threads.net" | "threads.com" | "www.threads.com"
+    ) {
+        return Err(url_unsupported("Threads is not supported yet"));
+    }
+
+    match host.as_str() {
+        "youtu.be" => {
+            if segments.len() != 1 || !is_youtube_id(segments[0]) {
+                return Err(url_unsupported("invalid YouTube short URL"));
+            }
+            let id = segments[0];
+            Ok(NormalizedUrl {
+                platform: Platform::Youtube,
+                media_id: Some(id.to_owned()),
+                canonical_url: format!("https://www.youtube.com/watch?v={id}"),
+                start_hint_ms: extract_youtube_time(&parsed),
+                needs_short_resolve: false,
+            })
+        }
+        "youtube.com" | "www.youtube.com" | "m.youtube.com" | "music.youtube.com" => {
+            let id = match segments.as_slice() {
+                ["watch"] => parsed
+                    .query_pairs()
+                    .find_map(|(k, v)| (k == "v").then(|| v.into_owned()))
+                    .filter(|v| is_youtube_id(v)),
+                ["shorts" | "live" | "embed", id] if is_youtube_id(id) => Some((*id).to_owned()),
+                _ => None,
+            }
+            .ok_or_else(|| url_unsupported("unsupported YouTube path"))?;
+            Ok(NormalizedUrl {
+                platform: Platform::Youtube,
+                canonical_url: format!("https://www.youtube.com/watch?v={id}"),
+                media_id: Some(id),
+                start_hint_ms: extract_youtube_time(&parsed),
+                needs_short_resolve: false,
+            })
+        }
+        "tiktok.com" | "www.tiktok.com" | "m.tiktok.com" => match segments.as_slice() {
+            [user, "video", id]
+                if user.starts_with('@')
+                    && user.len() > 1
+                    && user[1..]
+                        .bytes()
+                        .all(|b| is_word(b) || b == b'.' || b == b'-')
+                    && is_number(id) =>
+            {
+                let handle = &user[1..];
+                Ok(NormalizedUrl {
+                    platform: Platform::Tiktok,
+                    media_id: Some((*id).to_owned()),
+                    canonical_url: format!("https://www.tiktok.com/@{handle}/video/{id}"),
+                    start_hint_ms: None,
+                    needs_short_resolve: false,
+                })
+            }
+            ["t", code]
+                if matches!(host.as_str(), "www.tiktok.com" | "tiktok.com")
+                    && is_short_code(code) =>
+            {
+                Ok(NormalizedUrl {
+                    platform: Platform::Tiktok,
+                    media_id: None,
+                    canonical_url: format!("https://www.tiktok.com/t/{code}"),
+                    start_hint_ms: None,
+                    needs_short_resolve: true,
+                })
+            }
+            _ => Err(url_unsupported("unsupported TikTok path")),
+        },
+        "vm.tiktok.com" | "vt.tiktok.com" => match segments.as_slice() {
+            [code] if is_short_code(code) => Ok(NormalizedUrl {
+                platform: Platform::Tiktok,
+                media_id: None,
+                canonical_url: format!("https://{host}/{code}"),
+                start_hint_ms: None,
+                needs_short_resolve: true,
+            }),
+            _ => Err(url_unsupported("invalid TikTok short URL")),
+        },
+        "x.com" | "www.x.com" | "mobile.x.com" | "twitter.com" | "www.twitter.com"
+        | "mobile.twitter.com" => {
+            let (post_id, video_index) = match segments.as_slice() {
+                [user, "status", id] if is_x_user(user) && is_number(id) => (*id, None),
+                [user, "status", id, "video", idx]
+                    if is_x_user(user) && is_number(id) && is_number(idx) =>
+                {
+                    (*id, Some(*idx))
+                }
+                _ => return Err(url_unsupported("unsupported X status path")),
+            };
+            let (canonical_url, media_id) = match video_index {
+                Some(idx) if idx != "1" => (
+                    format!("https://x.com/i/status/{post_id}/video/{idx}"),
+                    format!("{post_id}_{idx}"),
+                ),
+                _ => (
+                    format!("https://x.com/i/status/{post_id}"),
+                    post_id.to_owned(),
+                ),
+            };
+            Ok(NormalizedUrl {
+                platform: Platform::X,
+                media_id: Some(media_id),
+                canonical_url,
+                start_hint_ms: None,
+                needs_short_resolve: false,
+            })
+        }
+        _ => Err(url_unsupported("unsupported host")),
+    }
+}
+
+pub fn parse_time_param(raw: &str) -> Option<u64> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        return text.parse::<u64>().ok()?.checked_mul(1000);
+    }
+    let mut total_secs = 0u64;
+    let mut current = 0u64;
+    let mut has_digits = false;
+    let mut has_unit = false;
+    for byte in text.bytes() {
+        if byte.is_ascii_digit() {
+            has_digits = true;
+            current = current
+                .checked_mul(10)?
+                .checked_add(u64::from(byte - b'0'))?;
+        } else {
+            if !has_digits {
+                return None;
+            }
+            let mult = match byte.to_ascii_lowercase() {
+                b'h' => 3600u64,
+                b'm' => 60u64,
+                b's' => 1u64,
+                _ => return None,
+            };
+            total_secs = total_secs.checked_add(current.checked_mul(mult)?)?;
+            current = 0;
+            has_digits = false;
+            has_unit = true;
+        }
+    }
+    if has_digits || !has_unit {
+        return None;
+    }
+    total_secs.checked_mul(1000)
+}
+
+fn extract_youtube_time(parsed: &Url) -> Option<u64> {
+    parsed
+        .query_pairs()
+        .find_map(|(k, v)| (k == "t" || k == "start").then(|| parse_time_param(&v)))
+        .flatten()
+}
+
+fn is_youtube_id(text: &str) -> bool {
+    text.len() == 11 && text.bytes().all(|b| is_word(b) || b == b'-')
+}
+
+fn is_short_code(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 64 && text.bytes().all(|b| is_word(b) || b == b'-')
+}
+
+fn is_x_user(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 32 && text.bytes().all(is_word)
+}
+
+fn url_unsupported(detail: &str) -> AppError {
+    AppError {
+        code: ErrorCode::UrlUnsupported,
+        retryable: false,
+        detail_redacted: detail.to_owned(),
+    }
+}
 
 /// The canonical address of a video. No other kind of address reaches an external tool.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -453,6 +720,198 @@ mod tests {
                     text: "carpet".into(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn normalize_url_covers_clipboard_address_bar_and_rejection_cases() {
+        let valid_clipboard = [
+            (
+                "https://www.youtube.com/watch?v=EXAMPLE0001&list=PL123&si=track&t=1h2m3s",
+                Platform::Youtube,
+                Some("EXAMPLE0001"),
+                "https://www.youtube.com/watch?v=EXAMPLE0001",
+                Some(3_723_000),
+                false,
+            ),
+            (
+                "https://m.youtube.com/watch?v=EXAMPLE0001&t=90s",
+                Platform::Youtube,
+                Some("EXAMPLE0001"),
+                "https://www.youtube.com/watch?v=EXAMPLE0001",
+                Some(90_000),
+                false,
+            ),
+            (
+                "https://music.youtube.com/watch?v=EXAMPLE0001&start=45",
+                Platform::Youtube,
+                Some("EXAMPLE0001"),
+                "https://www.youtube.com/watch?v=EXAMPLE0001",
+                Some(45_000),
+                false,
+            ),
+            (
+                "https://youtube.com/shorts/EXAMPLE0001?feature=share",
+                Platform::Youtube,
+                Some("EXAMPLE0001"),
+                "https://www.youtube.com/watch?v=EXAMPLE0001",
+                None,
+                false,
+            ),
+            (
+                "https://www.youtube.com/live/EXAMPLE0001?si=abc",
+                Platform::Youtube,
+                Some("EXAMPLE0001"),
+                "https://www.youtube.com/watch?v=EXAMPLE0001",
+                None,
+                false,
+            ),
+            (
+                "https://www.youtube.com/embed/EXAMPLE0001?t=12",
+                Platform::Youtube,
+                Some("EXAMPLE0001"),
+                "https://www.youtube.com/watch?v=EXAMPLE0001",
+                Some(12_000),
+                false,
+            ),
+            (
+                "https://youtu.be/EXAMPLE0001?t=90&si=xyz",
+                Platform::Youtube,
+                Some("EXAMPLE0001"),
+                "https://www.youtube.com/watch?v=EXAMPLE0001",
+                Some(90_000),
+                false,
+            ),
+            (
+                "https://www.tiktok.com/@creator.1/video/7000000000000000001?is_from_webapp=1",
+                Platform::Tiktok,
+                Some("7000000000000000001"),
+                "https://www.tiktok.com/@creator.1/video/7000000000000000001",
+                None,
+                false,
+            ),
+            (
+                "https://m.tiktok.com/@creator/video/7000000000000000001",
+                Platform::Tiktok,
+                Some("7000000000000000001"),
+                "https://www.tiktok.com/@creator/video/7000000000000000001",
+                None,
+                false,
+            ),
+            (
+                "https://vm.tiktok.com/ZM8abc123/",
+                Platform::Tiktok,
+                None,
+                "https://vm.tiktok.com/ZM8abc123",
+                None,
+                true,
+            ),
+            (
+                "https://vt.tiktok.com/ZS8xyz999/?token=abc",
+                Platform::Tiktok,
+                None,
+                "https://vt.tiktok.com/ZS8xyz999",
+                None,
+                true,
+            ),
+            (
+                "https://www.tiktok.com/t/ZT8qwert/",
+                Platform::Tiktok,
+                None,
+                "https://www.tiktok.com/t/ZT8qwert",
+                None,
+                true,
+            ),
+            (
+                "https://x.com/nasa/status/1234567890?s=20&t=secret",
+                Platform::X,
+                Some("1234567890"),
+                "https://x.com/i/status/1234567890",
+                None,
+                false,
+            ),
+            (
+                "https://twitter.com/nasa/status/1234567890/video/1",
+                Platform::X,
+                Some("1234567890"),
+                "https://x.com/i/status/1234567890",
+                None,
+                false,
+            ),
+            (
+                "https://mobile.twitter.com/i/status/1234567890/video/2?s=46",
+                Platform::X,
+                Some("1234567890_2"),
+                "https://x.com/i/status/1234567890/video/2",
+                None,
+                false,
+            ),
+        ];
+
+        for (raw, platform, media_id, canonical, start_hint, short) in valid_clipboard {
+            let out = normalize_url(raw, UrlInputOrigin::Clipboard).unwrap_or_else(|e| {
+                panic!("expected valid for {raw}: {e:?}");
+            });
+            assert_eq!(out.platform, platform, "{raw}");
+            assert_eq!(out.media_id.as_deref(), media_id, "{raw}");
+            assert_eq!(out.canonical_url, canonical, "{raw}");
+            assert_eq!(out.start_hint_ms, start_hint, "{raw}");
+            assert_eq!(out.needs_short_resolve, short, "{raw}");
+        }
+
+        let uia = normalize_url(
+            "www.youtube.com/watch?v=EXAMPLE0001",
+            UrlInputOrigin::AddressBar,
+        )
+        .expect("UIA scheme completion");
+        assert_eq!(
+            uia.canonical_url,
+            "https://www.youtube.com/watch?v=EXAMPLE0001"
+        );
+        assert!(
+            normalize_url(
+                "www.youtube.com/watch?v=EXAMPLE0001",
+                UrlInputOrigin::Clipboard
+            )
+            .is_err()
+        );
+        assert!(normalize_url("x.com/nasa/status/1234567890", UrlInputOrigin::Manual).is_ok());
+
+        let rejected = [
+            "http://www.youtube.com/watch?v=EXAMPLE0001",
+            "http://x.com/nasa/status/1234567890",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "https://evil-youtube.com/watch?v=EXAMPLE0001",
+            "https://user:pass@www.youtube.com/watch?v=EXAMPLE0001",
+            "https://www.youtube.com:8443/watch?v=EXAMPLE0001",
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://www.youtube.com/watch?v=short",
+            "check this https://youtu.be/EXAMPLE0001 out",
+            "https://youtu.be/EXAMPLE0001\nhttps://youtu.be/EXAMPLE0002",
+            "https://www.threads.net/@nasa/post/C76rBuSve9i",
+            "https://www.threads.com/@nasa/post/C76rBuSve9i",
+            "https://www.tiktok.com/@nasa",
+            "https://x.com/nasa",
+            "",
+        ];
+        for raw in rejected {
+            for origin in [
+                UrlInputOrigin::Clipboard,
+                UrlInputOrigin::AddressBar,
+                UrlInputOrigin::Manual,
+            ] {
+                let err = normalize_url(raw, origin).expect_err(raw);
+                assert_eq!(err.code, ErrorCode::UrlUnsupported, "{raw}");
+            }
+        }
+
+        let huge = format!("https://youtu.be/EXAMPLE0001?pad={}", "a".repeat(9000));
+        assert_eq!(
+            normalize_url(&huge, UrlInputOrigin::Clipboard)
+                .unwrap_err()
+                .code,
+            ErrorCode::UrlUnsupported
         );
     }
 }
