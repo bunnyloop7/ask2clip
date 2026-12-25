@@ -113,6 +113,20 @@ pub const COMMAND_SCOPES: &[(&str, WindowScope)] = &[
     ("shortcut_set", WindowScope::WorkbenchOnly),
 ];
 
+async fn run_blocking<T, F>(task: F) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|_| AppError {
+            code: ErrorCode::InternalStateError,
+            retryable: true,
+            detail_redacted: "background IPC task failed".into(),
+        })?
+}
+
 pub fn check_window_allowed(window_label: &str, scope: WindowScope) -> Result<(), AppError> {
     let allowed = match scope {
         WindowScope::Common => matches!(window_label, "quick" | "workbench"),
@@ -258,22 +272,24 @@ pub fn settings_reset(
 }
 
 #[tauri::command]
-pub fn settings_pick_output_dir(
+pub async fn settings_pick_output_dir(
     app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, AppState>,
 ) -> Result<Option<String>, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
-    let picked = app.dialog().file().blocking_pick_folder();
-    let Some(file_path) = picked else {
-        return Ok(None);
-    };
-    let path = file_path.into_path().map_err(|_| AppError {
-        code: ErrorCode::OutputWriteFailed,
-        retryable: false,
-        detail_redacted: "selected output path is not a filesystem path".into(),
-    })?;
-    state.set_output_dir(Some(path)).map(Some)
+    run_blocking(move || {
+        let picked = app.dialog().file().blocking_pick_folder();
+        let Some(file_path) = picked else {
+            return Ok(None);
+        };
+        let path = file_path.into_path().map_err(|_| AppError {
+            code: ErrorCode::OutputWriteFailed,
+            retryable: false,
+            detail_redacted: "selected output path is not a filesystem path".into(),
+        })?;
+        app.state::<AppState>().set_output_dir(Some(path)).map(Some)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -299,12 +315,16 @@ pub fn quick_prefs_update(
 }
 
 #[tauri::command]
-pub fn detect_source_url(
+pub async fn detect_source_url(
+    app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, AppState>,
 ) -> Result<DetectResult, AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
-    Ok(detect::detect_source_url(state.address_bar_enabled()))
+    run_blocking(move || {
+        let enabled = app.state::<AppState>().address_bar_enabled();
+        Ok(detect::detect_source_url(enabled))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -368,15 +388,17 @@ pub fn quick_draft_get(
 }
 
 #[tauri::command]
-pub fn doctor_scan(
+pub async fn doctor_scan(
     app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, AppState>,
 ) -> Result<Vec<ToolReport>, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
-    let reports = state.scan_tools();
-    let _ = app.emit("doctor://changed", &reports);
-    Ok(reports)
+    run_blocking(move || {
+        let reports = app.state::<AppState>().scan_tools();
+        let _ = app.emit("doctor://changed", &reports);
+        Ok(reports)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -411,14 +433,26 @@ pub fn job_reveal_output(
 }
 
 #[tauri::command]
-pub fn probe_source(
+pub async fn probe_source(
+    app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, AppState>,
     request_id: String,
     url: Option<String>,
     source_key: Option<String>,
 ) -> Result<SourceInfo, AppError> {
     check_window_allowed(window.label(), WindowScope::Common)?;
+    run_blocking(move || {
+        probe_source_blocking(&app.state::<AppState>(), request_id, url, source_key)
+    })
+    .await
+}
+
+fn probe_source_blocking(
+    state: &AppState,
+    request_id: String,
+    url: Option<String>,
+    source_key: Option<String>,
+) -> Result<SourceInfo, AppError> {
     state.require_onboarding()?;
 
     let (platform, canonical, expected_id, start_hint_ms, needs_short_resolve) =
@@ -777,42 +811,48 @@ pub fn job_cancel(
 }
 
 #[tauri::command]
-pub fn doctor_pick_tool(
+pub async fn doctor_pick_tool(
     app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, AppState>,
     tool: ToolId,
 ) -> Result<Option<ToolReport>, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
-    let picked = app.dialog().file().blocking_pick_file();
-    let Some(file_path) = picked else {
-        return Ok(None);
-    };
-    let path = file_path.into_path().map_err(|_| AppError {
-        code: ErrorCode::ToolRejectedShim,
-        retryable: false,
-        detail_redacted: "selected path is not a filesystem path".into(),
-    })?;
-    let report = state.set_pinned_tool(tool, Some(path))?;
-    if let Some(scan) = state.cached_scan() {
-        let _ = app.emit("doctor://changed", &scan.reports);
-    }
-    Ok(Some(report))
+    run_blocking(move || {
+        let picked = app.dialog().file().blocking_pick_file();
+        let Some(file_path) = picked else {
+            return Ok(None);
+        };
+        let path = file_path.into_path().map_err(|_| AppError {
+            code: ErrorCode::ToolRejectedShim,
+            retryable: false,
+            detail_redacted: "selected path is not a filesystem path".into(),
+        })?;
+        let state = app.state::<AppState>();
+        let report = state.set_pinned_tool(tool, Some(path))?;
+        if let Some(scan) = state.cached_scan() {
+            let _ = app.emit("doctor://changed", &scan.reports);
+        }
+        Ok(Some(report))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn doctor_reset_tool(
+pub async fn doctor_reset_tool(
     app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, AppState>,
     tool: ToolId,
 ) -> Result<ToolReport, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
-    let report = state.set_pinned_tool(tool, None)?;
-    if let Some(scan) = state.cached_scan() {
-        let _ = app.emit("doctor://changed", &scan.reports);
-    }
-    Ok(report)
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let report = state.set_pinned_tool(tool, None)?;
+        if let Some(scan) = state.cached_scan() {
+            let _ = app.emit("doctor://changed", &scan.reports);
+        }
+        Ok(report)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -828,13 +868,17 @@ pub fn doctor_plan(
 }
 
 #[tauri::command]
-pub fn doctor_run_plan(
+pub async fn doctor_run_plan(
     app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, AppState>,
     plan_id: String,
 ) -> Result<String, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    run_blocking(move || doctor_run_plan_blocking(app, plan_id)).await
+}
+
+fn doctor_run_plan_blocking(app: AppHandle, plan_id: String) -> Result<String, AppError> {
+    let state = app.state::<AppState>();
     let preview = state.peek_doctor_plan(&plan_id)?;
     let mut prompt = format!(
         "Run package manager command?\n\n{}",
@@ -895,11 +939,75 @@ pub fn doctor_run_plan(
                 const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
                 cmd.creation_flags(CREATE_NEW_CONSOLE);
             }
-            let status = cmd.status().map_err(|_| AppError {
+            #[cfg(not(windows))]
+            {
+                use std::process::Stdio;
+                cmd.stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            let mut child = cmd.spawn().map_err(|_| AppError {
                 code: ErrorCode::DoctorCommandFailed,
                 retryable: true,
                 detail_redacted: "failed to execute package manager".into(),
             })?;
+            let status = loop {
+                if ctx.cancel_token().is_cancelled() {
+                    if !matches!(child.try_wait(), Ok(Some(_))) {
+                        #[cfg(unix)]
+                        {
+                            unsafe extern "C" {
+                                fn kill(pid: i32, sig: i32) -> i32;
+                            }
+                            const SIGTERM: i32 = 15;
+                            const SIGKILL: i32 = 9;
+                            let pid = child.id() as i32;
+                            if pid > 0 {
+                                unsafe {
+                                    let _ = kill(-pid, SIGTERM);
+                                }
+                                let grace = std::time::Instant::now();
+                                while grace.elapsed() < Duration::from_secs(2) {
+                                    if matches!(child.try_wait(), Ok(Some(_))) {
+                                        break;
+                                    }
+                                    std::thread::sleep(Duration::from_millis(50));
+                                }
+                                if matches!(child.try_wait(), Ok(None)) {
+                                    unsafe {
+                                        let _ = kill(-pid, SIGKILL);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
+                    return Err(AppError {
+                        code: ErrorCode::JobCancelled,
+                        retryable: false,
+                        detail_redacted: "doctor command cancelled".into(),
+                    });
+                }
+                match child.try_wait() {
+                    Ok(Some(st)) => break st,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(AppError {
+                            code: ErrorCode::DoctorCommandFailed,
+                            retryable: true,
+                            detail_redacted: "failed waiting on package manager".into(),
+                        });
+                    }
+                }
+            };
             if let Some(app_state) = app.try_state::<AppState>() {
                 let reports = app_state.scan_tools();
                 let _ = app.emit("doctor://changed", &reports);
@@ -983,33 +1091,32 @@ pub fn edl_redo(
 }
 
 #[tauri::command]
-pub fn edl_export_file(
-    app: AppHandle,
-    window: WebviewWindow,
-    state: State<'_, AppState>,
-) -> Result<bool, AppError> {
+pub async fn edl_export_file(app: AppHandle, window: WebviewWindow) -> Result<bool, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
-    let bytes = state.board_export_bytes()?;
-    let Some(picked) = app
-        .dialog()
-        .file()
-        .add_filter("Clip EDL JSON", &["json"])
-        .set_file_name("board.edl.json")
-        .blocking_save_file()
-    else {
-        return Ok(false);
-    };
-    let path = picked.into_path().map_err(|_| AppError {
-        code: ErrorCode::OutputWriteFailed,
-        retryable: false,
-        detail_redacted: "selected save path is not a filesystem path".into(),
-    })?;
-    fs::write(path, bytes).map_err(|_| AppError {
-        code: ErrorCode::OutputWriteFailed,
-        retryable: true,
-        detail_redacted: "failed writing EDL file".into(),
-    })?;
-    Ok(true)
+    run_blocking(move || {
+        let bytes = app.state::<AppState>().board_export_bytes()?;
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .add_filter("Clip EDL JSON", &["json"])
+            .set_file_name("board.edl.json")
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = picked.into_path().map_err(|_| AppError {
+            code: ErrorCode::OutputWriteFailed,
+            retryable: false,
+            detail_redacted: "selected save path is not a filesystem path".into(),
+        })?;
+        fs::write(path, bytes).map_err(|_| AppError {
+            code: ErrorCode::OutputWriteFailed,
+            retryable: true,
+            detail_redacted: "failed writing EDL file".into(),
+        })?;
+        Ok(true)
+    })
+    .await
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -1020,202 +1127,215 @@ pub enum NleExportFormat {
 }
 
 #[tauri::command]
-pub fn edl_export_nle(
+pub async fn edl_export_nle(
     app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, AppState>,
     format: NleExportFormat,
 ) -> Result<bool, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
-    let edl = state.board_snapshot()?;
-    if edl.sequence.is_empty() {
-        return Err(AppError {
-            code: ErrorCode::RangeInvalid,
-            retryable: false,
-            detail_redacted: "board has no clips to export".into(),
-        });
-    }
-    let (content, filter_label, ext, default_name) = match format {
-        NleExportFormat::Fcpxml => (
-            generate_board_fcpxml(&edl),
-            "Final Cut Pro XML",
-            "fcpxml",
-            "board.fcpxml",
-        ),
-        NleExportFormat::Srt => {
-            let transcripts = state.all_transcripts_by_source();
-            let srt = generate_board_srt(&edl, &transcripts);
-            if srt.trim().is_empty() {
-                return Err(AppError {
-                    code: ErrorCode::TranscriptUnavailable,
-                    retryable: true,
-                    detail_redacted: "no loaded transcript cues overlap the board clips".into(),
-                });
-            }
-            (srt, "SubRip Subtitle", "srt", "board.srt")
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        let edl = state.board_snapshot()?;
+        if edl.sequence.is_empty() {
+            return Err(AppError {
+                code: ErrorCode::RangeInvalid,
+                retryable: false,
+                detail_redacted: "board has no clips to export".into(),
+            });
         }
-    };
-    let Some(picked) = app
-        .dialog()
-        .file()
-        .add_filter(filter_label, &[ext])
-        .set_file_name(default_name)
-        .blocking_save_file()
-    else {
-        return Ok(false);
-    };
-    let path = picked.into_path().map_err(|_| AppError {
-        code: ErrorCode::OutputWriteFailed,
-        retryable: false,
-        detail_redacted: "selected save path is not a filesystem path".into(),
-    })?;
-    fs::write(path, content.as_bytes()).map_err(|_| AppError {
-        code: ErrorCode::OutputWriteFailed,
-        retryable: true,
-        detail_redacted: "failed writing NLE export file".into(),
-    })?;
-    Ok(true)
+        let (content, filter_label, ext, default_name) = match format {
+            NleExportFormat::Fcpxml => (
+                generate_board_fcpxml(&edl),
+                "Final Cut Pro XML",
+                "fcpxml",
+                "board.fcpxml",
+            ),
+            NleExportFormat::Srt => {
+                let transcripts = state.all_transcripts_by_source();
+                let srt = generate_board_srt(&edl, &transcripts);
+                if srt.trim().is_empty() {
+                    return Err(AppError {
+                        code: ErrorCode::TranscriptUnavailable,
+                        retryable: true,
+                        detail_redacted: "no loaded transcript cues overlap the board clips".into(),
+                    });
+                }
+                (srt, "SubRip Subtitle", "srt", "board.srt")
+            }
+        };
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .add_filter(filter_label, &[ext])
+            .set_file_name(default_name)
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = picked.into_path().map_err(|_| AppError {
+            code: ErrorCode::OutputWriteFailed,
+            retryable: false,
+            detail_redacted: "selected save path is not a filesystem path".into(),
+        })?;
+        fs::write(path, content.as_bytes()).map_err(|_| AppError {
+            code: ErrorCode::OutputWriteFailed,
+            retryable: true,
+            detail_redacted: "failed writing NLE export file".into(),
+        })?;
+        Ok(true)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn edl_import_file(
+pub async fn edl_import_file(
     app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, AppState>,
 ) -> Result<Option<BoardView>, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
-    let Some(picked) = app
-        .dialog()
-        .file()
-        .add_filter("Clip EDL JSON", &["json"])
-        .blocking_pick_file()
-    else {
-        return Ok(None);
-    };
-    let path = picked.into_path().map_err(|_| AppError {
-        code: ErrorCode::EdlInvalid,
-        retryable: false,
-        detail_redacted: "selected import path is not a filesystem path".into(),
-    })?;
-    let bytes = fs::read(path).map_err(|_| AppError {
-        code: ErrorCode::EdlInvalid,
-        retryable: false,
-        detail_redacted: "failed reading EDL file".into(),
-    })?;
-    let view = state.board_import_bytes(&bytes)?;
-    let _ = app.emit("edl://changed", serde_json::json!({ "rev": view.rev }));
-    Ok(Some(view))
+    run_blocking(move || {
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .add_filter("Clip EDL JSON", &["json"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let path = picked.into_path().map_err(|_| AppError {
+            code: ErrorCode::EdlInvalid,
+            retryable: false,
+            detail_redacted: "selected import path is not a filesystem path".into(),
+        })?;
+        let bytes = fs::read(path).map_err(|_| AppError {
+            code: ErrorCode::EdlInvalid,
+            retryable: false,
+            detail_redacted: "failed reading EDL file".into(),
+        })?;
+        let view = app.state::<AppState>().board_import_bytes(&bytes)?;
+        let _ = app.emit("edl://changed", serde_json::json!({ "rev": view.rev }));
+        Ok(Some(view))
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn fetch_storyboard(
+pub async fn fetch_storyboard(
+    app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, AppState>,
     source_key: String,
 ) -> Result<Vec<StoryboardSprite>, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
-    state.require_onboarding()?;
-    let probed = state
-        .get_fresh_probed_source(&source_key)
-        .ok_or_else(|| AppError {
-            code: ErrorCode::SourceNotProbed,
-            retryable: true,
-            detail_redacted: "source must be probed before fetching storyboard".into(),
-        })?;
-    let sheets = parse_storyboard_sheets(&probed.raw_json);
-    let paths = state.storage_paths();
-    let dir = paths.cache_root().join("thumbs");
-    let _ = fs::create_dir_all(&dir);
-    let mut sprites = Vec::new();
-    for sheet in sheets.into_iter().take(6) {
-        if let Ok(img) = fetch_pinned_image_blocking(&sheet.url) {
-            let ext = match img.mime {
-                "image/png" => "png",
-                "image/webp" => "webp",
-                _ => "jpg",
-            };
-            let file_path = dir.join(format!("sb_{}.{ext}", sha256_hex(sheet.url.as_bytes())));
-            if fs::write(&file_path, &img.bytes).is_ok()
-                && let Ok(token) = state.register_media_file(file_path, img.mime)
-            {
-                sprites.push(StoryboardSprite {
-                    media_token: token,
-                    cols: sheet.cols,
-                    rows: sheet.rows,
-                    tile_w: sheet.tile_w,
-                    tile_h: sheet.tile_h,
-                    start_ms: sheet.start_ms,
-                    interval_ms: sheet.interval_ms,
-                    count: sheet.count,
-                });
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        state.require_onboarding()?;
+        let probed = state
+            .get_fresh_probed_source(&source_key)
+            .ok_or_else(|| AppError {
+                code: ErrorCode::SourceNotProbed,
+                retryable: true,
+                detail_redacted: "source must be probed before fetching storyboard".into(),
+            })?;
+        let sheets = parse_storyboard_sheets(&probed.raw_json);
+        let paths = state.storage_paths();
+        let dir = paths.cache_root().join("thumbs");
+        let _ = fs::create_dir_all(&dir);
+        let mut sprites = Vec::new();
+        for sheet in sheets.into_iter().take(6) {
+            if let Ok(img) = fetch_pinned_image_blocking(&sheet.url) {
+                let ext = match img.mime {
+                    "image/png" => "png",
+                    "image/webp" => "webp",
+                    _ => "jpg",
+                };
+                let file_path = dir.join(format!("sb_{}.{ext}", sha256_hex(sheet.url.as_bytes())));
+                if fs::write(&file_path, &img.bytes).is_ok()
+                    && let Ok(token) = state.register_media_file(file_path, img.mime)
+                {
+                    sprites.push(StoryboardSprite {
+                        media_token: token,
+                        cols: sheet.cols,
+                        rows: sheet.rows,
+                        tile_w: sheet.tile_w,
+                        tile_h: sheet.tile_h,
+                        start_ms: sheet.start_ms,
+                        interval_ms: sheet.interval_ms,
+                        count: sheet.count,
+                    });
+                }
             }
         }
-    }
-    Ok(sprites)
+        Ok(sprites)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn search_sources(
+pub async fn search_sources(
+    app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, AppState>,
     request_id: String,
     queries: Vec<String>,
 ) -> Result<Vec<Candidate>, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
-    state.require_onboarding()?;
-    let tools = state.resolve_tool_runtime()?;
-    let paths = state.storage_paths();
-    let ws = JobWorkspace::create(&paths, &format!("search-{request_id}"))?;
-    let js_ref = tools.js_runtime.as_ref().map(|(k, p)| (*k, p.as_path()));
-    let ytdlp_cache = paths.ytdlp_cache_dir();
-    let ytdlp = YtDlp {
-        js_runtime: js_ref,
-        allow_remote_components: tools.allow_remote_components,
-        ffmpeg_dir: tools.ffmpeg.parent(),
-        cache_dir: &ytdlp_cache,
-        job_dir: ws.dir(),
-        paced: queries.len() > 1,
-    };
-    let cancel = state.register_request(request_id.clone());
-    let mut seen = std::collections::HashSet::new();
-    let mut all = Vec::new();
-    for query in queries.into_iter().take(5) {
-        let Some(args) = ytdlp.search(&query) else {
-            continue;
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        state.require_onboarding()?;
+        let tools = state.resolve_tool_runtime()?;
+        let paths = state.storage_paths();
+        let ws = JobWorkspace::create(&paths, &format!("search-{request_id}"))?;
+        let js_ref = tools.js_runtime.as_ref().map(|(k, p)| (*k, p.as_path()));
+        let ytdlp_cache = paths.ytdlp_cache_dir();
+        let ytdlp = YtDlp {
+            js_runtime: js_ref,
+            allow_remote_components: tools.allow_remote_components,
+            ffmpeg_dir: tools.ffmpeg.parent(),
+            cache_dir: &ytdlp_cache,
+            job_dir: ws.dir(),
+            paced: queries.len() > 1,
         };
-        let res = Running::start(&tools.yt_dlp, args, ws.dir())
-            .and_then(|r| r.wait_for_output(&cancel, Some(Duration::from_secs(30))));
-        match res {
-            Ok(fin) if fin.status.success() => {
-                if let Ok(items) = parse_search_candidates(&fin.stdout) {
-                    for c in items {
-                        if seen.insert(c.source_key.clone()) && all.len() < 10 {
-                            all.push(c);
+        let cancel = state.register_request(request_id.clone());
+        let mut seen = std::collections::HashSet::new();
+        let mut all = Vec::new();
+        for query in queries.into_iter().take(5) {
+            let Some(args) = ytdlp.search(&query) else {
+                continue;
+            };
+            let res = Running::start(&tools.yt_dlp, args, ws.dir())
+                .and_then(|r| r.wait_for_output(&cancel, Some(Duration::from_secs(30))));
+            match res {
+                Ok(fin) if fin.status.success() => {
+                    if let Ok(items) = parse_search_candidates(&fin.stdout) {
+                        for c in items {
+                            if seen.insert(c.source_key.clone()) && all.len() < 10 {
+                                all.push(c);
+                            }
                         }
                     }
                 }
-            }
-            Ok(fin) => {
-                let err = ytdlp_error(&fin.log, &Private::default());
-                if matches!(
-                    err.code,
-                    ErrorCode::SourceBotCheck | ErrorCode::SourceRateLimited
-                ) {
+                Ok(fin) => {
+                    let err = ytdlp_error(&fin.log, &Private::default());
+                    if matches!(
+                        err.code,
+                        ErrorCode::SourceBotCheck | ErrorCode::SourceRateLimited
+                    ) {
+                        state.finish_request(&request_id);
+                        let _ = ws.cleanup();
+                        return Err(err);
+                    }
+                }
+                Err(err) => {
                     state.finish_request(&request_id);
                     let _ = ws.cleanup();
                     return Err(err);
                 }
             }
-            Err(err) => {
-                state.finish_request(&request_id);
-                let _ = ws.cleanup();
-                return Err(err);
-            }
         }
-    }
-    state.finish_request(&request_id);
-    let _ = ws.cleanup();
-    Ok(all)
+        state.finish_request(&request_id);
+        let _ = ws.cleanup();
+        Ok(all)
+    })
+    .await
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1400,57 +1520,60 @@ pub fn transcript_get(
 }
 
 #[tauri::command]
-pub fn transcript_export_srt(
+pub async fn transcript_export_srt(
     app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, AppState>,
     source_key: String,
     lang: Option<String>,
     range: Option<TimeRangeArg>,
 ) -> Result<bool, AppError> {
     check_window_allowed(window.label(), WindowScope::Common)?;
-    let cues = state
-        .get_transcript(&source_key, lang.as_deref().unwrap_or(""))
-        .ok_or_else(|| AppError {
-            code: ErrorCode::TranscriptUnavailable,
-            retryable: true,
-            detail_redacted: "transcript not loaded for this source".into(),
-        })?;
-    let (in_ms, out_ms) = match range {
-        Some(r) => (r.in_ms, r.out_ms),
-        None => {
-            let max_end = cues.iter().map(|c| c.end_ms).max().unwrap_or(0);
-            (0, max_end)
+    run_blocking(move || {
+        let cues = app
+            .state::<AppState>()
+            .get_transcript(&source_key, lang.as_deref().unwrap_or(""))
+            .ok_or_else(|| AppError {
+                code: ErrorCode::TranscriptUnavailable,
+                retryable: true,
+                detail_redacted: "transcript not loaded for this source".into(),
+            })?;
+        let (in_ms, out_ms) = match range {
+            Some(r) => (r.in_ms, r.out_ms),
+            None => {
+                let max_end = cues.iter().map(|c| c.end_ms).max().unwrap_or(0);
+                (0, max_end)
+            }
+        };
+        let srt = generate_range_srt(&cues, in_ms, out_ms);
+        if srt.trim().is_empty() {
+            return Err(AppError {
+                code: ErrorCode::TranscriptUnavailable,
+                retryable: false,
+                detail_redacted: "no subtitle cues in requested range".into(),
+            });
         }
-    };
-    let srt = generate_range_srt(&cues, in_ms, out_ms);
-    if srt.trim().is_empty() {
-        return Err(AppError {
-            code: ErrorCode::TranscriptUnavailable,
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .add_filter("SubRip Subtitle", &["srt"])
+            .set_file_name("clip.srt")
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = picked.into_path().map_err(|_| AppError {
+            code: ErrorCode::OutputWriteFailed,
             retryable: false,
-            detail_redacted: "no subtitle cues in requested range".into(),
-        });
-    }
-    let Some(picked) = app
-        .dialog()
-        .file()
-        .add_filter("SubRip Subtitle", &["srt"])
-        .set_file_name("clip.srt")
-        .blocking_save_file()
-    else {
-        return Ok(false);
-    };
-    let path = picked.into_path().map_err(|_| AppError {
-        code: ErrorCode::OutputWriteFailed,
-        retryable: false,
-        detail_redacted: "selected save path is not a filesystem path".into(),
-    })?;
-    fs::write(path, srt.as_bytes()).map_err(|_| AppError {
-        code: ErrorCode::OutputWriteFailed,
-        retryable: true,
-        detail_redacted: "failed writing SRT file".into(),
-    })?;
-    Ok(true)
+            detail_redacted: "selected save path is not a filesystem path".into(),
+        })?;
+        fs::write(path, srt.as_bytes()).map_err(|_| AppError {
+            code: ErrorCode::OutputWriteFailed,
+            retryable: true,
+            detail_redacted: "failed writing SRT file".into(),
+        })?;
+        Ok(true)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1764,57 +1887,60 @@ pub fn cache_clear(
 }
 
 #[tauri::command]
-pub fn diagnostics_export(
-    app: AppHandle,
-    window: WebviewWindow,
-    state: State<'_, AppState>,
-) -> Result<bool, AppError> {
+pub async fn diagnostics_export(app: AppHandle, window: WebviewWindow) -> Result<bool, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
-    let bytes = state.export_diagnostics_json()?;
-    let Some(picked) = app
-        .dialog()
-        .file()
-        .add_filter("Diagnostics JSON", &["json"])
-        .set_file_name("ask2clip-diagnostics.json")
-        .blocking_save_file()
-    else {
-        return Ok(false);
-    };
-    let path = picked.into_path().map_err(|_| AppError {
-        code: ErrorCode::OutputWriteFailed,
-        retryable: false,
-        detail_redacted: "selected save path is not a filesystem path".into(),
-    })?;
-    fs::write(path, bytes).map_err(|_| AppError {
-        code: ErrorCode::OutputWriteFailed,
-        retryable: true,
-        detail_redacted: "failed writing diagnostics file".into(),
-    })?;
-    Ok(true)
+    run_blocking(move || {
+        let bytes = app.state::<AppState>().export_diagnostics_json()?;
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .add_filter("Diagnostics JSON", &["json"])
+            .set_file_name("ask2clip-diagnostics.json")
+            .blocking_save_file()
+        else {
+            return Ok(false);
+        };
+        let path = picked.into_path().map_err(|_| AppError {
+            code: ErrorCode::OutputWriteFailed,
+            retryable: false,
+            detail_redacted: "selected save path is not a filesystem path".into(),
+        })?;
+        fs::write(path, bytes).map_err(|_| AppError {
+            code: ErrorCode::OutputWriteFailed,
+            retryable: true,
+            detail_redacted: "failed writing diagnostics file".into(),
+        })?;
+        Ok(true)
+    })
+    .await
 }
 
 #[tauri::command]
-pub fn cookies_set_file(
+pub async fn cookies_set_file(
     app: AppHandle,
     window: WebviewWindow,
-    state: State<'_, AppState>,
     platform: Platform,
 ) -> Result<Option<Settings>, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
-    let Some(picked) = app
-        .dialog()
-        .file()
-        .add_filter("Netscape Cookies", &["txt"])
-        .blocking_pick_file()
-    else {
-        return Ok(None);
-    };
-    let path = picked.into_path().map_err(|_| AppError {
-        code: ErrorCode::CookieFileInvalid,
-        retryable: false,
-        detail_redacted: "selected cookie path is not a filesystem path".into(),
-    })?;
-    state.set_cookie_file(platform, &path).map(Some)
+    run_blocking(move || {
+        let Some(picked) = app
+            .dialog()
+            .file()
+            .add_filter("Netscape Cookies", &["txt"])
+            .blocking_pick_file()
+        else {
+            return Ok(None);
+        };
+        let path = picked.into_path().map_err(|_| AppError {
+            code: ErrorCode::CookieFileInvalid,
+            retryable: false,
+            detail_redacted: "selected cookie path is not a filesystem path".into(),
+        })?;
+        app.state::<AppState>()
+            .set_cookie_file(platform, &path)
+            .map(Some)
+    })
+    .await
 }
 
 #[tauri::command]

@@ -177,7 +177,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [acceptedUse, setAcceptedUse] = useState(bootstrap.onboarding_done);
   const [autostartChoice, setAutostartChoice] = useState(true);
   const [shortcutDraft, setShortcutDraft] = useState(bootstrap.shortcut_global);
-  const [outputDisplay, setOutputDisplay] = useState('Videos/ask2clip');
+  const defaultOutputDisplay = bootstrap.os === 'macos' ? 'Movies/ask2clip' : 'Videos/ask2clip';
+  const [outputDisplay, setOutputDisplay] = useState(defaultOutputDisplay);
   const [errorCode, setErrorCode] = useState<string | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -247,13 +248,14 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       setAiModelDraft(loaded.ai.model ?? '');
       setAiBaseUrlDraft(loaded.ai.base_url ?? '');
       setAiTokenBudgetDraft(String(loaded.ai.token_budget));
+      setOutputDisplay(loaded.output_dir ?? defaultOutputDisplay);
       const usage = await invoke<CacheUsageView>('cache_get_usage');
       setCacheUsage(usage);
       setErrorCode(null);
     } catch (err: unknown) {
       setErrorCode(parseErrorCode(err));
     }
-  }, []);
+  }, [defaultOutputDisplay]);
 
   const runDoctor = useCallback(async () => {
     try {
@@ -2116,16 +2118,18 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
             </button>
           </div>
 
-          <label className="row">
-            <input
-              type="checkbox"
-              checked={settings?.detect.address_bar ?? true}
-              onChange={(event) =>
-                void updateSettings({ detect: { address_bar: event.target.checked } })
-              }
-            />
-            <span>{t.addressBarLabel}</span>
-          </label>
+          {bootstrap.os !== 'macos' && (
+            <label className="row">
+              <input
+                type="checkbox"
+                checked={settings?.detect.address_bar ?? true}
+                onChange={(event) =>
+                  void updateSettings({ detect: { address_bar: event.target.checked } })
+                }
+              />
+              <span>{t.addressBarLabel}</span>
+            </label>
+          )}
 
           <label className="row">
             <span>{t.jsRuntimeLabel}</span>
@@ -2356,6 +2360,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
             onClick={async () => {
               const reset = await invoke<Settings>('settings_reset');
               setSettings(reset);
+              setOutputDisplay(reset.output_dir ?? defaultOutputDisplay);
               setErrorCode(null);
             }}
           >

@@ -9,10 +9,13 @@ use ask2clip_core::storage::StoragePaths;
 use tauri::{Emitter, Manager, WindowEvent};
 
 use crate::app::shortcut::register_startup_shortcut;
-use crate::app::{AppState, SecondInstanceAction, parse_second_instance_args, setup_tray};
+use crate::app::{
+    AppState, SecondInstanceAction, WorkbenchRoute, parse_second_instance_args, request_quit,
+    setup_tray, show_workbench,
+};
 
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|handle, argv, _cwd| {
             let Some(state) = handle.try_state::<AppState>() else {
                 return;
@@ -48,15 +51,18 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
-        .register_uri_scheme_protocol("a2cmedia", |ctx, request| {
-            let handle = ctx.app_handle();
-            match handle.try_state::<AppState>() {
-                Some(state) => state.serve_media(&request),
-                None => tauri::http::Response::builder()
-                    .status(503)
-                    .body(Vec::new())
-                    .unwrap_or_default(),
-            }
+        .register_asynchronous_uri_scheme_protocol("a2cmedia", |ctx, request, responder| {
+            let handle = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let response = match handle.try_state::<AppState>() {
+                    Some(state) => state.serve_media(&request),
+                    None => tauri::http::Response::builder()
+                        .status(503)
+                        .body(Vec::new())
+                        .unwrap_or_default(),
+                };
+                responder.respond(response);
+            });
         })
         .setup(|app| {
             let config_dir = app
@@ -99,6 +105,36 @@ pub fn run() {
             }
         })
         .invoke_handler(ipc::handler())
-        .run(tauri::generate_context!())
-        .expect("error while running ask2clip");
+        .build(tauri::generate_context!())
+        .expect("error while building ask2clip");
+
+    app.run(|handle, event| match event {
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => {
+            let route = handle
+                .try_state::<AppState>()
+                .filter(|state| !state.onboarding_done())
+                .map_or(WorkbenchRoute::Board, |_| WorkbenchRoute::Onboarding);
+            show_workbench(handle, route);
+        }
+        tauri::RunEvent::ExitRequested {
+            code: None, api, ..
+        } => {
+            if let Some(state) = handle.try_state::<AppState>()
+                && state.active_jobs() > 0
+            {
+                api.prevent_exit();
+                request_quit(handle);
+            }
+        }
+        tauri::RunEvent::Exit => {
+            if let Some(state) = handle.try_state::<AppState>() {
+                state.cancel_all_jobs();
+            }
+        }
+        _ => {}
+    });
 }

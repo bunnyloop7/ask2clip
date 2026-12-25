@@ -216,12 +216,18 @@ pub fn detect_manager(tool: ToolId, path: &Path) -> ToolManager {
 fn default_known_dirs() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        vec![
+        let mut dirs = vec![
             PathBuf::from("/opt/homebrew/opt/ffmpeg-full/bin"),
             PathBuf::from("/usr/local/opt/ffmpeg-full/bin"),
             PathBuf::from("/opt/homebrew/bin"),
             PathBuf::from("/usr/local/bin"),
-        ]
+        ];
+        if let Some(home) = env::var_os("HOME") {
+            let home_path = PathBuf::from(home);
+            dirs.push(home_path.join(".deno").join("bin"));
+            dirs.push(home_path.join(".local").join("bin"));
+        }
+        dirs
     }
     #[cfg(windows)]
     {
@@ -358,4 +364,32 @@ fn expand_percent_vars(input: &str) -> String {
 #[cfg(not(windows))]
 fn read_windows_registry_path() -> Vec<PathBuf> {
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_brew_vs_standalone_manager_for_yt_dlp() {
+        assert_eq!(
+            detect_manager(ToolId::YtDlp, Path::new("/opt/homebrew/bin/yt-dlp")),
+            ToolManager::Brew
+        );
+        assert_eq!(
+            detect_manager(
+                ToolId::YtDlp,
+                Path::new("/usr/local/Cellar/yt-dlp/2026.12.12/bin/yt-dlp")
+            ),
+            ToolManager::Brew
+        );
+        assert_eq!(
+            detect_manager(ToolId::YtDlp, Path::new("/tmp/custom-tools/yt-dlp")),
+            ToolManager::Standalone
+        );
+        assert_eq!(
+            detect_manager(ToolId::Ffmpeg, Path::new("/tmp/custom-tools/ffmpeg")),
+            ToolManager::Unknown
+        );
+    }
 }

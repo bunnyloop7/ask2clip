@@ -87,6 +87,7 @@ impl DoctorPlanStore {
         let manager_name = match manager {
             ToolManager::Winget => "winget",
             ToolManager::Brew => "brew",
+            ToolManager::Standalone if tool == ToolId::YtDlp => "yt-dlp",
             ToolManager::Standalone | ToolManager::Unknown => "tool",
         };
         let command_preview = format!("{manager_name} {args_joined}");
@@ -194,9 +195,44 @@ pub fn detect_package_manager() -> Option<(ToolManager, PathBuf)> {
 }
 
 pub fn filtered_manager_env() -> Vec<(OsString, OsString)> {
-    std::env::vars_os()
+    let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
         .filter(|(key, _)| !is_sensitive_env_name(&key.to_string_lossy()))
-        .collect()
+        .collect();
+    #[cfg(target_os = "macos")]
+    {
+        let extra = ["/opt/homebrew/bin", "/usr/local/bin"];
+        let mut path_entries: Vec<PathBuf> = vars
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| std::env::split_paths(v).collect())
+            .unwrap_or_default();
+        for dir in extra {
+            let p = PathBuf::from(dir);
+            if !path_entries.iter().any(|existing| existing == &p) {
+                path_entries.push(p);
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(&path_entries) {
+            if let Some((_, val)) = vars
+                .iter_mut()
+                .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            {
+                *val = joined;
+            } else {
+                vars.push((OsString::from("PATH"), joined));
+            }
+        }
+        if !vars.iter().any(|(k, _)| k == "NONINTERACTIVE") {
+            vars.push((OsString::from("NONINTERACTIVE"), OsString::from("1")));
+        }
+        if !vars.iter().any(|(k, _)| k == "HOMEBREW_NO_AUTO_UPDATE") {
+            vars.push((
+                OsString::from("HOMEBREW_NO_AUTO_UPDATE"),
+                OsString::from("1"),
+            ));
+        }
+    }
+    vars
 }
 
 pub fn is_sensitive_env_name(name: &str) -> bool {
@@ -244,12 +280,22 @@ fn build_manager_args(
             match action {
                 DoctorAction::Install => vec!["install".into(), formula.into()],
                 DoctorAction::Update => vec!["upgrade".into(), formula.into()],
-                DoctorAction::SwitchChannel | DoctorAction::Rollback => {
+                DoctorAction::Rollback => {
+                    let Some(ver) = target else {
+                        return Err(AppError {
+                            code: ErrorCode::RangeInvalid,
+                            retryable: false,
+                            detail_redacted: "rollback requires a target version".into(),
+                        });
+                    };
+                    vec!["version-install".into(), format!("{formula}@{ver}")]
+                }
+                DoctorAction::SwitchChannel => {
                     return Err(AppError {
                         code: ErrorCode::DoctorCommandFailed,
                         retryable: false,
-                        detail_redacted: "use standalone yt-dlp --update-to for channel/rollback"
-                            .into(),
+                        detail_redacted:
+                            "channel switching is only supported for standalone yt-dlp".into(),
                     });
                 }
             }
@@ -300,6 +346,38 @@ fn build_manager_args(
                 }
             }
         }
+        ToolManager::Standalone if tool == ToolId::YtDlp => match action {
+            DoctorAction::Update => vec!["-U".into()],
+            DoctorAction::SwitchChannel => {
+                let channel = target.unwrap_or("nightly");
+                if !matches!(channel, "stable" | "nightly" | "master") {
+                    return Err(AppError {
+                        code: ErrorCode::RangeInvalid,
+                        retryable: false,
+                        detail_redacted: "unsupported yt-dlp update channel".into(),
+                    });
+                }
+                vec!["--update-to".into(), channel.into()]
+            }
+            DoctorAction::Rollback => {
+                let Some(ver) = target else {
+                    return Err(AppError {
+                        code: ErrorCode::RangeInvalid,
+                        retryable: false,
+                        detail_redacted: "rollback requires a target version".into(),
+                    });
+                };
+                vec!["--update-to".into(), format!("stable@{ver}")]
+            }
+            DoctorAction::Install => {
+                return Err(AppError {
+                    code: ErrorCode::ToolNotFound,
+                    retryable: false,
+                    detail_redacted: "install yt-dlp via package manager or official release page"
+                        .into(),
+                });
+            }
+        },
         ToolManager::Standalone | ToolManager::Unknown => {
             return Err(AppError {
                 code: ErrorCode::ToolNotFound,
@@ -309,12 +387,16 @@ fn build_manager_args(
         }
     };
 
-    let rollback_hint = match action {
-        DoctorAction::Update => Some(
+    let rollback_hint = match (manager, action) {
+        (ToolManager::Brew, DoctorAction::Rollback) => Some(
+            "After brew version-install, manage future updates manually and re-run Doctor scan."
+                .into(),
+        ),
+        (_, DoctorAction::Update) => Some(
             "If the updated version causes issues, pin or install the previous version.".into(),
         ),
-        DoctorAction::Install => None,
-        DoctorAction::SwitchChannel | DoctorAction::Rollback => {
+        (_, DoctorAction::Install) => None,
+        (_, DoctorAction::SwitchChannel | DoctorAction::Rollback) => {
             Some("Re-run Doctor scan after completion to verify tool capabilities.".into())
         }
     };
@@ -370,6 +452,75 @@ mod tests {
         assert_eq!(taken.tool, ToolId::Deno);
         let replay = store.take_plan(&preview2.plan_id, 0, None);
         assert_eq!(replay.unwrap_err().code, ErrorCode::DoctorPlanExpired);
+
+        let brew_rb = store
+            .create_plan(
+                DoctorAction::Rollback,
+                ToolId::YtDlp,
+                Some("2026.12.12".into()),
+                None,
+                0,
+                Some((ToolManager::Brew, PathBuf::from("/opt/homebrew/bin/brew"))),
+            )
+            .unwrap();
+        assert_eq!(
+            brew_rb.command_preview,
+            "brew version-install yt-dlp@2026.12.12"
+        );
+        assert!(brew_rb.rollback_hint.is_some());
+
+        let standalone = Some((
+            ToolManager::Standalone,
+            PathBuf::from("/usr/local/bin/yt-dlp"),
+        ));
+        let st_update = store
+            .create_plan(
+                DoctorAction::Update,
+                ToolId::YtDlp,
+                None,
+                None,
+                0,
+                standalone.clone(),
+            )
+            .unwrap();
+        assert_eq!(st_update.command_preview, "yt-dlp -U");
+
+        let st_channel = store
+            .create_plan(
+                DoctorAction::SwitchChannel,
+                ToolId::YtDlp,
+                Some("nightly".into()),
+                None,
+                0,
+                standalone.clone(),
+            )
+            .unwrap();
+        assert_eq!(st_channel.command_preview, "yt-dlp --update-to nightly");
+
+        let st_bad_channel = store.create_plan(
+            DoctorAction::SwitchChannel,
+            ToolId::YtDlp,
+            Some("evil".into()),
+            None,
+            0,
+            standalone.clone(),
+        );
+        assert_eq!(st_bad_channel.unwrap_err().code, ErrorCode::RangeInvalid);
+
+        let st_rb = store
+            .create_plan(
+                DoctorAction::Rollback,
+                ToolId::YtDlp,
+                Some("2026.12.12".into()),
+                None,
+                0,
+                standalone,
+            )
+            .unwrap();
+        assert_eq!(
+            st_rb.command_preview,
+            "yt-dlp --update-to stable@2026.12.12"
+        );
     }
 
     #[test]

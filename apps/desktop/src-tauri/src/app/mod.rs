@@ -31,7 +31,7 @@ use ask2clip_core::dto::{
     AiMode, AiPreview, AiRequestKind, AiResult, AiSettings, AppError, AppStatus, Bootstrap,
     CacheLimits, CookieFiles, Cue, DetectSettings, ErrorCode, FeatureId, FeatureState, JobKind,
     JobState, JobSummary, JsRuntime, LinkId, Locale, Os, Platform, QuickPrefs, Settings, ToolId,
-    ToolReport, ToolState, ToolStatus,
+    ToolManager, ToolReport, ToolState, ToolStatus,
 };
 use ask2clip_core::edl::ClipEdl;
 use ask2clip_core::jobs::{JobEngine, JobEvent, is_terminal};
@@ -48,12 +48,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::http::{Request, Response};
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
+#[cfg(not(target_os = "macos"))]
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 
-use crate::media_scheme::handle_media_request;
+use crate::media_scheme::{serve_resolved_media_entry, validate_and_lookup_media};
 
 const QUICK_DRAFT_TTL: Duration = Duration::from_secs(5 * 60);
 
@@ -284,6 +286,21 @@ impl AppState {
         self.job_engine.cancel(job_id)
     }
 
+    pub fn cancel_all_jobs(&self) {
+        for job in self.job_engine.list() {
+            if !is_terminal(job.state) {
+                let _ = self.job_engine.cancel(&job.job_id);
+            }
+        }
+        let tokens: Vec<CancelToken> = {
+            let mut inner = self.lock();
+            inner.active_requests.drain().map(|(_, t)| t).collect()
+        };
+        for token in tokens {
+            token.cancel();
+        }
+    }
+
     pub fn resolve_output_dir(&self) -> PathBuf {
         let configured = self.lock().settings.output_dir.clone();
         if let Some(raw) = configured {
@@ -458,11 +475,28 @@ impl AppState {
         target: Option<String>,
     ) -> Result<DoctorPlanPreview, AppError> {
         let fp = self.current_tool_fingerprint(tool);
+        let manager_override = if tool == ToolId::YtDlp {
+            self.cached_scan().and_then(|scan| {
+                let is_standalone = scan.report(ToolId::YtDlp).and_then(|r| r.manager)
+                    == Some(ToolManager::Standalone);
+                if action == DoctorAction::SwitchChannel
+                    || (is_standalone && action != DoctorAction::Install)
+                {
+                    scan.resolved
+                        .yt_dlp
+                        .map(|path| (ToolManager::Standalone, path))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let mut inner = self.lock();
         let active = inner.active_jobs;
         inner
             .doctor_plans
-            .create_plan(action, tool, target, fp, active, None)
+            .create_plan(action, tool, target, fp, active, manager_override)
     }
 
     pub fn peek_doctor_plan(&self, plan_id: &str) -> Result<BoundDoctorPlan, AppError> {
@@ -1099,8 +1133,14 @@ impl AppState {
     }
 
     pub fn serve_media(&self, request: &Request<Vec<u8>>) -> Response<Vec<u8>> {
-        let inner = self.lock();
-        handle_media_request(&inner.media_tokens, request)
+        let entry = {
+            let inner = self.lock();
+            validate_and_lookup_media(&inner.media_tokens, request)
+        };
+        match entry {
+            Ok(media) => serve_resolved_media_entry(&media, request),
+            Err(response) => response,
+        }
     }
 
     pub fn update_codec_support(&self, supported: &[String]) {
@@ -1478,6 +1518,10 @@ fn bootstrap_from(settings: &Settings, shortcut_registered: bool) -> Bootstrap {
 
 fn mask_settings(settings: &Settings) -> Settings {
     let mut out = settings.clone();
+    out.output_dir = settings
+        .output_dir
+        .as_deref()
+        .map(|p| display_output_dir(Some(p)));
     out.cookies = CookieFiles {
         youtube: mask_file_name(settings.cookies.youtube.as_deref()),
         tiktok: mask_file_name(settings.cookies.tiktok.as_deref()),
@@ -1497,7 +1541,13 @@ fn mask_file_name(path: Option<&str>) -> Option<String> {
 
 pub fn display_output_dir(path: Option<&str>) -> String {
     match path {
-        None => "Videos/ask2clip".to_owned(),
+        None => {
+            if cfg!(target_os = "macos") {
+                "Movies/ask2clip".to_owned()
+            } else {
+                "Videos/ask2clip".to_owned()
+            }
+        }
         Some(raw) => Path::new(raw)
             .file_name()
             .and_then(|s| s.to_str())
@@ -1577,14 +1627,18 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     let mut builder = TrayIconBuilder::with_id("ask2clip-tray")
         .menu(&menu)
         .tooltip("ask2clip")
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
         .on_menu_event(|handle, event| match event.id().as_ref() {
             "tray_quick" => show_quick(handle, "tray"),
             "tray_workbench" => show_workbench(handle, WorkbenchRoute::Board),
             "tray_settings" => show_workbench(handle, WorkbenchRoute::Settings),
             "tray_quit" => request_quit(handle),
             _ => {}
-        })
-        .on_tray_icon_event(|tray, event| {
+        });
+
+    #[cfg(not(target_os = "macos"))]
+    {
+        builder = builder.on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -1594,6 +1648,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 show_quick(tray.app_handle(), "tray");
             }
         });
+    }
 
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
@@ -1631,6 +1686,9 @@ pub fn request_quit(handle: &AppHandle) {
         .map(|state| state.active_jobs())
         .unwrap_or(0);
     if active_jobs == 0 {
+        if let Some(state) = handle.try_state::<AppState>() {
+            state.cancel_all_jobs();
+        }
         handle.exit(0);
         return;
     }
@@ -1646,6 +1704,9 @@ pub fn request_quit(handle: &AppHandle) {
         ))
         .show(move |confirmed| {
             if confirmed {
+                if let Some(state) = handle_clone.try_state::<AppState>() {
+                    state.cancel_all_jobs();
+                }
                 handle_clone.exit(0);
             }
         });
@@ -1740,5 +1801,42 @@ mod tests {
         ] {
             assert!(link_url(link).starts_with("https://"));
         }
+    }
+
+    #[test]
+    fn masked_output_dir_never_overwrites_real_path_across_settings_update() {
+        let paths = temp_paths("output-dir-roundtrip");
+        let custom_out = paths.data_dir.join("MyClipsFolder");
+        fs::create_dir_all(&custom_out).unwrap();
+
+        let state = AppState::load(paths.clone());
+        let expected_default = if cfg!(target_os = "macos") {
+            "Movies/ask2clip"
+        } else {
+            "Videos/ask2clip"
+        };
+        assert_eq!(display_output_dir(None), expected_default);
+
+        let displayed = state.set_output_dir(Some(custom_out.clone())).unwrap();
+        assert_eq!(displayed, "MyClipsFolder");
+
+        let masked = state.get_settings().unwrap();
+        assert_eq!(masked.output_dir.as_deref(), Some("MyClipsFolder"));
+        assert_eq!(state.resolve_output_dir(), custom_out);
+
+        let (updated, _) = state
+            .update_settings(SettingsPatch {
+                locale: Some(Locale::Ko),
+                autostart: None,
+                detect: None,
+                tools: None,
+                cache: None,
+                ai: None,
+            })
+            .unwrap();
+        assert_eq!(updated.output_dir.as_deref(), Some("MyClipsFolder"));
+        assert_eq!(state.resolve_output_dir(), custom_out);
+
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }
