@@ -18,14 +18,17 @@ use crate::engine::progress::{DownloadLine, DownloadProgress, EncodeProgress};
 use crate::engine::ytdlp::{Fetch, Pick, YtDlp};
 use crate::jobs::engine::DEFAULT_STALL_TIMEOUT;
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind};
+use crate::loudness;
 use crate::preview::{CodecSupport, PreviewPath, decide_preview_path, preview_mime_for_ext};
 use crate::process::{CancelToken, Running, StallMonitor};
+use crate::qc::{ExtendedQcInput, evaluate_stream_start, run_extended_qc};
 use crate::source::SourceUrl;
 use crate::storage::cache::{CacheKey, CacheKind, CacheLease, CacheLookup, CacheStore};
 use crate::storage::{StoragePaths, now_utc_secs};
 use crate::time::{SourceFrame, TimeBase, precise_cut};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+const LOUDNESS_MEASURE_TIMEOUT: Duration = Duration::from_secs(60);
 const ENCODE_TIMEOUT: Duration = Duration::from_secs(600);
 const FAST_CUT_PRE_MARGIN_MS: u64 = 10_000;
 const PRECISE_CUT_MARGIN_MS: u64 = 2_000;
@@ -72,6 +75,8 @@ pub struct ToolRuntime {
     pub allow_remote_components: bool,
     pub preferred_encoder: Option<Encoder>,
     pub hdr_available: bool,
+    pub loudnorm_available: bool,
+    pub missing_qc_filters: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +90,7 @@ pub struct SourceDescriptor {
     pub duration_precision: DurationPrecision,
     pub preview_tier: PreviewTier,
     pub login_required: bool,
+    pub has_hdr: Option<bool>,
     pub raw_lookup_json: Option<Vec<u8>>,
 }
 
@@ -94,6 +100,7 @@ pub struct QuickExportParams {
     pub range: Option<(u64, u64)>,
     pub cut: Cut,
     pub quality: Quality,
+    pub normalize_loudness: bool,
     pub cookie_file: Option<PathBuf>,
     pub output_dir: PathBuf,
     pub output_name: String,
@@ -229,8 +236,10 @@ pub fn run_quick_export(
         ctx.cancel_token(),
     )?;
 
+    let source_has_audio = !info.audio.is_empty();
     let mut checks: Vec<QcCheck> = Vec::new();
-    let (actual_in_ms, actual_out_ms, staged, final_name) = match params.range {
+    let mut expected_precise_frames: Option<u64> = None;
+    let (actual_in_ms, mut actual_out_ms, staged, final_name) = match params.range {
         None => {
             let ext = working_source
                 .extension()
@@ -307,8 +316,31 @@ pub fn run_quick_export(
                     if !res.status.success() {
                         return Err(ffmpeg_error(&res.log, Stage::Write, &private));
                     }
+                    let kf_ms = info.video.first().and_then(|video| {
+                        probe_keyframe_before_ms(
+                            &params.tools.ffprobe,
+                            &working_source,
+                            ctx.workspace_dir(),
+                            video.time_base,
+                            in_ms,
+                            ctx.cancel_token(),
+                        )
+                    });
+                    let real_in_ms = kf_ms.map_or(in_ms, |kf| kf.min(in_ms));
+                    let shift_ms = in_ms.saturating_sub(real_in_ms);
+                    if shift_ms > 50 {
+                        checks.push(QcCheck {
+                            id: QcCheckId::StartShift,
+                            result: QcResult::Warn,
+                            reason: Some(format!(
+                                "fast cut started {:.2}s earlier at keyframe",
+                                shift_ms as f64 / 1000.0
+                            )),
+                            measured: Some((shift_ms as f64 / 10.0).round() / 100.0),
+                        });
+                    }
                     let out_name = replace_extension(&params.output_name, ext);
-                    (in_ms, eff_out_ms, staged, out_name)
+                    (real_in_ms, eff_out_ms, staged, out_name)
                 }
                 Cut::Precise => {
                     if info.is_mpeg_ts {
@@ -375,25 +407,58 @@ pub fn run_quick_export(
                         detail_redacted: "no displayable video frames in requested range".into(),
                     })?;
 
+                    expected_precise_frames = Some(cut_plan.frames);
+                    let norm_filter = if params.normalize_loudness
+                        && src.has_audio
+                        && params.tools.loudnorm_available
+                    {
+                        let audio_seek_us = cut_plan
+                            .seek_us
+                            .saturating_add(cut_plan.held.map_or(0, |h| h.skip_us));
+                        measure_and_build_loudnorm(
+                            &params.tools.ffmpeg,
+                            &working_source,
+                            audio_seek_us,
+                            cut_plan.length_us,
+                            ctx.workspace_dir(),
+                            ctx.cancel_token(),
+                        )
+                    } else {
+                        None
+                    };
+
                     let staged = ctx.workspace_dir().join("staged.mp4");
                     let planned_us = cut_plan.length_us;
                     let enc_progress = Arc::new(Mutex::new(EncodeProgress::default()));
                     let enc_clone = Arc::clone(&enc_progress);
+                    let reporter = ctx.progress_reporter();
                     let res = ctx.run_process(
                         &params.tools.ffmpeg,
-                        ffmpeg::precise_cut(&src, &cut_plan, encoder.unwrap(), &staged),
+                        ffmpeg::precise_cut_with_audio(
+                            &src,
+                            &cut_plan,
+                            encoder.unwrap(),
+                            norm_filter.as_deref(),
+                            &staged,
+                        ),
                         Some(ENCODE_TIMEOUT),
                         None,
                         move |line| {
-                            if let Ok(mut guard) = enc_clone.lock() {
-                                let _ = guard.line(line);
+                            if let Ok(mut guard) = enc_clone.lock()
+                                && let Some(enc) = guard.line(line)
+                            {
+                                reporter.report(
+                                    JobState::Processing,
+                                    Some(enc.share(planned_us)),
+                                    Some(enc.total_size),
+                                    None,
+                                );
                             }
                         },
                     )?;
                     if !res.status.success() {
                         return Err(ffmpeg_error(&res.log, Stage::Write, &private));
                     }
-                    let _ = planned_us;
 
                     let verify = ctx.run_process(
                         &params.tools.ffmpeg,
@@ -425,11 +490,72 @@ pub fn run_quick_export(
         ctx.workspace_dir(),
         ctx.cancel_token(),
     )?;
-    append_output_qc_checks(
-        &mut checks,
-        &out_info,
-        params.cut == Cut::Precise && params.range.is_some(),
-    );
+    if params.range.is_some()
+        && params.cut == Cut::Fast
+        && let Some(out_dur_us) = out_info.duration_us
+        && out_dur_us > 0
+    {
+        let out_dur_ms = u64::try_from(out_dur_us).unwrap_or(0) / 1000;
+        let inferred_end = actual_in_ms
+            .saturating_add(out_dur_ms)
+            .min(params.source.duration_ms);
+        if inferred_end > actual_in_ms {
+            actual_out_ms = inferred_end;
+        }
+    }
+    let is_precise_cut = params.cut == Cut::Precise && params.range.is_some();
+    append_output_qc_checks(&mut checks, &out_info, is_precise_cut);
+
+    if is_precise_cut {
+        checks.push(evaluate_stream_start(
+            out_info.video.first().and_then(|v| v.start_us),
+            out_info.audio.first().and_then(|a| a.start_us),
+        ));
+        if let Some(expected_frames) = expected_precise_frames
+            && let Some(video) = out_info.video.first()
+            && let Ok(out_frames) = probe_video_frames(
+                &params.tools.ffprobe,
+                &staged,
+                ctx.workspace_dir(),
+                video.time_base,
+                0,
+                u64::MAX / 2,
+                ctx.cancel_token(),
+            )
+        {
+            let count_ok = out_frames.len() as u64 == expected_frames;
+            checks.push(QcCheck {
+                id: QcCheckId::FrameCount,
+                result: if count_ok {
+                    QcResult::Pass
+                } else {
+                    QcResult::Fail
+                },
+                reason: (!count_ok).then(|| {
+                    format!(
+                        "expected {expected_frames} frames, got {}",
+                        out_frames.len()
+                    )
+                }),
+                measured: Some(out_frames.len() as f64),
+            });
+        }
+        if let Some(dur_us) = out_info.duration_us.and_then(|d| u64::try_from(d).ok())
+            && dur_us > 0
+        {
+            checks.extend(run_extended_qc(&ExtendedQcInput {
+                ffmpeg_path: &params.tools.ffmpeg,
+                media_path: &staged,
+                workspace_dir: ctx.workspace_dir(),
+                cancel: ctx.cancel_token(),
+                duration_us: dur_us,
+                has_audio: !out_info.audio.is_empty(),
+                source_has_audio,
+                missing_qc_filters: &params.tools.missing_qc_filters,
+                check_video_anomalies: true,
+            }));
+        }
+    }
 
     if checks.iter().any(|c| c.result == QcResult::Fail) {
         return Err(AppError {
@@ -524,17 +650,29 @@ pub fn run_prepare_preview(
                     retryable: false,
                     detail_redacted: "invalid preview window".into(),
                 })?;
+            let format_key = quality_format_key(Pick::Preview);
             let raw_key = CacheKey {
                 platform: params.source.platform,
                 media_id: params.source.media_id.clone(),
-                format_key: quality_format_key(Pick::Preview),
+                format_key: format_key.clone(),
                 range_ms: Some(window),
             };
-            let (raw_path, ext, _raw_lease) = match cache.lookup(CacheKind::Proxies, &raw_key, now)
-            {
+            let lookup_res = match cache.lookup(CacheKind::Proxies, &raw_key, now) {
+                CacheLookup::Miss => cache.lookup_covering(
+                    CacheKind::Proxies,
+                    params.source.platform,
+                    &params.source.media_id,
+                    &format_key,
+                    window,
+                    now,
+                ),
+                other => other,
+            };
+            let (raw_path, ext, effective_window, _raw_lease) = match lookup_res {
                 CacheLookup::Hit(hit) => {
                     let ext = hit.meta.ext.clone().unwrap_or_else(|| "mp4".into());
-                    (hit.lease.path().to_path_buf(), ext, Some(hit.lease))
+                    let win = hit.meta.range_ms.unwrap_or(window);
+                    (hit.lease.path().to_path_buf(), ext, win, Some(hit.lease))
                 }
                 CacheLookup::Changed(err) => return Err(err),
                 CacheLookup::Miss => {
@@ -561,9 +699,9 @@ pub fn run_prepare_preview(
                     );
                     match cache.lookup(CacheKind::Proxies, &raw_key, now_utc_secs()) {
                         CacheLookup::Hit(hit) => {
-                            (hit.lease.path().to_path_buf(), ext, Some(hit.lease))
+                            (hit.lease.path().to_path_buf(), ext, window, Some(hit.lease))
                         }
-                        _ => (dl_path, ext, None),
+                        _ => (dl_path, ext, window, None),
                     }
                 }
             };
@@ -577,7 +715,7 @@ pub fn run_prepare_preview(
             let origin_ms = info
                 .start_us
                 .map(|us| u64::try_from(us.max(0)).unwrap_or(0) / 1000)
-                .unwrap_or(window.0);
+                .unwrap_or(effective_window.0);
 
             prepare_playable_file(
                 ctx,
@@ -585,7 +723,7 @@ pub fn run_prepare_preview(
                 &raw_path,
                 &ext,
                 params,
-                Some(window),
+                Some(effective_window),
                 origin_ms,
                 &private,
             )
@@ -646,13 +784,24 @@ fn prepare_playable_file(
                 format_key: "preview:remux:webm".into(),
                 range_ms: window,
             };
-            if let CacheLookup::Hit(hit) = cache.lookup(CacheKind::Proxies, &key, now_utc_secs()) {
+            let remux_lookup = match cache.lookup(CacheKind::Proxies, &key, now_utc_secs()) {
+                CacheLookup::Miss if window.is_some() => cache.lookup_covering(
+                    CacheKind::Proxies,
+                    params.source.platform,
+                    &params.source.media_id,
+                    "preview:remux:webm",
+                    window.unwrap(),
+                    now_utc_secs(),
+                ),
+                other => other,
+            };
+            if let CacheLookup::Hit(hit) = remux_lookup {
                 return Ok(PreparedPreview {
                     file_path: hit.lease.path().to_path_buf(),
                     mime: "video/webm",
                     ready_path: PreviewReadyPath::Native,
                     media_origin_ms,
-                    window,
+                    window: hit.meta.range_ms.or(window),
                 });
             }
             let staged = ctx.workspace_dir().join("preview.webm");
@@ -695,13 +844,24 @@ fn prepare_playable_file(
                 format_key: "preview:proxy:h264".into(),
                 range_ms: window,
             };
-            if let CacheLookup::Hit(hit) = cache.lookup(CacheKind::Proxies, &key, now_utc_secs()) {
+            let proxy_lookup = match cache.lookup(CacheKind::Proxies, &key, now_utc_secs()) {
+                CacheLookup::Miss if window.is_some() => cache.lookup_covering(
+                    CacheKind::Proxies,
+                    params.source.platform,
+                    &params.source.media_id,
+                    "preview:proxy:h264",
+                    window.unwrap(),
+                    now_utc_secs(),
+                ),
+                other => other,
+            };
+            if let CacheLookup::Hit(hit) = proxy_lookup {
                 return Ok(PreparedPreview {
                     file_path: hit.lease.path().to_path_buf(),
                     mime: "video/mp4",
                     ready_path: PreviewReadyPath::Proxy,
                     media_origin_ms,
-                    window,
+                    window: hit.meta.range_ms.or(window),
                 });
             }
             let encoder = params.tools.preferred_encoder.ok_or_else(|| AppError {
@@ -814,7 +974,24 @@ pub fn acquire_source_for_cut(
                 range_ms: None,
             };
             let now = now_utc_secs();
-            match cache.lookup(CacheKind::Sources, &key, now) {
+            let hit_direct = cache.lookup(CacheKind::Sources, &key, now);
+            let effective_lookup = match hit_direct {
+                CacheLookup::Miss if source.has_hdr == Some(false) => {
+                    if let Pick::Encode(q) = pick {
+                        let copy_key = CacheKey {
+                            platform: source.platform,
+                            media_id: source.media_id.clone(),
+                            format_key: quality_format_key(Pick::Copy(q)),
+                            range_ms: None,
+                        };
+                        cache.lookup(CacheKind::Sources, &copy_key, now)
+                    } else {
+                        CacheLookup::Miss
+                    }
+                }
+                other => other,
+            };
+            match effective_lookup {
                 CacheLookup::Hit(hit) => Ok((hit.lease.path().to_path_buf(), Some(hit.lease))),
                 CacheLookup::Changed(err) => Err(err),
                 CacheLookup::Miss => {
@@ -917,10 +1094,12 @@ fn download_source(
             DownloadRange::WithCookies(cookie) => Fetch::WithCookies(cookie),
         };
         let args = ytdlp.download(source_url, pick, fetch);
+        let is_section = matches!(range, DownloadRange::Section(_, _));
         let finished_line: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
         let fin_clone = Arc::clone(&finished_line);
         let progress_tracker = Arc::new(Mutex::new(DownloadProgress::new(vec![None, None])));
         let prog_clone = Arc::clone(&progress_tracker);
+        let reporter = ctx.progress_reporter();
         let res = ctx.run_process(
             &tools.yt_dlp,
             args,
@@ -930,8 +1109,15 @@ fn download_source(
                 if let Some(parsed) = DownloadLine::parse(line) {
                     match parsed {
                         DownloadLine::Received(rec) => {
-                            if let Ok(mut guard) = prog_clone.lock() {
-                                let _ = guard.update(&rec);
+                            if is_section {
+                                reporter.report(JobState::Fetching, None, Some(rec.bytes), None);
+                            } else if let Ok(mut guard) = prog_clone.lock() {
+                                let pct = guard.update(&rec);
+                                let eta = rec
+                                    .seconds_left
+                                    .filter(|s| s.is_finite() && *s >= 0.0)
+                                    .map(|s| s.round() as u64);
+                                reporter.report(JobState::Fetching, pct, Some(rec.bytes), eta);
                             }
                         }
                         DownloadLine::Finished {
@@ -1226,6 +1412,48 @@ fn append_output_qc_checks(checks: &mut Vec<QcCheck>, out: &MediaInfo, is_precis
     }
 }
 
+pub fn measure_and_build_loudnorm(
+    ffmpeg_path: &Path,
+    source: &Path,
+    seek_us: u64,
+    duration_us: u64,
+    workspace: &Path,
+    cancel: &CancelToken,
+) -> Option<String> {
+    let stats = Running::start(
+        ffmpeg_path,
+        loudness::measure_args(source, seek_us, duration_us),
+        workspace,
+    )
+    .and_then(|r| r.wait_for_output(cancel, Some(LOUDNESS_MEASURE_TIMEOUT)))
+    .ok()
+    .filter(|fin| fin.status.success())
+    .and_then(|fin| loudness::parse_stats(&fin.log));
+    loudness::build_filter(stats.as_ref())
+}
+
+pub fn probe_keyframe_before_ms(
+    ffprobe_path: &Path,
+    media: &Path,
+    workspace: &Path,
+    time_base: TimeBase,
+    in_ms: u64,
+    cancel: &CancelToken,
+) -> Option<u64> {
+    let run = |around: Option<(u64, u64)>| -> Option<u64> {
+        let finished = Running::start(ffprobe_path, ffprobe::frames(media, around), workspace)
+            .ok()?
+            .wait_for_output(cancel, Some(PROBE_TIMEOUT))
+            .ok()?;
+        if !finished.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&finished.stdout);
+        ffprobe::read_keyframe_before_ms(&text, time_base, in_ms)
+    };
+    run(Some((in_ms, in_ms.saturating_add(1_000)))).or_else(|| run(None))
+}
+
 fn replace_extension(name: &str, ext: &str) -> String {
     match name.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => format!("{stem}.{ext}"),
@@ -1412,6 +1640,7 @@ mod tests {
                 duration_precision: DurationPrecision::Exact,
                 preview_tier: PreviewTier::L,
                 login_required: false,
+                has_hdr: Some(false),
                 raw_lookup_json: None,
             },
             window: Some(window),
@@ -1425,6 +1654,8 @@ mod tests {
                 allow_remote_components: false,
                 preferred_encoder: Some(Encoder::Libx264),
                 hdr_available: false,
+                loudnorm_available: false,
+                missing_qc_filters: Vec::new(),
             },
             paths: paths.clone(),
         };
@@ -1481,6 +1712,207 @@ mod tests {
         )
         .unwrap();
         assert_eq!(info.video[0].codec, "h264");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extended_qc_and_loudness_measure_run_on_real_ffmpeg_media() {
+        use std::process::Command;
+
+        fn find_tool(name: &str) -> PathBuf {
+            let paths = std::env::var_os("PATH").unwrap();
+            std::env::split_paths(&paths)
+                .map(|dir| {
+                    dir.join(name)
+                        .with_extension(std::env::consts::EXE_EXTENSION)
+                })
+                .find(|p| p.is_file())
+                .unwrap_or_else(|| panic!("{name} not found on PATH"))
+        }
+
+        let ffmpeg = find_tool("ffmpeg");
+        let ffprobe = find_tool("ffprobe");
+        let root =
+            std::env::temp_dir().join(format!("ask2clip_qc_loudness_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let loud_clip = root.join("loud_tone.mp4");
+        let st1 = Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=30:duration=2",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                loud_clip.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st1.success());
+
+        let cancel = CancelToken::default();
+        let norm_filter =
+            measure_and_build_loudnorm(&ffmpeg, &loud_clip, 0, 2_000_000, &root, &cancel)
+                .expect("audible tone should yield loudness filter");
+        assert!(
+            norm_filter.contains("loudnorm=") || norm_filter.contains("alimiter="),
+            "unexpected filter: {norm_filter}"
+        );
+
+        let info = probe_media_info(&ffprobe, &loud_clip, &root, &cancel).unwrap();
+        let src = ffmpeg::Source::new(&loud_clip, &info).unwrap();
+        let frames = probe_video_frames(
+            &ffprobe,
+            &loud_clip,
+            &root,
+            info.video[0].time_base,
+            0,
+            2_000_000,
+            &cancel,
+        )
+        .unwrap();
+        let plan = precise_cut(
+            frames,
+            info.video[0].time_base,
+            info.start_us.unwrap_or(0),
+            info.video[0].average_rate,
+            (0, 1_500),
+        )
+        .unwrap();
+        let plain_out = root.join("plain_short.mp4");
+        assert_eq!(
+            ffmpeg::precise_cut(&src, &plan, Encoder::Libx264, &plain_out),
+            ffmpeg::precise_cut_with_audio(&src, &plan, Encoder::Libx264, None, &plain_out)
+        );
+        let norm_out = root.join("norm_short.mp4");
+        let norm_run = Running::start(
+            &ffmpeg,
+            ffmpeg::precise_cut_with_audio(
+                &src,
+                &plan,
+                Encoder::Libx264,
+                Some(&norm_filter),
+                &norm_out,
+            ),
+            &root,
+        )
+        .unwrap()
+        .wait_for_output(&cancel, Some(ENCODE_TIMEOUT))
+        .unwrap();
+        assert!(
+            norm_run.status.success(),
+            "norm encode failed: {}",
+            norm_run.log
+        );
+        let norm_info = probe_media_info(&ffprobe, &norm_out, &root, &cancel).unwrap();
+        assert_eq!(
+            evaluate_stream_start(
+                norm_info.video.first().and_then(|v| v.start_us),
+                norm_info.audio.first().and_then(|a| a.start_us),
+            )
+            .result,
+            QcResult::Pass
+        );
+
+        let dur_us = u64::try_from(info.duration_us.unwrap()).unwrap();
+        let checks = run_extended_qc(&ExtendedQcInput {
+            ffmpeg_path: &ffmpeg,
+            media_path: &loud_clip,
+            workspace_dir: &root,
+            cancel: &cancel,
+            duration_us: dur_us,
+            has_audio: true,
+            source_has_audio: true,
+            missing_qc_filters: &[],
+            check_video_anomalies: true,
+        });
+        let rms_check = checks
+            .iter()
+            .find(|c| c.id == QcCheckId::BoundaryRms)
+            .expect("BoundaryRms check missing");
+        assert_eq!(rms_check.result, QcResult::Warn);
+
+        let black_silent = root.join("black_silent.mp4");
+        let st2 = Command::new(&ffmpeg)
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=320x180:r=25:d=4",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-t",
+                "4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                black_silent.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st2.success());
+        assert!(
+            measure_and_build_loudnorm(&ffmpeg, &black_silent, 0, 4_000_000, &root, &cancel)
+                .is_none(),
+            "silent clip must skip loudness normalization"
+        );
+        let checks2 = run_extended_qc(&ExtendedQcInput {
+            ffmpeg_path: &ffmpeg,
+            media_path: &black_silent,
+            workspace_dir: &root,
+            cancel: &cancel,
+            duration_us: 4_000_000,
+            has_audio: true,
+            source_has_audio: true,
+            missing_qc_filters: &[],
+            check_video_anomalies: true,
+        });
+        assert_eq!(
+            checks2
+                .iter()
+                .find(|c| c.id == QcCheckId::BlackOrFreeze)
+                .unwrap()
+                .result,
+            QcResult::Warn
+        );
+        assert_eq!(
+            checks2
+                .iter()
+                .find(|c| c.id == QcCheckId::SilentOutput)
+                .unwrap()
+                .result,
+            QcResult::Warn
+        );
+        assert_eq!(
+            checks2
+                .iter()
+                .find(|c| c.id == QcCheckId::DeadTail)
+                .unwrap()
+                .result,
+            QcResult::Warn
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -164,6 +164,34 @@ pub fn read_frames(csv: &str) -> Option<Vec<SourceFrame>> {
     Some(frames)
 }
 
+pub fn read_keyframe_before_ms(csv: &str, time_base: TimeBase, in_ms: u64) -> Option<u64> {
+    if time_base.den == 0 {
+        return None;
+    }
+    let mut latest_ms: Option<u64> = None;
+    for line in csv.lines().filter(|line| !line.trim().is_empty()) {
+        let mut fields = line.trim().split(',');
+        let (Some(pts_s), Some(_dur), Some(flags)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if flags.contains('D') || !flags.contains('K') {
+            continue;
+        }
+        let Ok(pts) = pts_s.parse::<i64>() else {
+            continue;
+        };
+        let ms_i128 =
+            (i128::from(pts) * i128::from(time_base.num) * 1000) / i128::from(time_base.den);
+        if let Ok(ms) = u64::try_from(ms_i128.max(0))
+            && ms <= in_ms
+        {
+            latest_ms = Some(latest_ms.map_or(ms, |prev| prev.max(ms)));
+        }
+    }
+    latest_ms
+}
+
 /// Start and end of a stream in ticks. MKV files do not store them.
 pub fn read_span(csv: &str) -> Option<(i64, i64)> {
     let times = csv.lines().filter_map(|line| {

@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -11,13 +12,15 @@ use crate::edl::{ClipEdl, Composite, ExportMode, Fit, Fps, Frame};
 use crate::engine::failure::{Private, Stage, ffmpeg_error};
 use crate::engine::ffmpeg::{self, Canvas, ClipLength, Color, Encoder};
 use crate::engine::ffprobe::MediaInfo;
+use crate::engine::progress::EncodeProgress;
 use crate::engine::ytdlp::Pick;
 use crate::geometry::{display_ratio, output_size};
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind, composite_output_name};
 use crate::media_pipeline::{
-    SourceDescriptor, ToolRuntime, acquire_source_for_cut, probe_media_info, probe_video_frames,
-    verify_stream_coverage,
+    SourceDescriptor, ToolRuntime, acquire_source_for_cut, measure_and_build_loudnorm,
+    probe_media_info, probe_video_frames, verify_stream_coverage,
 };
+use crate::qc::{ExtendedQcInput, evaluate_fps, evaluate_stream_start, run_extended_qc};
 use crate::storage::cache::CacheStore;
 use crate::storage::{StoragePaths, now_utc_secs};
 use crate::time::{FrameRate, precise_cut};
@@ -236,8 +239,14 @@ pub fn run_composite_export(
 
     let mut chosen_encoder = primary_encoder;
     let mut stage_b_done = false;
+    let mut total_cloned_frames = 0u64;
+    let any_source_has_audio = stage_a
+        .iter()
+        .any(|(_, info, _, _, _)| !info.audio.is_empty());
+    let total_clips = stage_a.len().max(1) as f64;
     for attempt in 0..2 {
         let mut failed_hw = false;
+        total_cloned_frames = 0;
         for (idx, (path, info, in_ms, eff_out_ms, _)) in stage_a.iter().enumerate() {
             ctx.check_cancelled()?;
             let src = ffmpeg::Source::new(path, info).ok_or_else(|| AppError {
@@ -278,9 +287,32 @@ pub fn run_composite_export(
                 retryable: false,
                 detail_redacted: "no frames in composite clip range".into(),
             })?;
+            if cut_plan.held.is_none() && cut_plan.frames < frame_counts[idx] {
+                total_cloned_frames = total_cloned_frames
+                    .saturating_add(frame_counts[idx].saturating_sub(cut_plan.frames));
+            }
+
+            let norm_filter = if params.edl.export.normalize_loudness.unwrap_or(false)
+                && src.has_audio
+                && params.tools.loudnorm_available
+            {
+                let audio_seek_us = cut_plan
+                    .seek_us
+                    .saturating_add(cut_plan.held.map_or(0, |h| h.skip_us));
+                measure_and_build_loudnorm(
+                    &params.tools.ffmpeg,
+                    path,
+                    audio_seek_us,
+                    cut_plan.length_us,
+                    ctx.workspace_dir(),
+                    ctx.cancel_token(),
+                )
+            } else {
+                None
+            };
 
             let clip_out = ctx.workspace_dir().join(ffmpeg::clip_name(idx));
-            let args = ffmpeg::composite_clip(
+            let args = ffmpeg::composite_clip_with_audio(
                 &src,
                 &cut_plan,
                 ClipLength {
@@ -289,6 +321,7 @@ pub fn run_composite_export(
                 },
                 &canvas,
                 chosen_encoder,
+                norm_filter.as_deref(),
                 &clip_out,
             )
             .ok_or_else(|| AppError {
@@ -296,12 +329,28 @@ pub fn run_composite_export(
                 retryable: false,
                 detail_redacted: "cannot fit clip onto composite canvas".into(),
             })?;
+            let planned_us = cut_plan.length_us;
+            let enc_progress = Arc::new(Mutex::new(EncodeProgress::default()));
+            let enc_clone = Arc::clone(&enc_progress);
+            let reporter = ctx.progress_reporter();
             let res = ctx.run_process(
                 &params.tools.ffmpeg,
                 args,
                 Some(ENCODE_TIMEOUT),
                 None,
-                |_| {},
+                move |line| {
+                    if let Ok(mut guard) = enc_clone.lock()
+                        && let Some(enc) = guard.line(line)
+                    {
+                        let overall = (idx as f64 + enc.share(planned_us)) / total_clips;
+                        reporter.report(
+                            JobState::Processing,
+                            Some(overall.min(1.0)),
+                            Some(enc.total_size),
+                            None,
+                        );
+                    }
+                },
             )?;
             if !res.status.success() {
                 if attempt == 0 && chosen_encoder != Encoder::Libx264 {
@@ -313,7 +362,7 @@ pub fn run_composite_export(
             }
             ctx.report_progress(
                 JobState::Processing,
-                Some((idx + 1) as f64 / stage_a.len() as f64),
+                Some((idx + 1) as f64 / total_clips),
                 None,
                 None,
             );
@@ -374,7 +423,9 @@ pub fn run_composite_export(
         &resolved,
         cum_frames,
         any_eof_adjusted,
-        &params.tools.ffprobe,
+        total_cloned_frames,
+        any_source_has_audio,
+        &params.tools,
         &staged,
         ctx.workspace_dir(),
         ctx.cancel_token(),
@@ -408,7 +459,9 @@ fn build_composite_qc(
     spec: &ResolvedCompositeSpec,
     expected_frames: u64,
     any_eof_adjusted: bool,
-    ffprobe_path: &Path,
+    cloned_frames: u64,
+    any_source_has_audio: bool,
+    tools: &ToolRuntime,
     staged: &Path,
     workspace: &Path,
     cancel: &crate::process::CancelToken,
@@ -477,8 +530,10 @@ fn build_composite_qc(
             measured: None,
         });
 
+        checks.push(evaluate_fps(v.average_rate, spec.fps_num, spec.fps_den));
+
         if let Ok(frames) = probe_video_frames(
-            ffprobe_path,
+            &tools.ffprobe,
             staged,
             workspace,
             v.time_base,
@@ -539,6 +594,38 @@ fn build_composite_qc(
             reason: Some("one or more clips adjusted to approx stream end".into()),
             measured: None,
         });
+    }
+
+    checks.push(evaluate_stream_start(
+        out.video.first().and_then(|v| v.start_us),
+        out.audio.first().and_then(|a| a.start_us),
+    ));
+
+    checks.push(QcCheck {
+        id: QcCheckId::ClonedFrames,
+        result: if cloned_frames > 0 {
+            QcResult::Warn
+        } else {
+            QcResult::Pass
+        },
+        reason: (cloned_frames > 0).then(|| format!("cloned {cloned_frames} trailing frame(s)")),
+        measured: Some(cloned_frames as f64),
+    });
+
+    if let Some(dur_us) = out.duration_us.and_then(|d| u64::try_from(d).ok())
+        && dur_us > 0
+    {
+        checks.extend(run_extended_qc(&ExtendedQcInput {
+            ffmpeg_path: &tools.ffmpeg,
+            media_path: staged,
+            workspace_dir: workspace,
+            cancel,
+            duration_us: dur_us,
+            has_audio: !out.audio.is_empty(),
+            source_has_audio: any_source_has_audio,
+            missing_qc_filters: &tools.missing_qc_filters,
+            check_video_anomalies: true,
+        }));
     }
 
     QcReceipt { checks }

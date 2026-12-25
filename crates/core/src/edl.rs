@@ -79,6 +79,9 @@ pub struct ExportSettings {
     pub quality: Quality,
     /// Kept but unused while `mode` is `individual`.
     pub composite: Option<Composite>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub normalize_loudness: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

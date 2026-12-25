@@ -257,6 +257,99 @@ impl CacheStore {
         }
     }
 
+    pub fn lookup_covering(
+        &self,
+        kind: CacheKind,
+        platform: Platform,
+        media_id: &str,
+        format_key: &str,
+        required: (u64, u64),
+        now_secs: u64,
+    ) -> CacheLookup {
+        let _io_guard = self.io_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = self.dir_for(kind);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return CacheLookup::Miss;
+        };
+        let mut best: Option<(u64, PathBuf, PathBuf, CacheEntryMeta)> = None;
+        for entry in entries.flatten() {
+            let meta_path = entry.path();
+            if meta_path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(fs_meta) = fs::symlink_metadata(&meta_path) else {
+                continue;
+            };
+            if !fs_meta.is_file()
+                || is_symlink_or_reparse_meta(&fs_meta)
+                || is_cloud_placeholder_meta(&fs_meta)
+            {
+                continue;
+            }
+            let Ok(parsed) = read_meta(&meta_path) else {
+                continue;
+            };
+            if parsed.schema_version != CACHE_META_SCHEMA_VERSION
+                || parsed.key.platform != platform
+                || parsed.key.media_id != media_id
+                || parsed.key.format_key != format_key
+                || is_expired(kind, &parsed, now_secs)
+            {
+                continue;
+            }
+            let Some((start_ms, end_ms)) = parsed.range_ms else {
+                continue;
+            };
+            if start_ms > required.0 || end_ms < required.1 {
+                continue;
+            }
+            let Some(stem) = meta_path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let data_path = dir.join(stem);
+            let Ok(data_meta) = fs::symlink_metadata(&data_path) else {
+                continue;
+            };
+            if !data_meta.is_file()
+                || is_symlink_or_reparse_meta(&data_meta)
+                || is_cloud_placeholder_meta(&data_meta)
+            {
+                continue;
+            }
+            let span = end_ms.saturating_sub(start_ms);
+            if best
+                .as_ref()
+                .is_none_or(|(best_span, _, _, _)| span < *best_span)
+            {
+                best = Some((span, data_path, meta_path, parsed));
+            }
+        }
+
+        let Some((_, data_path, meta_path, mut meta)) = best else {
+            return CacheLookup::Miss;
+        };
+        let Ok(mut file) = open_file_no_follow(&data_path) else {
+            return CacheLookup::Miss;
+        };
+        if file.try_lock_shared().is_err() {
+            return CacheLookup::Miss;
+        }
+        match verify_fingerprint_on_file(&mut file, &meta.fingerprint) {
+            Ok(FingerprintStatus::MatchedFast | FingerprintStatus::MatchedAfterFullHash) => {
+                meta.last_used_at_secs = now_secs;
+                let _ = write_meta(&meta_path, &meta);
+                let lease = self.register_lease(data_path, file);
+                CacheLookup::Hit(Box::new(CacheHit { meta, lease }))
+            }
+            Ok(FingerprintStatus::Changed) => CacheLookup::Changed(AppError {
+                code: ErrorCode::InputChangedDuringJob,
+                retryable: true,
+                detail_redacted: "cached input file content changed".into(),
+            }),
+            Err(error) => CacheLookup::Changed(error),
+        }
+    }
+
     pub fn usage(&self, kind: Option<CacheKind>) -> io::Result<CacheUsage> {
         let mut usage = CacheUsage::default();
         let kinds: &[CacheKind] = match kind {
@@ -716,6 +809,56 @@ mod tests {
         store.clear(None).unwrap();
         assert!(webview_file.exists());
         assert_eq!(store.usage(None).unwrap().total_bytes(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lookup_covering_reuses_superset_proxy_window_and_rejects_partial() {
+        let (root, paths) = test_paths("covering");
+        let store = CacheStore::new(paths);
+        let stage = root.join("win.mp4");
+        fs::write(&stage, vec![b'x'; 2048]).unwrap();
+        let wide_key = CacheKey {
+            platform: Platform::Youtube,
+            media_id: "dQw4w9WgXcQ".into(),
+            format_key: "preview:480".into(),
+            range_ms: Some((60_000, 120_000)),
+        };
+        store
+            .put(
+                CacheKind::Proxies,
+                wide_key,
+                Some("18".into()),
+                Some("mp4".into()),
+                &stage,
+                500,
+            )
+            .unwrap();
+
+        match store.lookup_covering(
+            CacheKind::Proxies,
+            Platform::Youtube,
+            "dQw4w9WgXcQ",
+            "preview:480",
+            (70_000, 110_000),
+            510,
+        ) {
+            CacheLookup::Hit(hit) => assert_eq!(hit.meta.range_ms, Some((60_000, 120_000))),
+            other => panic!("expected covering hit, got {other:?}"),
+        }
+
+        assert!(matches!(
+            store.lookup_covering(
+                CacheKind::Proxies,
+                Platform::Youtube,
+                "dQw4w9WgXcQ",
+                "preview:480",
+                (50_000, 110_000),
+                510,
+            ),
+            CacheLookup::Miss
+        ));
+
         let _ = fs::remove_dir_all(&root);
     }
 

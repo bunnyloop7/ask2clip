@@ -323,6 +323,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `export.mode` | `individual` \| `composite`. `individual`이면 `composite`는 `null`일 수 있다(값이 남아 있어도 개별 내보내기에서는 무시). `composite`이면 `export.composite`는 필수이고 `export.cut`은 반드시 `"precise"`여야 한다(`composite` + `fast` 조합은 `EDL_INVALID`로 거부) |
 | `export.quality` | `"original"` 또는 `{ "max_short_edge": 2160 \| 1440 \| 1080 \| 720 \| 480 }`. 가로·세로 중 **짧은 변** 기준이다 |
 | `export.cut` | `fast` \| `precise` |
+| `export.normalize_loudness` | 선택 불리언(기본 `false`). `true`이면 정밀 컷·합본 오디오를 2-pass EBU R128(-14 LUFS / -1.5 dBTP, 피크 초과 시 리미터 폴백)로 정규화한다 |
 | `export.composite.frame` | `{ kind: "fixed", aspect, width, height }` 또는 `{ kind: "match_first_clip", short_edge }`. `width`·`height`는 짝수 정수 `144 ~ 3840`이고 `aspect`와 아래 기하 식의 결과가 일치해야 한다. `short_edge`는 `2160 \| 1440 \| 1080 \| 720 \| 480` |
 | `export.composite.fps` | `{ kind: "fixed", num, den }` 또는 `{ kind: "match_first_clip" }`. 허용 값은 `24000/1001`, `24/1`, `25/1`, `30000/1001`, `30/1`, `50/1`, `60000/1001`, `60/1` |
 | `export.composite` 나머지 | `fit`·코덱·컨테이너는 열거형 |
@@ -433,10 +434,12 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `edl_apply_ops` | 공통 | `{ base_rev, ops[] }` → `{ rev, affected_clip_ids?, affected_source_ids? }` | 충돌 시 `EDL_REVISION_CONFLICT` |
 | `edl_undo` / `edl_redo` | 공통 | → `{ rev }` | |
 | `edl_export_file` / `edl_import_file` | workbench | 네이티브 파일 대화상자는 Rust가 연다 | WebView에 경로 노출 없음. 불러오기는 보드 교체 |
+| `edl_export_nle` | workbench | `{ format: fcpxml \| srt }` → `boolean` | 보드 클립을 FCPXML 타임라인 또는 0초 재매핑 `.srt` 자막으로 저장(로컬 경로 비노출) |
 | `search_sources` | workbench | `{ request_id, queries[] }` → `Candidate[]` | Mode 0 키워드 또는 AI 검색 계획. 목록 검색이라 자막·챕터 정보가 없다(문서 03 §4.2의 후보 흐름) |
 | `request_cancel` | 공통 | `{ request_id }` | 조회·검색 취소. 프로세스 트리까지 종료 |
 | `fetch_transcripts` | 공통 | `{ items: [{ source_key, lang? }] }` → `job_id` | 영상마다 언어가 다르므로 항목별로 지정한다. `lang`이 없으면 문서 03 §3.3 규칙으로 고른다. 일부 실패는 항목별 오류로 남긴다 |
 | `transcript_get` | 공통 | `{ source_key, lang, range? }` → `Cue[]` | 문장 경계 맞춤·근거 표시용 |
+| `transcript_export_srt` | 공통 | `{ source_key, lang?, range? }` → `boolean` | 단일 소스의 자막(또는 지정 구간 0초 재매핑)을 `.srt`로 저장 |
 | `transcript_search_local` | 공통 | `{ source_key, terms[] }` → `Hit[]` | Mode 0, 토큰 0 |
 | `ai_get_gate_status` | 공통 | → 백엔드별 `{ adapter_support, connection_status, user_consent }` | |
 | `ai_diagnose_backend` | workbench | `{ backend, live_probe, approval? }` → 진단 결과 | `live_probe=false`는 무료 진단, `true`는 한도 소비 고지·별도 승인 후 1회 실호출 |

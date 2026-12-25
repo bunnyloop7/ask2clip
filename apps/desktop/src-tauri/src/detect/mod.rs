@@ -61,6 +61,22 @@ enum ClipboardRead {
     Empty,
 }
 
+fn detected_url_with_hint(normalized: &ask2clip_core::source::NormalizedUrl) -> String {
+    if normalized.platform == ask2clip_core::dto::Platform::Youtube
+        && let Some(ms) = normalized.start_hint_ms
+        && ms >= 1000
+        && !normalized.canonical_url.contains("t=")
+    {
+        let sep = if normalized.canonical_url.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        return format!("{}{sep}t={}", normalized.canonical_url, ms / 1000);
+    }
+    normalized.canonical_url.clone()
+}
+
 pub fn detect_source_url(address_bar_enabled: bool) -> DetectResult {
     let mut skipped = None;
     match read_clipboard_once() {
@@ -69,7 +85,7 @@ pub fn detect_source_url(address_bar_enabled: bool) -> DetectResult {
                 && let Ok(normalized) = normalize_url(&text, UrlInputOrigin::Clipboard)
             {
                 return DetectResult {
-                    url: Some(normalized.canonical_url),
+                    url: Some(detected_url_with_hint(&normalized)),
                     via: DetectVia::Clipboard,
                     skipped: None,
                 };
@@ -84,7 +100,7 @@ pub fn detect_source_url(address_bar_enabled: bool) -> DetectResult {
         && let Ok(normalized) = normalize_url(&raw, UrlInputOrigin::AddressBar)
     {
         return DetectResult {
-            url: Some(normalized.canonical_url),
+            url: Some(detected_url_with_hint(&normalized)),
             via: DetectVia::Accessibility,
             skipped: None,
         };
@@ -293,6 +309,38 @@ mod tests {
             Some(1)
         )]));
         assert!(!is_windows_private_clipboard(&[("CF_UNICODETEXT", None)]));
+    }
+
+    #[test]
+    fn youtube_clipboard_detection_preserves_start_timestamp_only() {
+        let norm = normalize_url(
+            "https://youtu.be/dQw4w9WgXcQ?si=tracking123&t=125",
+            UrlInputOrigin::Clipboard,
+        )
+        .unwrap();
+        let detected = detected_url_with_hint(&norm);
+        assert_eq!(
+            detected,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=125"
+        );
+        let roundtrip = normalize_url(&detected, UrlInputOrigin::Manual).unwrap();
+        assert_eq!(roundtrip.canonical_url, norm.canonical_url);
+        assert_eq!(roundtrip.media_id, norm.media_id);
+        assert_eq!(roundtrip.start_hint_ms, Some(125_000));
+
+        let shorts = normalize_url(
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ?t=42",
+            UrlInputOrigin::Clipboard,
+        )
+        .unwrap();
+        let shorts_detected = detected_url_with_hint(&shorts);
+        let shorts_rt = normalize_url(&shorts_detected, UrlInputOrigin::Manual).unwrap();
+        assert_eq!(
+            shorts_rt.canonical_url,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert_eq!(shorts_rt.media_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(shorts_rt.start_hint_ms, Some(42_000));
     }
 
     #[test]

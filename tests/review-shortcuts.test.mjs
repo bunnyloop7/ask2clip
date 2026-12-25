@@ -1,9 +1,12 @@
 import * as fc from 'fast-check';
 import { describe, expect, test } from 'vitest';
 import {
+  buildFixedFrame,
   chapterToRange,
   clampClipRange,
   cuesToRange,
+  describeCompositeOutput,
+  findActiveCueIndex,
   findHeatmapPeaks,
   formatCitation,
   isTargetInPreviewWindow,
@@ -12,11 +15,14 @@ import {
   MAX_BOARD_CLIP_MS,
   MIN_CLIP_MS,
   nextHeatmapPeak,
+  nudgeRangeEdge,
   PLAYBACK_RATES,
   previewWindowForTarget,
   resolveShortcut,
   sanitizeInlineText,
+  snapRangeToCues,
   stepPlaybackRate,
+  storyboardTileAt,
 } from '../packages/core/src';
 
 const baseKey = {
@@ -273,14 +279,14 @@ describe('IME-safe shortcuts', () => {
 });
 
 describe('L-tier preview window navigation', () => {
-  test('computes clamped 60s preview windows across source duration', () => {
+  test('computes clamped 60s preview windows with 15s lead-in across source duration', () => {
     expect(previewWindowForTarget(0, 300_000)).toEqual({
       in_ms: 0,
       out_ms: L_PREVIEW_WINDOW_MS,
     });
     expect(previewWindowForTarget(125_000, 300_000)).toEqual({
-      in_ms: 125_000,
-      out_ms: 185_000,
+      in_ms: 110_000,
+      out_ms: 170_000,
     });
     expect(previewWindowForTarget(280_000, 300_000)).toEqual({
       in_ms: 240_000,
@@ -304,5 +310,81 @@ describe('L-tier preview window navigation', () => {
     expect(isTargetInPreviewWindow(239_999, tail, 300_000)).toBe(false);
     expect(isTargetInPreviewWindow(300_000, tail, 300_000)).toBe(true);
     expect(isTargetInPreviewWindow(10_000, null, 300_000)).toBe(false);
+  });
+});
+
+describe('transcript sync, snap, handle nudging, storyboards, and composite presets', () => {
+  const sampleCues = [
+    { start_ms: 1_000, end_ms: 3_200, text: 'First sentence' },
+    { start_ms: 3_500, end_ms: 6_800, text: 'Second sentence' },
+    { start_ms: 7_200, end_ms: 10_400, text: 'Third sentence' },
+  ];
+
+  test('finds active cue index via binary search', () => {
+    expect(findActiveCueIndex(sampleCues, 500)).toBe(-1);
+    expect(findActiveCueIndex(sampleCues, 1_000)).toBe(0);
+    expect(findActiveCueIndex(sampleCues, 3_199)).toBe(0);
+    expect(findActiveCueIndex(sampleCues, 3_300)).toBe(-1);
+    expect(findActiveCueIndex(sampleCues, 7_200)).toBe(2);
+    expect(findActiveCueIndex(sampleCues, 10_400)).toBe(-1);
+  });
+
+  test('snaps clip edges to enclosing or nearby cue boundaries', () => {
+    expect(snapRangeToCues(sampleCues, 1_500, 6_000, 20_000, MAX_BOARD_CLIP_MS)).toEqual({
+      inMs: 1_000,
+      outMs: 6_800,
+      clamped: false,
+      reasons: [],
+    });
+  });
+
+  test('nudges active handle while preserving min and max bounds', () => {
+    expect(nudgeRangeEdge(2_000, 5_000, 'in', -100, 10_000)).toEqual({
+      inMs: 1_900,
+      outMs: 5_000,
+    });
+    expect(nudgeRangeEdge(4_800, 5_000, 'in', 500, 10_000)).toEqual({
+      inMs: 4_500,
+      outMs: 5_000,
+    });
+    expect(nudgeRangeEdge(2_000, 9_800, 'out', 1_000, 10_000)).toEqual({
+      inMs: 2_000,
+      outMs: 10_000,
+    });
+  });
+
+  test('resolves storyboard sprite grid coordinates for hover timestamps', () => {
+    const sprites = [
+      {
+        media_token: 'tok1',
+        cols: 5,
+        rows: 5,
+        tile_w: 160,
+        tile_h: 90,
+        start_ms: 0,
+        interval_ms: 2_000,
+        count: 25,
+      },
+    ];
+    expect(storyboardTileAt(sprites, 13_000)).toMatchObject({
+      col: 1,
+      row: 1,
+      tileIndex: 6,
+    });
+  });
+
+  test('builds fixed aspect frames and formats composite output summary', () => {
+    const frame = buildFixedFrame('4:5', 1080);
+    expect(frame).toEqual({ kind: 'fixed', aspect: '4:5', width: 1080, height: 1350 });
+    expect(
+      describeCompositeOutput({
+        frame,
+        fps: { kind: 'fixed', num: 30000, den: 1001 },
+        fit: 'blur_pad',
+        video_codec: 'h264',
+        audio_codec: 'aac',
+        container: 'mp4',
+      }),
+    ).toBe('1080×1350 (4:5) · 29.97fps · blur_pad');
   });
 });

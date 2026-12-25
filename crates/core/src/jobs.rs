@@ -10,7 +10,7 @@ pub mod workspace;
 pub use cleaner::{CleanupReport, StartupCleaner};
 pub use engine::{
     ItemContext, ItemOutcome, JobEngine, JobEvent, JobProgress, JobRequest, JobSnapshot,
-    JobSnapshotItem,
+    JobSnapshotItem, ProgressReporter,
 };
 pub use filename::{
     PARTIAL_SUFFIX, clip_output_name, composite_output_name, numbered_candidate, partial_path,

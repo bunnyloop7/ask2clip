@@ -783,6 +783,32 @@ impl JobEngine {
     }
 }
 
+#[derive(Clone)]
+pub struct ProgressReporter {
+    engine: JobEngine,
+    job_id: String,
+    item_index: u32,
+}
+
+impl ProgressReporter {
+    pub fn report(
+        &self,
+        stage: JobState,
+        pct: Option<f64>,
+        bytes: Option<u64>,
+        eta_s: Option<u64>,
+    ) {
+        self.engine.emit_progress(JobProgress {
+            job_id: self.job_id.clone(),
+            item_index: self.item_index,
+            stage,
+            pct,
+            bytes,
+            eta_s,
+        });
+    }
+}
+
 pub struct ItemContext<'a> {
     engine: &'a JobEngine,
     job_id: &'a str,
@@ -836,6 +862,14 @@ impl<'a> ItemContext<'a> {
 
     pub fn acquire_slot(&self, kind: SlotKind) -> Result<SlotPermit, AppError> {
         self.engine.slots.acquire(kind, self.cancel)
+    }
+
+    pub fn progress_reporter(&self) -> ProgressReporter {
+        ProgressReporter {
+            engine: self.engine.clone(),
+            job_id: self.job_id.to_owned(),
+            item_index: self.item_index,
+        }
     }
 
     pub fn report_progress(
@@ -1039,6 +1073,43 @@ mod tests {
                 .count();
             assert_eq!(active, 0);
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn progress_reporter_emits_live_events_from_item_context() {
+        let (engine, root) = temp_engine();
+        let out_dir = root.join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let received: Arc<Mutex<Vec<JobProgress>>> = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = Arc::clone(&received);
+        engine.on_event(move |ev| {
+            if let JobEvent::Progress(p) = ev {
+                rec_clone.lock().unwrap().push(p);
+            }
+        });
+
+        let (job_id, _) = engine
+            .register(&simple_request(JobKind::QuickExport, &out_dir))
+            .unwrap();
+        let summary = engine.execute_registered(&job_id, None, |ctx, _| {
+            ctx.set_stage(JobState::Fetching)?;
+            let reporter = ctx.progress_reporter();
+            reporter.report(JobState::Fetching, Some(0.5), Some(1024), Some(2));
+            Ok(ItemOutcome {
+                output_name: None,
+                actual_in_ms: None,
+                actual_out_ms: None,
+                qc: None,
+            })
+        });
+        assert_eq!(summary.state, JobState::Completed);
+        let events = received.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].pct, Some(0.5));
+        assert_eq!(events[0].bytes, Some(1024));
+        assert_eq!(events[0].eta_s, Some(2));
 
         let _ = fs::remove_dir_all(&root);
     }

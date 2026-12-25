@@ -340,6 +340,11 @@ impl AppState {
         let hdr_available = scan
             .feature(FeatureId::HdrToSdr)
             .is_some_and(|f| f.available);
+        let ff_caps = scan.capabilities.get(&ToolId::Ffmpeg);
+        let loudnorm_available = ff_caps.is_some_and(|c| c.has_loudnorm_filters);
+        let missing_qc_filters = ff_caps
+            .map(|c| c.missing_qc_filters.clone())
+            .unwrap_or_default();
         Ok(ToolRuntime {
             yt_dlp,
             ffmpeg,
@@ -348,6 +353,8 @@ impl AppState {
             allow_remote_components: settings.tools.allow_remote_components,
             preferred_encoder: scan.preferred_encoder(),
             hdr_available,
+            loudnorm_available,
+            missing_qc_filters,
         })
     }
 
@@ -367,6 +374,7 @@ impl AppState {
             duration_precision: probed.info.duration_precision,
             preview_tier: probed.info.preview_tier,
             login_required: probed.info.login_required,
+            has_hdr: Some(probed.info.has_hdr),
             raw_lookup_json: Some(probed.raw_json),
         })
     }
@@ -622,6 +630,38 @@ impl AppState {
                 .map(|(_, v)| v.clone());
         }
         None
+    }
+
+    pub fn all_transcripts_by_source(&self) -> HashMap<String, Vec<Cue>> {
+        let inner = self.lock();
+        let mut keys: Vec<(&String, &String)> = inner
+            .transcripts
+            .keys()
+            .map(|(src, lang)| (src, lang))
+            .collect();
+        keys.sort_unstable();
+        let mut out = HashMap::new();
+        for (source_key, lang) in keys {
+            if out.contains_key(source_key) {
+                continue;
+            }
+            if let Some(preferred_lang) = inner
+                .sources
+                .get_fresh(source_key)
+                .and_then(|p| p.info.subtitles.first())
+                .map(|sub| sub.lang.as_str())
+                && let Some(preferred_cues) = inner
+                    .transcripts
+                    .get(&(source_key.clone(), preferred_lang.to_owned()))
+            {
+                out.insert(source_key.clone(), preferred_cues.clone());
+                continue;
+            }
+            if let Some(cues) = inner.transcripts.get(&(source_key.clone(), lang.clone())) {
+                out.insert(source_key.clone(), cues.clone());
+            }
+        }
+        out
     }
 
     pub fn platform_cookie_path(&self, platform: Platform) -> Option<PathBuf> {

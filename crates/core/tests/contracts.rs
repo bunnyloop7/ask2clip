@@ -208,6 +208,19 @@ fn edited_documents_must_stay_readable() {
 }
 
 #[test]
+fn optional_normalize_loudness_validates_in_clip_edl_schema_and_rust() {
+    let mut doc = example("clip-edl.docs");
+    doc["export"]["normalize_loudness"] = json!(true);
+    let parsed = edl::parse(doc.to_string().as_bytes()).unwrap();
+    assert_eq!(parsed.export.normalize_loudness, Some(true));
+    assert_eq!(edl::validate(&parsed), Ok(()));
+
+    let mut bad = example("clip-edl.docs");
+    bad["export"]["normalize_loudness"] = json!("yes");
+    assert!(edl::parse(bad.to_string().as_bytes()).is_err());
+}
+
+#[test]
 fn default_settings_match_the_document() {
     let docs = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../docs/02_ARCHITECTURE_AND_CONTRACTS.md");

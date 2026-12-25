@@ -22,6 +22,7 @@ use ask2clip_core::media_pipeline::{
     PreviewParams, QuickExportParams, SourceDescriptor, run_prepare_preview, run_quick_export,
 };
 use ask2clip_core::net::fetch_pinned_image_blocking;
+use ask2clip_core::nle::{generate_board_fcpxml, generate_board_srt, generate_range_srt};
 use ask2clip_core::process::Running;
 use ask2clip_core::source::{SourceUrl, UrlInputOrigin, normalize_url, parse_probe_json};
 use ask2clip_core::storage::cache::CacheKind;
@@ -70,11 +71,13 @@ pub const COMMAND_SCOPES: &[(&str, WindowScope)] = &[
     ("edl_undo", WindowScope::Common),
     ("edl_redo", WindowScope::Common),
     ("edl_export_file", WindowScope::WorkbenchOnly),
+    ("edl_export_nle", WindowScope::WorkbenchOnly),
     ("edl_import_file", WindowScope::WorkbenchOnly),
     ("search_sources", WindowScope::WorkbenchOnly),
     ("request_cancel", WindowScope::Common),
     ("fetch_transcripts", WindowScope::Common),
     ("transcript_get", WindowScope::Common),
+    ("transcript_export_srt", WindowScope::Common),
     ("transcript_search_local", WindowScope::Common),
     ("ai_get_gate_status", WindowScope::Common),
     ("ai_diagnose_backend", WindowScope::WorkbenchOnly),
@@ -678,6 +681,7 @@ pub fn quick_export(
     range: Option<TimeRangeArg>,
     quality: Quality,
     cut: Cut,
+    normalize_loudness: Option<bool>,
 ) -> Result<String, AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
     state.require_onboarding()?;
@@ -702,6 +706,7 @@ pub fn quick_export(
 
     let engine = state.job_engine();
     let cache = state.cache();
+    let norm_loudness = normalize_loudness.unwrap_or(false);
     let request = JobRequest {
         idempotency_key: Some(idempotency_key),
         parent_job_id: None,
@@ -715,9 +720,13 @@ pub fn quick_export(
                 output_dir: output_dir.clone(),
                 output_name: output_name.clone(),
                 estimated_bytes: None,
-                payload:
-                    serde_json::json!({ "range": range_tuple, "quality": quality, "cut": cut })
-                        .to_string(),
+                payload: serde_json::json!({
+                    "range": range_tuple,
+                    "quality": quality,
+                    "cut": cut,
+                    "normalize_loudness": norm_loudness,
+                })
+                .to_string(),
             }],
         },
         available_space_override: None,
@@ -731,6 +740,7 @@ pub fn quick_export(
             range: range_tuple,
             cut,
             quality,
+            normalize_loudness: norm_loudness,
             cookie_file,
             output_dir: output_dir.clone(),
             output_name,
@@ -998,6 +1008,71 @@ pub fn edl_export_file(
         code: ErrorCode::OutputWriteFailed,
         retryable: true,
         detail_redacted: "failed writing EDL file".into(),
+    })?;
+    Ok(true)
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NleExportFormat {
+    Fcpxml,
+    Srt,
+}
+
+#[tauri::command]
+pub fn edl_export_nle(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    format: NleExportFormat,
+) -> Result<bool, AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    let edl = state.board_snapshot()?;
+    if edl.sequence.is_empty() {
+        return Err(AppError {
+            code: ErrorCode::RangeInvalid,
+            retryable: false,
+            detail_redacted: "board has no clips to export".into(),
+        });
+    }
+    let (content, filter_label, ext, default_name) = match format {
+        NleExportFormat::Fcpxml => (
+            generate_board_fcpxml(&edl),
+            "Final Cut Pro XML",
+            "fcpxml",
+            "board.fcpxml",
+        ),
+        NleExportFormat::Srt => {
+            let transcripts = state.all_transcripts_by_source();
+            let srt = generate_board_srt(&edl, &transcripts);
+            if srt.trim().is_empty() {
+                return Err(AppError {
+                    code: ErrorCode::TranscriptUnavailable,
+                    retryable: true,
+                    detail_redacted: "no loaded transcript cues overlap the board clips".into(),
+                });
+            }
+            (srt, "SubRip Subtitle", "srt", "board.srt")
+        }
+    };
+    let Some(picked) = app
+        .dialog()
+        .file()
+        .add_filter(filter_label, &[ext])
+        .set_file_name(default_name)
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = picked.into_path().map_err(|_| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: false,
+        detail_redacted: "selected save path is not a filesystem path".into(),
+    })?;
+    fs::write(path, content.as_bytes()).map_err(|_| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: true,
+        detail_redacted: "failed writing NLE export file".into(),
     })?;
     Ok(true)
 }
@@ -1325,6 +1400,60 @@ pub fn transcript_get(
 }
 
 #[tauri::command]
+pub fn transcript_export_srt(
+    app: AppHandle,
+    window: WebviewWindow,
+    state: State<'_, AppState>,
+    source_key: String,
+    lang: Option<String>,
+    range: Option<TimeRangeArg>,
+) -> Result<bool, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    let cues = state
+        .get_transcript(&source_key, lang.as_deref().unwrap_or(""))
+        .ok_or_else(|| AppError {
+            code: ErrorCode::TranscriptUnavailable,
+            retryable: true,
+            detail_redacted: "transcript not loaded for this source".into(),
+        })?;
+    let (in_ms, out_ms) = match range {
+        Some(r) => (r.in_ms, r.out_ms),
+        None => {
+            let max_end = cues.iter().map(|c| c.end_ms).max().unwrap_or(0);
+            (0, max_end)
+        }
+    };
+    let srt = generate_range_srt(&cues, in_ms, out_ms);
+    if srt.trim().is_empty() {
+        return Err(AppError {
+            code: ErrorCode::TranscriptUnavailable,
+            retryable: false,
+            detail_redacted: "no subtitle cues in requested range".into(),
+        });
+    }
+    let Some(picked) = app
+        .dialog()
+        .file()
+        .add_filter("SubRip Subtitle", &["srt"])
+        .set_file_name("clip.srt")
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = picked.into_path().map_err(|_| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: false,
+        detail_redacted: "selected save path is not a filesystem path".into(),
+    })?;
+    fs::write(path, srt.as_bytes()).map_err(|_| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: true,
+        detail_redacted: "failed writing SRT file".into(),
+    })?;
+    Ok(true)
+}
+
+#[tauri::command]
 pub fn transcript_search_local(
     window: WebviewWindow,
     state: State<'_, AppState>,
@@ -1418,6 +1547,7 @@ pub fn export_board(
                     None,
                 ),
                 login_required: edl_src.login_required,
+                has_hdr: None,
                 raw_lookup_json: None,
             });
         let cookie_file = state.platform_cookie_path(desc.platform);
@@ -1440,6 +1570,7 @@ pub fn export_board(
                 "out_ms": clip.out_ms,
                 "cut": edl.export.cut,
                 "quality": edl.export.quality,
+                "normalize_loudness": edl.export.normalize_loudness.unwrap_or(false),
             })
             .to_string(),
         });
@@ -1449,6 +1580,7 @@ pub fn export_board(
                 range: Some((clip.in_ms, clip.out_ms)),
                 cut: edl.export.cut,
                 quality: edl.export.quality,
+                normalize_loudness: edl.export.normalize_loudness.unwrap_or(false),
                 cookie_file: cookie_file.clone(),
                 output_dir: output_dir.clone(),
                 output_name: out_name,
@@ -1900,11 +2032,13 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         edl_undo,
         edl_redo,
         edl_export_file,
+        edl_export_nle,
         edl_import_file,
         search_sources,
         request_cancel,
         fetch_transcripts,
         transcript_get,
+        transcript_export_srt,
         transcript_search_local,
         ai_get_gate_status,
         ai_diagnose_backend,
@@ -1947,7 +2081,7 @@ mod tests {
 
     #[test]
     fn window_guards_enforce_exact_scope_for_all_commands() {
-        assert_eq!(COMMAND_SCOPES.len(), 59);
+        assert_eq!(COMMAND_SCOPES.len(), 61);
         for &(name, scope) in COMMAND_SCOPES {
             let quick = check_window_allowed("quick", scope);
             let workbench = check_window_allowed("workbench", scope);

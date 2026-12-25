@@ -106,7 +106,8 @@
             }
           ]
         },
-        "composite": { "$ref": "#/$defs/composite" }
+        "composite": { "$ref": "#/$defs/composite" },
+        "normalize_loudness": { "type": "boolean" }
       },
       "if": { "properties": { "mode": { "const": "composite" } } },
       "then": { "properties": { "cut": { "const": "precise" }, "composite": { "type": "object" } } }
