@@ -195,6 +195,7 @@ pub fn detect_package_manager() -> Option<(ToolManager, PathBuf)> {
 }
 
 pub fn filtered_manager_env() -> Vec<(OsString, OsString)> {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
     let mut vars: Vec<(OsString, OsString)> = std::env::vars_os()
         .filter(|(key, _)| !is_sensitive_env_name(&key.to_string_lossy()))
         .collect();

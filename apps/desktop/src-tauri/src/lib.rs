@@ -10,9 +10,10 @@ use tauri::{Emitter, Manager, WindowEvent};
 
 use crate::app::shortcut::register_startup_shortcut;
 use crate::app::{
-    AppState, SecondInstanceAction, WorkbenchRoute, parse_second_instance_args, request_quit,
-    setup_tray, show_workbench,
+    AppState, SecondInstanceAction, parse_second_instance_args, request_quit, setup_tray,
 };
+#[cfg(target_os = "macos")]
+use crate::app::{WorkbenchRoute, show_workbench};
 
 pub fn run() {
     let app = tauri::Builder::default()
