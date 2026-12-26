@@ -292,6 +292,7 @@ export function TrimTimeline({
                 style={{
                   width: `${hoverTile.sprite.tile_w}px`,
                   height: `${hoverTile.sprite.tile_h}px`,
+                  zoom: Math.min(1, 160 / hoverTile.sprite.tile_w),
                   backgroundImage: `url(${mediaUrlForToken(os, hoverTile.sprite.media_token)})`,
                   backgroundPosition: `-${hoverTile.col * hoverTile.sprite.tile_w}px -${hoverTile.row * hoverTile.sprite.tile_h}px`,
                   backgroundSize: `${hoverTile.sprite.cols * hoverTile.sprite.tile_w}px ${hoverTile.sprite.rows * hoverTile.sprite.tile_h}px`,

@@ -1252,6 +1252,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 }}
                 onError={() => {
                   if (selectedSource && previewToken && previewPath !== 'proxy') {
+                    pendingSeekMsRef.current ??= currentMs;
                     void requestPreview(
                       selectedSource,
                       selectedSource.preview_tier === 'L'
@@ -1598,10 +1599,24 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
             >
               {t.boardRedo}
             </button>
-            <button type="button" onClick={() => void invoke('edl_export_file')}>
+            <button
+              type="button"
+              onClick={() =>
+                void invoke('edl_export_file').catch((err: unknown) =>
+                  setErrorCode(parseErrorCode(err)),
+                )
+              }
+            >
               {t.boardExport}
             </button>
-            <button type="button" onClick={() => void invoke('edl_import_file')}>
+            <button
+              type="button"
+              onClick={() =>
+                void invoke('edl_import_file').catch((err: unknown) =>
+                  setErrorCode(parseErrorCode(err)),
+                )
+              }
+            >
               {t.boardImport}
             </button>
             <button
@@ -2031,6 +2046,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   responsibleUseVersion: 1,
                   autostart: autostartChoice,
                 });
+                await loadSettings();
                 setTab('doctor');
                 setErrorCode(null);
               } catch (err: unknown) {

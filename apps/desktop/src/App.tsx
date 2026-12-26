@@ -1,4 +1,4 @@
-import type { AppStatus, Bootstrap } from '@ask2clip/core';
+import type { AppStatus, Bootstrap, Locale } from '@ask2clip/core';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useEffect, useState } from 'react';
@@ -14,6 +14,11 @@ const CODEC_PROBES = [
   'audio/mp4; codecs="mp4a.40.2"',
   'audio/webm; codecs="opus"',
 ];
+
+function osLocale(): Locale | undefined {
+  const tag = navigator.language.toLowerCase();
+  return (['ko', 'ja', 'zh'] as const).find((locale) => tag.startsWith(locale));
+}
 
 function currentWindowKind(): 'quick' | 'workbench' {
   const value = new URLSearchParams(window.location.search).get('window');
@@ -45,6 +50,10 @@ export function App() {
           webviewVersion: navigator.userAgent,
           supported: probeCodecs(),
         });
+        const locale = osLocale();
+        if (kind === 'workbench' && !boot.onboarding_done && boot.locale === 'en' && locale) {
+          void invoke('settings_update', { patch: { locale } });
+        }
       },
     );
 
@@ -58,12 +67,19 @@ export function App() {
       setBootstrap(event.payload);
     });
 
+    const unlistenJobs = listen('job://state', () => {
+      void invoke<AppStatus>('app_get_status').then((next) => {
+        if (active) setStatus(next);
+      });
+    });
+
     return () => {
       active = false;
       void unlistenShown.then((fn) => fn());
       void unlistenSettings.then((fn) => fn());
+      void unlistenJobs.then((fn) => fn());
     };
-  }, []);
+  }, [kind]);
 
   if (!bootstrap) {
     return <main className="shell">ask2clip</main>;

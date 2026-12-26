@@ -38,6 +38,17 @@ body {
   max-width: 1120px;
 }
 
+.shell,
+.card,
+.job-card,
+.job-item-row,
+.tool-list,
+.hit-list,
+.chapters,
+.transcript-panel {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .header-row {
   display: flex;
   justify-content: space-between;
@@ -80,7 +91,10 @@ body {
   padding: 8px 12px;
   border-radius: 6px;
   border: 1px solid var(--accent);
-  background: var(--accent-soft);
+  background: linear-gradient(var(--accent-soft), var(--accent-soft)), Canvas;
+  position: sticky;
+  top: 0;
+  z-index: 20;
 }
 
 .banner > .row {
@@ -96,6 +110,10 @@ body {
   border-radius: 999px;
   font-size: 0.8rem;
   border: 1px solid var(--border);
+}
+
+.card > .badge {
+  justify-self: start;
 }
 
 .pill-btn {

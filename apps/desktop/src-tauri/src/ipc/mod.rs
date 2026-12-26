@@ -508,7 +508,7 @@ fn probe_source_blocking(
 
     let settings = state.settings_snapshot();
     let paths = state.storage_paths();
-    let ws = JobWorkspace::create(&paths, &format!("probe-{request_id}"))?;
+    let ws = JobWorkspace::create_unique(&paths, "probe")?;
     let js_runtime = match settings.tools.js_runtime {
         JsRuntime::Deno => scan.resolved.deno.as_deref().map(|p| (JsRuntime::Deno, p)),
         JsRuntime::Node => scan.resolved.node.as_deref().map(|p| (JsRuntime::Node, p)),
@@ -1283,7 +1283,7 @@ pub async fn search_sources(
         state.require_onboarding()?;
         let tools = state.resolve_tool_runtime()?;
         let paths = state.storage_paths();
-        let ws = JobWorkspace::create(&paths, &format!("search-{request_id}"))?;
+        let ws = JobWorkspace::create_unique(&paths, "search")?;
         let js_ref = tools.js_runtime.as_ref().map(|(k, p)| (*k, p.as_path()));
         let ytdlp_cache = paths.ytdlp_cache_dir();
         let ytdlp = YtDlp {
@@ -1333,6 +1333,7 @@ pub async fn search_sources(
         }
         state.finish_request(&request_id);
         let _ = ws.cleanup();
+        state.remember_candidates(&all);
         Ok(all)
     })
     .await

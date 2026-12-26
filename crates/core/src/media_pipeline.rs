@@ -761,7 +761,7 @@ fn prepare_playable_file(
     };
 
     match plan {
-        PreviewPath::Native => {
+        PreviewPath::Native if media_origin_ms == 0 => {
             let mime = preview_mime_for_ext(ext).ok_or_else(|| AppError {
                 code: ErrorCode::PreviewCodecUnsupported,
                 retryable: false,
@@ -775,36 +775,27 @@ fn prepare_playable_file(
                 window,
             })
         }
-        PreviewPath::RemuxWebm => {
+        PreviewPath::Native | PreviewPath::RemuxWebm => {
             ctx.set_stage(JobState::Processing)?;
             let _enc = ctx.acquire_slot(SlotKind::PreviewProxy)?;
+            let mime = preview_mime_for_ext(ext).unwrap_or("video/webm");
+            let container = mime.trim_start_matches("video/");
             let key = CacheKey {
                 platform: params.source.platform,
                 media_id: params.source.media_id.clone(),
-                format_key: "preview:remux:webm".into(),
+                format_key: format!("preview:remux:{container}"),
                 range_ms: window,
             };
-            let remux_lookup = match cache.lookup(CacheKind::Proxies, &key, now_utc_secs()) {
-                CacheLookup::Miss if window.is_some() => cache.lookup_covering(
-                    CacheKind::Proxies,
-                    params.source.platform,
-                    &params.source.media_id,
-                    "preview:remux:webm",
-                    window.unwrap(),
-                    now_utc_secs(),
-                ),
-                other => other,
-            };
-            if let CacheLookup::Hit(hit) = remux_lookup {
+            if let CacheLookup::Hit(hit) = cache.lookup(CacheKind::Proxies, &key, now_utc_secs()) {
                 return Ok(PreparedPreview {
                     file_path: hit.lease.path().to_path_buf(),
-                    mime: "video/webm",
+                    mime,
                     ready_path: PreviewReadyPath::Native,
                     media_origin_ms,
-                    window: hit.meta.range_ms.or(window),
+                    window,
                 });
             }
-            let staged = ctx.workspace_dir().join("preview.webm");
+            let staged = ctx.workspace_dir().join(format!("preview.{container}"));
             let res = ctx.run_process(
                 &params.tools.ffmpeg,
                 ffmpeg::copy(input_path, &staged),
@@ -819,7 +810,7 @@ fn prepare_playable_file(
                 CacheKind::Proxies,
                 key.clone(),
                 None,
-                Some("webm".into()),
+                Some(container.into()),
                 &staged,
                 now_utc_secs(),
             );
@@ -829,7 +820,7 @@ fn prepare_playable_file(
             };
             Ok(PreparedPreview {
                 file_path: final_path,
-                mime: "video/webm",
+                mime,
                 ready_path: PreviewReadyPath::Native,
                 media_origin_ms,
                 window,

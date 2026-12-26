@@ -6,7 +6,7 @@ pub mod media_scheme;
 use std::path::PathBuf;
 
 use ask2clip_core::storage::StoragePaths;
-use tauri::{Emitter, Manager, WindowEvent};
+use tauri::{Emitter, Manager, WebviewWindowBuilder, WindowEvent};
 
 use crate::app::shortcut::register_startup_shortcut;
 use crate::app::{
@@ -84,6 +84,10 @@ pub fn run() {
             let show_onboarding = !state.onboarding_done();
             let startup_shortcut = state.shortcut_global();
             app.manage(state);
+
+            for window in &app.config().app.windows {
+                WebviewWindowBuilder::from_config(app.handle(), window)?.build()?;
+            }
 
             setup_tray(app.handle())?;
             register_startup_shortcut(app.handle(), &startup_shortcut);

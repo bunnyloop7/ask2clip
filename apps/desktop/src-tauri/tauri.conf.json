@@ -17,6 +17,7 @@
         "url": "index.html?window=quick",
         "width": 560,
         "height": 460,
+        "create": false,
         "visible": false,
         "alwaysOnTop": true,
         "resizable": true
@@ -27,12 +28,13 @@
         "url": "index.html?window=workbench",
         "width": 1120,
         "height": 760,
+        "create": false,
         "visible": false,
         "resizable": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' a2cmedia: http://a2cmedia.localhost; media-src 'self' a2cmedia: http://a2cmedia.localhost; style-src 'self'; script-src 'self'; connect-src 'self'"
+      "csp": "default-src 'self'; img-src 'self' a2cmedia: http://a2cmedia.localhost; media-src 'self' a2cmedia: http://a2cmedia.localhost; style-src 'self'; script-src 'self'; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
   "bundle": {

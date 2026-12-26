@@ -23,7 +23,7 @@ use crate::media_pipeline::{
 use crate::qc::{ExtendedQcInput, evaluate_fps, evaluate_stream_start, run_extended_qc};
 use crate::storage::cache::CacheStore;
 use crate::storage::{StoragePaths, now_utc_secs};
-use crate::time::{FrameRate, precise_cut};
+use crate::time::{FrameRate, PreciseCut, precise_cut};
 
 const ENCODE_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -287,10 +287,11 @@ pub fn run_composite_export(
                 retryable: false,
                 detail_redacted: "no frames in composite clip range".into(),
             })?;
-            if cut_plan.held.is_none() && cut_plan.frames < frame_counts[idx] {
-                total_cloned_frames = total_cloned_frames
-                    .saturating_add(frame_counts[idx].saturating_sub(cut_plan.frames));
-            }
+            total_cloned_frames = total_cloned_frames.saturating_add(missing_frames(
+                canvas.rate,
+                &cut_plan,
+                frame_counts[idx],
+            ));
 
             let norm_filter = if params.edl.export.normalize_loudness.unwrap_or(false)
                 && src.has_audio
@@ -451,6 +452,10 @@ pub fn run_composite_export(
         actual_out_ms: total_dur_ms,
         qc: Some(qc),
     })
+}
+
+fn missing_frames(rate: FrameRate, cut: &PreciseCut, expected: u64) -> u64 {
+    expected.saturating_sub(rate.frames(cut.length_us.div_ceil(1000)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -642,6 +647,19 @@ mod tests {
     use crate::edl::{AudioCodec, Container, VideoCodec};
     use crate::engine::ffprobe;
     use crate::time::TimeBase;
+
+    #[test]
+    fn missing_frames_ignores_a_higher_output_rate() {
+        let rate = FrameRate::new(60, 1).unwrap();
+        let cut = |frames, length_us| PreciseCut {
+            seek_us: 0,
+            frames,
+            length_us,
+            held: None,
+        };
+        assert_eq!(missing_frames(rate, &cut(194, 8_083_333), 485), 0);
+        assert_eq!(missing_frames(rate, &cut(168, 7_000_000), 480), 60);
+    }
 
     #[test]
     fn resolves_match_first_clip_canvas_and_fps() {

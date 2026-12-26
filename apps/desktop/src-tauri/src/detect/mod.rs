@@ -1,3 +1,6 @@
+#[cfg(windows)]
+mod address_bar;
+
 use ask2clip_core::source::{MAX_CLIPBOARD_BYTES, UrlInputOrigin, normalize_url};
 use serde::Serialize;
 
@@ -408,6 +411,12 @@ fn read_clipboard_once() -> ClipboardRead {
     ClipboardRead::Empty
 }
 
+#[cfg(windows)]
+fn read_browser_address_bar() -> Option<String> {
+    address_bar::read()
+}
+
+#[cfg(not(windows))]
 fn read_browser_address_bar() -> Option<String> {
     None
 }
