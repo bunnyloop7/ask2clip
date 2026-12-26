@@ -17,6 +17,7 @@ export interface KeyInput {
 export type ShortcutAction =
   | { kind: 'toggle_play' }
   | { kind: 'seek'; deltaMs: number }
+  | { kind: 'step_frame'; delta: -1 | 1 }
   | { kind: 'set_in' }
   | { kind: 'set_out' }
   | { kind: 'nudge_handle'; deltaMs: number }
@@ -118,6 +119,10 @@ export function resolveShortcut(
       return { kind: 'seek', deltaMs: -1000 };
     case 'ArrowRight':
       return { kind: 'seek', deltaMs: 1000 };
+    case 'Comma':
+      return { kind: 'step_frame', delta: -1 };
+    case 'Period':
+      return { kind: 'step_frame', delta: 1 };
     case 'KeyI':
       return { kind: 'set_in' };
     case 'KeyO':

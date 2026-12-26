@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use ask2clip_core::dto::{JsRuntime, Platform, Quality, ShortEdge};
 use ask2clip_core::edl::Fit;
 use ask2clip_core::engine::Args;
-use ask2clip_core::engine::ffmpeg::{self, Canvas, ClipLength, Color, Encoder, Source};
+use ask2clip_core::engine::ffmpeg::{
+    self, Budget, BudgetPass, Canvas, ClipLength, Color, Encoder, Source,
+};
 use ask2clip_core::engine::ffprobe::{self, StreamKind};
 use ask2clip_core::engine::ytdlp::{Fetch, Pick, YtDlp};
 use ask2clip_core::source::SourceUrl;
@@ -28,6 +30,7 @@ fn ytdlp_cases() -> Cases {
         cache_dir: Path::new("<cache>/yt-dlp"),
         job_dir: Path::new("<job>"),
         paced: false,
+        bounded_requests: false,
     };
     let url = |platform, id, url| SourceUrl::new(platform, id, url).unwrap();
     let youtube = url(
@@ -110,6 +113,20 @@ fn ytdlp_cases() -> Cases {
             "preview section",
             tool.download(&youtube, Pick::Preview, section(None)),
         ),
+        case("section, bounded requests", {
+            let bounded = YtDlp {
+                bounded_requests: true,
+                ..tool
+            };
+            bounded.download(&youtube, Pick::Copy(original), section(None))
+        }),
+        case("section, TikTok, bounded requests", {
+            let bounded = YtDlp {
+                bounded_requests: true,
+                ..tool
+            };
+            bounded.download(&tiktok, Pick::Copy(original), section(None))
+        }),
         case(
             "whole video with cookies",
             tool.download(&x, Pick::Copy(original), Fetch::WithCookies(cookies)),
@@ -208,6 +225,40 @@ fn ffmpeg_cases() -> Cases {
             ffmpeg::precise_cut(&source, &cut, x264, mp4),
         ));
     }
+
+    let whole = Budget {
+        video_bps: 4_000_000,
+        audio_bps: 128_000,
+        size: None,
+    };
+    let smaller = Budget {
+        video_bps: 150_000,
+        audio_bps: 64_000,
+        size: Some((640, 360)),
+    };
+    let write = |audio_norm_filter| BudgetPass::Write {
+        audio_norm_filter,
+        output: mp4,
+    };
+    let within = |source, cut, budget, pass| ffmpeg::precise_cut_within(source, cut, budget, pass);
+    cases.extend([
+        case(
+            "precise cut, target size, first pass",
+            within(&source, &cut, &whole, BudgetPass::Measure),
+        ),
+        case(
+            "precise cut, target size, second pass",
+            within(&source, &cut, &whole, write(None)),
+        ),
+        case(
+            "precise cut, target size, smaller picture, held frame, loudness",
+            within(&source, &held, &smaller, write(Some("<loudness>"))),
+        ),
+        case(
+            "precise cut, target size, no audio",
+            within(&silent, &cut, &smaller, write(None)),
+        ),
+    ]);
 
     let clip = |source: &Source, cut, fit, rate| {
         let canvas = Canvas {
@@ -335,6 +386,7 @@ fn text_that_is_not_an_argument() {
         cache_dir: folder,
         job_dir: folder,
         paced: false,
+        bounded_requests: false,
     };
     assert_eq!(tool.search(" \t\n"), None);
 

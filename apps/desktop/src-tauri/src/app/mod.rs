@@ -39,11 +39,11 @@ use ask2clip_core::media_pipeline::{QuickExportParams, SourceDescriptor, ToolRun
 use ask2clip_core::preview::{CodecSupport, MediaEntry, MediaTokenStore, generate_media_token};
 use ask2clip_core::process::CancelToken;
 use ask2clip_core::source::{ProbedSource, SourceRegistry};
-use ask2clip_core::storage::StoragePaths;
 use ask2clip_core::storage::cache::{CacheKind, CacheStore, CacheUsage};
 use ask2clip_core::storage::log::{LogRing, RedactionConfig};
 use ask2clip_core::storage::safe_fs::compute_fingerprint;
 use ask2clip_core::storage::settings::SettingsStore;
+use ask2clip_core::storage::{StoragePaths, now_utc_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::http::{Request, Response};
@@ -115,7 +115,7 @@ struct AppInner {
     codec_support: CodecSupport,
     quick_drafts: HashMap<String, QuickDraftEntry>,
     last_scan: Option<ScanReport>,
-    job_outputs: HashMap<String, PathBuf>,
+    job_outputs: HashMap<String, Vec<PathBuf>>,
     batch_item_params: HashMap<String, HashMap<u32, QuickExportParams>>,
     active_requests: HashMap<String, CancelToken>,
     doctor_plans: DoctorPlanStore,
@@ -270,8 +270,10 @@ impl AppState {
         self.lock().codec_support.clone()
     }
 
-    pub fn register_job_output(&self, job_id: String, path: PathBuf) {
-        self.lock().job_outputs.insert(job_id, path);
+    pub fn register_job_outputs(&self, job_id: String, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            self.lock().job_outputs.insert(job_id, paths);
+        }
     }
 
     pub fn store_batch_item_params(&self, job_id: String, params: HashMap<u32, QuickExportParams>) {
@@ -359,6 +361,7 @@ impl AppState {
             .is_some_and(|f| f.available);
         let ff_caps = scan.capabilities.get(&ToolId::Ffmpeg);
         let loudnorm_available = ff_caps.is_some_and(|c| c.has_loudnorm_filters);
+        let bounded_requests = ff_caps.is_some_and(|c| c.has_bounded_requests);
         let missing_qc_filters = ff_caps
             .map(|c| c.missing_qc_filters.clone())
             .unwrap_or_default();
@@ -369,9 +372,11 @@ impl AppState {
             js_runtime,
             allow_remote_components: settings.tools.allow_remote_components,
             preferred_encoder: scan.preferred_encoder(),
+            hardware_encoder: scan.hardware_encoder(),
             hdr_available,
             loudnorm_available,
             missing_qc_filters,
+            bounded_requests,
         })
     }
 
@@ -1173,8 +1178,20 @@ impl AppState {
         self.job_engine.list()
     }
 
-    pub fn job_output_path(&self, job_id: &str) -> Option<PathBuf> {
-        self.lock().job_outputs.get(job_id).cloned()
+    pub fn job_output_paths(&self, job_id: &str) -> Vec<PathBuf> {
+        self.lock()
+            .job_outputs
+            .get(job_id)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Jobs fill the cache, so this belongs at the end of every one that downloads.
+    pub fn enforce_cache_limits(&self) {
+        let limits = self.settings_snapshot().cache;
+        if let Err(error) = self.cache().enforce_limits(&limits, now_utc_secs()) {
+            tracing::warn!(kind = ?error.kind(), "cache limits could not be enforced");
+        }
     }
 
     pub fn scan_tools(&self) -> Vec<ToolReport> {

@@ -1,4 +1,5 @@
 import { formatTime, type JobSummary, type MessageCatalog, type QcCheck } from '@ask2clip/core';
+import { useState } from 'react';
 
 export interface JobProgressView {
   stage: string;
@@ -13,6 +14,8 @@ export interface JobStatusCardProps {
   t: MessageCatalog;
   onCancel: (jobId: string) => void;
   onReveal: (jobId: string) => void;
+  /** Resolves to whether the files are on the clipboard. */
+  onCopy: (jobId: string) => Promise<boolean>;
   onRetryFailed?: (jobId: string) => void;
 }
 
@@ -43,8 +46,10 @@ export function JobStatusCard({
   t,
   onCancel,
   onReveal,
+  onCopy,
   onRetryFailed,
 }: JobStatusCardProps) {
+  const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
   const isTerminal = TERMINAL_STATES.has(job.state);
   const pct = progress?.pct ?? null;
   const completedCount = job.items.filter((item) => item.state === 'completed').length;
@@ -75,6 +80,18 @@ export function JobStatusCard({
           {hasOutput && (
             <button type="button" onClick={() => onReveal(job.job_id)}>
               {t.revealOutput}
+            </button>
+          )}
+          {hasOutput && (
+            <button
+              type="button"
+              onClick={() =>
+                void onCopy(job.job_id).then((isCopied) =>
+                  setCopiedJobId(isCopied ? job.job_id : null),
+                )
+              }
+            >
+              {copiedJobId === job.job_id ? t.outputCopied : t.copyOutput}
             </button>
           )}
           {job.state === 'PARTIALLY_COMPLETED' && failedCount > 0 && onRetryFailed && (

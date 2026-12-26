@@ -29,7 +29,11 @@ import {
   type SourceInfo,
   type StoryboardSprite,
   snapRangeToCues,
+  stepFrameMs,
   stepPlaybackRate,
+  TARGET_SIZES,
+  type TargetSize,
+  targetSizeMaxMs,
 } from '@ask2clip/core';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -102,6 +106,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [cut, setCut] = useState<Cut>(bootstrap.quick_prefs.cut);
   const [quality, setQuality] = useState<Quality>(bootstrap.quick_prefs.quality);
   const [normalizeLoudness, setNormalizeLoudness] = useState(false);
+  const [targetSize, setTargetSize] = useState<TargetSize | null>(null);
   const [playbackRate, setPlaybackRate] = useState<PlaybackRate>(1);
   const [abLoop, setAbLoop] = useState(false);
   const [playing, setPlaying] = useState(false);
@@ -133,6 +138,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const transcriptLangRef = useRef('');
   const activeJobIdRef = useRef<string | null>(null);
   const pendingSeekMsRef = useRef<number | null>(null);
+  const isScrubbingRef = useRef(false);
   const requestedWindowRef = useRef<PreviewWindow | null>(null);
   const activePreviewJobIdRef = useRef<string | null>(null);
   const previewPendingRef = useRef(false);
@@ -155,6 +161,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     outMs > inMs &&
     outMs <= source.duration_ms &&
     outMs - inMs >= 500;
+  const activeTargetSize = cut === 'precise' ? targetSize : null;
+  const isTooLongForTarget =
+    rangeValid && activeTargetSize !== null && outMs - inMs > targetSizeMaxMs(activeTargetSize);
+  const canExportClip = rangeValid && !isTooLongForTarget;
 
   const persistPrefs = useCallback((nextCut: Cut, nextQuality: Quality) => {
     setCut(nextCut);
@@ -207,6 +217,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     (targetMs: number) => {
       if (!source) return;
       const clamped = Math.max(0, Math.min(source.duration_ms, Math.round(targetMs)));
+      isScrubbingRef.current = false;
       setCurrentMs(clamped);
       if (
         source.preview_tier === 'L' &&
@@ -234,6 +245,40 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       }
     },
     [cancelPendingPreview, mediaOriginMs, previewPath, previewWindow, requestPreview, source],
+  );
+
+  /** For a handle that is still moving: outside the loaded part, only the time follows. */
+  const scrubTo = useCallback(
+    (targetMs: number) => {
+      const info = source;
+      if (!info) return;
+      const clamped = Math.max(0, Math.min(info.duration_ms, Math.round(targetMs)));
+      if (
+        info.preview_tier === 'L' &&
+        !isTargetInPreviewWindow(clamped, previewWindow, info.duration_ms)
+      ) {
+        isScrubbingRef.current = true;
+        videoRef.current?.pause();
+        setCurrentMs(clamped);
+        return;
+      }
+      seekTo(clamped);
+    },
+    [previewWindow, seekTo, source],
+  );
+
+  const stepFrame = useCallback(
+    (delta: -1 | 1) => {
+      const info = source;
+      if (!info) return;
+      const video = videoRef.current;
+      // `currentMs` lags behind a video that plays.
+      const isPlaying = video !== null && !video.paused;
+      const fromMs = isPlaying ? mediaOriginMs + video.currentTime * 1000 : currentMs;
+      video?.pause();
+      seekTo(stepFrameMs(fromMs, info.fps_milli, delta, info.duration_ms));
+    },
+    [currentMs, mediaOriginMs, seekTo, source],
   );
 
   const loadTranscriptForSource = useCallback(async (info: SourceInfo, langOverride?: string) => {
@@ -368,13 +413,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           quality,
           cut,
           normalizeLoudness: !fullVideo && cut === 'precise' && normalizeLoudness,
+          targetSize: fullVideo ? null : activeTargetSize,
         });
         activeJobIdRef.current = jobId;
       } catch (err: unknown) {
         setErrorCode(parseAppError(err));
       }
     },
-    [cut, inMs, normalizeLoudness, outMs, quality, rangeValid, source],
+    [activeTargetSize, cut, inMs, normalizeLoudness, outMs, quality, rangeValid, source],
   );
 
   const runDetect = useCallback(
@@ -603,8 +649,11 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         case 'seek':
           seekTo(currentMs + action.deltaMs);
           break;
+        case 'step_frame':
+          stepFrame(action.delta);
+          break;
         case 'export_now':
-          if (rangeValid) void startExport(false);
+          if (canExportClip) void startExport(false);
           break;
         case 'send_to_workbench':
           if (rangeValid) void sendToWorkbench();
@@ -618,6 +667,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   }, [
     activeHandle,
     bootstrap.os,
+    canExportClip,
     currentMs,
     cut,
     hideQuick,
@@ -630,6 +680,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     sendToWorkbench,
     source,
     startExport,
+    stepFrame,
   ]);
 
   const copyCitation = async () => {
@@ -785,7 +836,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               }
             }}
             onTimeUpdate={(event) => {
-              if (pendingSeekMsRef.current !== null) return;
+              if (pendingSeekMsRef.current !== null || isScrubbingRef.current) return;
               const ms = mediaOriginMs + Math.round(event.currentTarget.currentTime * 1000);
               setCurrentMs(ms);
               if (abLoop && inMs !== null && outMs !== null) {
@@ -800,6 +851,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           </video>
 
           <TrimTimeline
+            key={source.source_key}
             os={bootstrap.os}
             durationMs={source.duration_ms}
             currentMs={currentMs}
@@ -814,6 +866,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             t={t}
             onActiveHandleChange={setActiveHandle}
             onSeek={seekTo}
+            onScrub={scrubTo}
             onRangeChange={(nextIn, nextOut) => {
               setStartText(formatTime(nextIn));
               setEndText(formatTime(nextOut));
@@ -950,6 +1003,25 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               </select>
             </label>
             {cut === 'precise' && (
+              <label className="row" title={t.targetSizeHint}>
+                <span>{t.targetSize}</span>
+                <select
+                  value={targetSize ?? 'none'}
+                  onChange={(event) => {
+                    const raw = event.target.value;
+                    setTargetSize(raw === 'none' ? null : (raw as TargetSize));
+                  }}
+                >
+                  <option value="none">{t.targetSizeNone}</option>
+                  {TARGET_SIZES.map((size) => (
+                    <option key={size.value} value={size.value}>
+                      {size.megabytes} MB
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+            {cut === 'precise' && (
               <label className="row" title={t.normalizeLoudnessHint}>
                 <input
                   type="checkbox"
@@ -961,10 +1033,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             )}
           </div>
           {cut === 'fast' && <p className="muted">{t.cutFastHint}</p>}
+          {isTooLongForTarget && activeTargetSize && (
+            <p className="warn">
+              {t.targetSizeTooLong} {formatTime(targetSizeMaxMs(activeTargetSize))}
+            </p>
+          )}
           {showMkvWarning && <p className="warn">{t.mkvWarning}</p>}
 
           <div className="row wrap">
-            <button type="button" disabled={!rangeValid} onClick={() => void startExport(false)}>
+            <button type="button" disabled={!canExportClip} onClick={() => void startExport(false)}>
               {t.exportClip}
             </button>
             <button type="button" onClick={() => void startExport(true)}>
@@ -1171,6 +1248,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           t={t}
           onCancel={(jobId) => void invoke('job_cancel', { jobId })}
           onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
+          onCopy={(jobId) =>
+            invoke('job_copy_output', { jobId }).then(
+              () => true,
+              (err: unknown) => {
+                setErrorCode(parseAppError(err));
+                return false;
+              },
+            )
+          }
         />
       )}
 

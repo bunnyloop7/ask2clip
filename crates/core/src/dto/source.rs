@@ -27,6 +27,35 @@ pub enum Quality {
     MaxShortEdge(#[ts(type = "2160 | 1440 | 1080 | 720 | 480")] ShortEdge),
 }
 
+/// The largest size of an exported file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetSize {
+    Mb10,
+    Mb25,
+    Mb50,
+}
+
+impl TargetSize {
+    fn megabytes(self) -> u64 {
+        match self {
+            Self::Mb10 => 10,
+            Self::Mb25 => 25,
+            Self::Mb50 => 50,
+        }
+    }
+
+    pub fn bytes(self) -> u64 {
+        self.megabytes() * 1_000_000
+    }
+
+    /// Longer clips would not get enough bits. `targetSizeMaxMs` in `packages/core` has the same
+    /// limit.
+    pub fn max_length_ms(self) -> u64 {
+        self.megabytes() * 36_000
+    }
+}
+
 /// The shorter side of a picture, in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
@@ -83,6 +112,8 @@ pub struct SourceInfo {
     pub has_hdr: bool,
     pub has_audio: bool,
     pub est_bytes: Option<u64>,
+    /// Thousandths of a frame per second, as the platform states them.
+    pub fps_milli: Option<u32>,
     pub original_container: Option<OriginalContainer>,
     pub preview_tier: PreviewTier,
     /// The lookup only worked with the user's cookies.

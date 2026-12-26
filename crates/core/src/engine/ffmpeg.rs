@@ -157,8 +157,12 @@ impl Encoder {
                 Purpose::Clip => "-preset veryfast -crf 16",
                 Purpose::Proxy => "-preset ultrafast -crf 26",
             },
-            Self::Nvenc if is_proxy => "-preset p1 -rc vbr -cq 28 -b:v 0",
-            Self::Nvenc => "-preset p5 -rc vbr -cq 19 -b:v 0",
+            // The same quality and size as libx264 above, measured with VMAF.
+            Self::Nvenc => match purpose {
+                Purpose::Export => "-preset p4 -rc vbr -cq 27 -b:v 0",
+                Purpose::Clip => "-preset p4 -rc vbr -cq 25 -b:v 0",
+                Purpose::Proxy => "-preset p1 -rc vbr -cq 28 -b:v 0",
+            },
             Self::Qsv if is_proxy => "-global_quality 28",
             Self::Qsv => "-global_quality 20",
             Self::Amf if is_proxy => "-rc cqp -qp_i 28 -qp_p 30",
@@ -201,6 +205,76 @@ pub fn precise_cut_with_audio(
     audio_norm_filter: Option<&str>,
     output: &Path,
 ) -> Args {
+    let mut args = precise_cut_filters(source, cut, None, audio_norm_filter, source.has_audio)
+        .encoder(encoder, Purpose::Export);
+    if source.has_audio {
+        args = args.with(["-c:a", "aac", "-b:a", "192k"]);
+    }
+    args.output(output)
+}
+
+/// What a precise cut with a size limit may use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    pub video_bps: u64,
+    pub audio_bps: u64,
+    /// Smaller than the source, if the bits do not suffice for its size.
+    pub size: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BudgetPass<'a> {
+    Measure,
+    Write {
+        audio_norm_filter: Option<&'a str>,
+        output: &'a Path,
+    },
+}
+
+/// Lies in the working folder of the job, where FFmpeg runs.
+const PASS_LOG: &str = "two_pass";
+
+/// A precise cut in two passes of libx264. The first one only measures the picture.
+pub fn precise_cut_within(
+    source: &Source,
+    cut: &PreciseCut,
+    budget: &Budget,
+    pass: BudgetPass,
+) -> Args {
+    let (number, norm, has_audio) = match pass {
+        BudgetPass::Measure => ("1", None, false),
+        BudgetPass::Write {
+            audio_norm_filter, ..
+        } => ("2", audio_norm_filter, source.has_audio),
+    };
+    let bps = budget.video_bps;
+    let mut args = precise_cut_filters(source, cut, budget.size, norm, has_audio)
+        .with(["-c:v", Encoder::Libx264.name(), "-profile:v", "high"])
+        .with(["-pix_fmt", "yuv420p", "-preset", "fast"])
+        .option("-b:v", bps.to_string())
+        .option("-maxrate", (bps * 2).to_string())
+        .option("-bufsize", (bps * 4).to_string())
+        .with(["-pass", number, "-passlogfile", PASS_LOG]);
+    match pass {
+        BudgetPass::Measure => args.with(["-an", "-f", "null", "-"]),
+        BudgetPass::Write { output, .. } => {
+            if has_audio {
+                args = args
+                    .with(["-c:a", "aac"])
+                    .option("-b:a", budget.audio_bps.to_string());
+            }
+            args.output(output)
+        }
+    }
+}
+
+fn precise_cut_filters(
+    source: &Source,
+    cut: &PreciseCut,
+    size: Option<(u32, u32)>,
+    audio_norm_filter: Option<&str>,
+    has_audio: bool,
+) -> Args {
     let length = seconds(cut.length_us);
     let mut audio = match audio_norm_filter {
         Some(norm) => format!(
@@ -210,10 +284,18 @@ pub fn precise_cut_with_audio(
             "aresample=async=1:first_pts=0,apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}"
         ),
     };
+    let fitted = match size {
+        None => format!(
+            "scale={},pad=ceil(iw/2)*2:ceil(ih/2)*2",
+            source.color.options()
+        ),
+        Some((width, height)) => {
+            format!("scale={width}:{height}:{},setsar=1", source.color.options())
+        }
+    };
     let mut video = format!(
-        "{}scale={},pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p,{BT709_TAGS}",
+        "{}{fitted},format=yuv420p,{BT709_TAGS}",
         source.color.first(),
-        source.color.options(),
     );
     let mut args = first_streams(seek(source.file, cut));
     match cut.held {
@@ -231,14 +313,10 @@ pub fn precise_cut_with_audio(
         }
     }
     args = args.with(["-enc_time_base:v", TIME_BASE, "-vf", &video]);
-    if source.has_audio {
+    if has_audio {
         args = args.with(["-af", &audio]);
     }
-    args = args.encoder(encoder, Purpose::Export);
-    if source.has_audio {
-        args = args.with(["-c:a", "aac", "-b:a", "192k"]);
-    }
-    args.output(output)
+    args
 }
 
 /// What all clips of a composite have in common.

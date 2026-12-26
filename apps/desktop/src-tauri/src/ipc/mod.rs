@@ -1,4 +1,5 @@
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use ask2clip_core::doctor::plan::{DoctorAction, DoctorPlanPreview, filtered_mana
 use ask2clip_core::dto::{
     AiPreview, AiRequestKind, AiResult, AppError, AppStatus, Bootstrap, Candidate, Cue, Cut,
     ErrorCode, Hit, JobKind, JobState, JobSummary, JsRuntime, LinkId, Platform, Quality,
-    QuickPrefs, Settings, SourceInfo, StoryboardSprite, ToolId, ToolReport,
+    QuickPrefs, Settings, SourceInfo, StoryboardSprite, TargetSize, ToolId, ToolReport,
 };
 use ask2clip_core::edl::ExportMode;
 use ask2clip_core::engine::failure::{Private, ytdlp_error};
@@ -40,6 +41,7 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::app::shortcut::rebind_shortcut;
 use crate::app::{AppState, SettingsPatch, WorkbenchRoute, link_url, show_workbench};
+use crate::clipboard::copy_files;
 use crate::detect::{self, DetectResult};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +93,7 @@ pub const COMMAND_SCOPES: &[(&str, WindowScope)] = &[
     ("job_retry_failed", WindowScope::WorkbenchOnly),
     ("job_cancel", WindowScope::Common),
     ("job_reveal_output", WindowScope::Common),
+    ("job_copy_output", WindowScope::Common),
     ("cache_get_usage", WindowScope::WorkbenchOnly),
     ("cache_clear", WindowScope::WorkbenchOnly),
     ("doctor_scan", WindowScope::WorkbenchOnly),
@@ -418,18 +421,58 @@ pub fn job_reveal_output(
     job_id: String,
 ) -> Result<(), AppError> {
     check_window_allowed(window.label(), WindowScope::Common)?;
-    let Some(path) = state.job_output_path(&job_id) else {
-        return Err(AppError {
-            code: ErrorCode::OutputWriteFailed,
-            retryable: false,
-            detail_redacted: "output file is not available for this job".into(),
-        });
+    let Some(path) = state.job_output_paths(&job_id).into_iter().next() else {
+        return Err(output_unavailable());
     };
     app.opener().reveal_item_in_dir(path).map_err(|_| AppError {
         code: ErrorCode::OutputWriteFailed,
         retryable: true,
         detail_redacted: "failed to reveal output file in system file manager".into(),
     })
+}
+
+/// Puts the finished files on the clipboard, as the file manager does.
+#[tauri::command]
+pub async fn job_copy_output(
+    app: AppHandle,
+    window: WebviewWindow,
+    job_id: String,
+) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    run_blocking(move || {
+        let mut paths = app.state::<AppState>().job_output_paths(&job_id);
+        paths.retain(|path| path.is_file());
+        if paths.is_empty() {
+            return Err(output_unavailable());
+        }
+        #[cfg(windows)]
+        let copied = window
+            .hwnd()
+            .map_err(|_| "window is gone")
+            .and_then(|owner| copy_files(owner.0 as isize, &paths));
+        #[cfg(not(windows))]
+        let copied = copy_files(&paths);
+        copied.map_err(|detail| AppError {
+            code: ErrorCode::OutputWriteFailed,
+            retryable: true,
+            detail_redacted: detail.into(),
+        })
+    })
+    .await
+}
+
+fn output_unavailable() -> AppError {
+    AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: false,
+        detail_redacted: "output file is not available for this job".into(),
+    }
+}
+
+/// The files that a job has completed. All of them lie in one folder.
+fn completed_files(summary: &JobSummary, folder: &Path) -> Vec<PathBuf> {
+    let names = summary.items.iter().filter_map(|i| i.output_name.as_ref());
+    names.map(|name| folder.join(name)).collect()
 }
 
 #[tauri::command]
@@ -522,6 +565,7 @@ fn probe_source_blocking(
         cache_dir: &ytdlp_cache,
         job_dir: ws.dir(),
         paced: false,
+        bounded_requests: false,
     };
 
     let source_url = if needs_short_resolve {
@@ -699,6 +743,9 @@ pub fn prepare_preview(
                     qc: None,
                 })
             });
+            if let Some(app_state) = app.try_state::<AppState>() {
+                app_state.enforce_cache_limits();
+            }
         });
     }
     Ok(job_id)
@@ -716,6 +763,7 @@ pub fn quick_export(
     quality: Quality,
     cut: Cut,
     normalize_loudness: Option<bool>,
+    target_size: Option<TargetSize>,
 ) -> Result<String, AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
     state.require_onboarding()?;
@@ -759,6 +807,7 @@ pub fn quick_export(
                     "quality": quality,
                     "cut": cut,
                     "normalize_loudness": norm_loudness,
+                    "target_size": target_size,
                 })
                 .to_string(),
             }],
@@ -774,6 +823,7 @@ pub fn quick_export(
             range: range_tuple,
             cut,
             quality,
+            target_size,
             normalize_loudness: norm_loudness,
             cookie_file,
             output_dir: output_dir.clone(),
@@ -785,14 +835,9 @@ pub fn quick_export(
             let summary = engine.execute_registered(&job_id_bg, None, |ctx, _| {
                 run_quick_export(ctx, &cache, &params)
             });
-            if summary.state == JobState::Completed
-                && let Some(file_name) = summary
-                    .items
-                    .first()
-                    .and_then(|item| item.output_name.as_deref())
-                && let Some(app_state) = app.try_state::<AppState>()
-            {
-                app_state.register_job_output(job_id_bg, output_dir.join(file_name));
+            if let Some(app_state) = app.try_state::<AppState>() {
+                app_state.register_job_outputs(job_id_bg, completed_files(&summary, &output_dir));
+                app_state.enforce_cache_limits();
             }
         });
     }
@@ -1293,6 +1338,7 @@ pub async fn search_sources(
             cache_dir: &ytdlp_cache,
             job_dir: ws.dir(),
             paced: queries.len() > 1,
+            bounded_requests: false,
         };
         let cancel = state.register_request(request_id.clone());
         let mut seen = std::collections::HashSet::new();
@@ -1441,6 +1487,7 @@ pub fn fetch_transcripts(
                     cache_dir: &ytdlp_cache,
                     job_dir: &ws_dir,
                     paced: resolved_items.len() > 1,
+                    bounded_requests: false,
                 };
                 let args = ytdlp.subtitles(&src_url, lang).ok_or_else(|| AppError {
                     code: ErrorCode::TranscriptUnavailable,
@@ -1704,6 +1751,7 @@ pub fn export_board(
                 range: Some((clip.in_ms, clip.out_ms)),
                 cut: edl.export.cut,
                 quality: edl.export.quality,
+                target_size: None,
                 normalize_loudness: edl.export.normalize_loudness.unwrap_or(false),
                 cookie_file: cookie_file.clone(),
                 output_dir: output_dir.clone(),
@@ -1749,11 +1797,10 @@ pub fn export_board(
                     let summary = engine.execute_registered(&job_id_bg, None, |ctx, item| {
                         run_quick_export(ctx, &cache, &individual_params[item.index as usize])
                     });
-                    if let Some(first_name) =
-                        summary.items.iter().find_map(|i| i.output_name.as_deref())
-                        && let Some(app_state) = app.try_state::<AppState>()
-                    {
-                        app_state.register_job_output(job_id_bg, output_dir.join(first_name));
+                    if let Some(app_state) = app.try_state::<AppState>() {
+                        let files = completed_files(&summary, &output_dir);
+                        app_state.register_job_outputs(job_id_bg, files);
+                        app_state.enforce_cache_limits();
                     }
                 });
             }
@@ -1793,12 +1840,10 @@ pub fn export_board(
                     let summary = engine.execute_registered(&job_id_bg, None, |ctx, _| {
                         run_composite_export(ctx, &cache, &comp_params)
                     });
-                    if summary.state == JobState::Completed
-                        && let Some(file_name) =
-                            summary.items.first().and_then(|i| i.output_name.as_deref())
-                        && let Some(app_state) = app.try_state::<AppState>()
-                    {
-                        app_state.register_job_output(job_id_bg, output_dir.join(file_name));
+                    if let Some(app_state) = app.try_state::<AppState>() {
+                        let files = completed_files(&summary, &output_dir);
+                        app_state.register_job_outputs(job_id_bg, files);
+                        app_state.enforce_cache_limits();
                     }
                 });
             }
@@ -1842,12 +1887,12 @@ pub fn job_retry_failed(
                 })?;
                 run_quick_export(ctx, &cache, params)
             });
-            if let Some(first_item) = summary.items.iter().find(|i| i.output_name.is_some())
-                && let Some(out_name) = first_item.output_name.as_deref()
-                && let Some(params) = stored_params.get(&first_item.index)
+            if let Some(params) = stored_params.values().next()
                 && let Some(app_state) = app.try_state::<AppState>()
             {
-                app_state.register_job_output(new_id_bg, params.output_dir.join(out_name));
+                let files = completed_files(&summary, &params.output_dir);
+                app_state.register_job_outputs(new_id_bg, files);
+                app_state.enforce_cache_limits();
             }
         });
     }
@@ -2179,6 +2224,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         job_retry_failed,
         job_cancel,
         job_reveal_output,
+        job_copy_output,
         cache_get_usage,
         cache_clear,
         doctor_scan,
@@ -2208,7 +2254,7 @@ mod tests {
 
     #[test]
     fn window_guards_enforce_exact_scope_for_all_commands() {
-        assert_eq!(COMMAND_SCOPES.len(), 61);
+        assert_eq!(COMMAND_SCOPES.len(), 62);
         for &(name, scope) in COMMAND_SCOPES {
             let quick = check_window_allowed("quick", scope);
             let workbench = check_window_allowed("workbench", scope);

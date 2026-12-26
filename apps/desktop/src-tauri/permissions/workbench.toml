@@ -37,6 +37,7 @@ permissions = [
   "allow-job-retry-failed",
   "allow-job-cancel",
   "allow-job-reveal-output",
+  "allow-job-copy-output",
   "allow-cache-get-usage",
   "allow-cache-clear",
   "allow-doctor-scan",

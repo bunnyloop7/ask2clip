@@ -18,6 +18,9 @@ const PROGRESS: &str = "download:A2CP %(progress.downloaded_bytes)s %(progress.t
     %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s";
 const FINISHED: &str = "after_move:A2CF %(format_id)s %(ext)s";
 const SEARCH_RESULTS: u32 = 10;
+/// YouTube slows down a single long request. `yt-dlp` asks for pieces of this size itself, but
+/// leaves sections to FFmpeg.
+const SECTION_REQUEST: &str = "ffmpeg_i:-request_size 10485760";
 
 /// What all runs of `yt-dlp` have in common.
 #[derive(Debug, Clone, Copy)]
@@ -31,6 +34,8 @@ pub struct YtDlp<'a> {
     pub job_dir: &'a Path,
     /// Pauses between requests, for work that goes through several videos.
     pub paced: bool,
+    /// FFmpeg knows `-request_size`.
+    pub bounded_requests: bool,
 }
 
 /// Which of the formats of a video to take.
@@ -148,6 +153,9 @@ impl YtDlp<'_> {
                 args = args
                     .option("--download-sections", section)
                     .with(["--downloader-args", "ffmpeg_o:-copyts"]);
+                if self.bounded_requests && url.platform() == Platform::Youtube {
+                    args = args.with(["--downloader-args", SECTION_REQUEST]);
+                }
                 lookup
             }
             Fetch::WithCookies(file) => {

@@ -1,4 +1,5 @@
 pub mod app;
+pub mod clipboard;
 pub mod detect;
 pub mod ipc;
 pub mod media_scheme;

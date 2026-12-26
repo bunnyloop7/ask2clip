@@ -32,5 +32,6 @@ permissions = [
   "allow-job-list",
   "allow-job-cancel",
   "allow-job-reveal-output",
+  "allow-job-copy-output",
   "allow-quick-prefs-update",
 ]

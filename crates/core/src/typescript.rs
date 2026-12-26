@@ -39,6 +39,7 @@ fn render() -> String {
         Platform,
         Cut,
         Quality,
+        TargetSize,
         SourceInfo,
         DurationPrecision,
         SubtitleTrack,

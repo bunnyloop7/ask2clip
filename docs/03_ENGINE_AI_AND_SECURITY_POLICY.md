@@ -43,7 +43,7 @@
 | --- | --- |
 | 실행 파일 형식 | **Windows**: `.cmd`/`.bat`/`.ps1` 래퍼(npm·Scoop 등의 심 포함)는 거부한다(`cmd.exe` 인자 재해석으로 인자 주입 위험). 심볼릭 링크는 실제 대상까지 따라가 네이티브 `.exe`인지 확인하며, 거부(`TOOL_REJECTED_SHIM`) 시 공식 네이티브 설치 경로 또는 `.exe` 직접 지정을 안내한다. **macOS**: Mach-O 실행 파일 또는 셔뱅 스크립트를 허용한다(`execve`는 인자를 다시 해석하지 않는다). 누구나 쓸 수 있는 파일·폴더에 있는 실행 파일은 변조 위험으로 거부한다 |
 | 버전 | `yt-dlp --version`, `ffmpeg -version`, `ffprobe -version`, `deno --version` |
-| 기능 프로브 | `yt-dlp --help`에 `--js-runtimes`, `--download-sections`, `--downloader-args`, `--format-sort`, `--ignore-config`, `--no-plugin-dirs`, `--no-remote-components`가 모두 있어야 한다. `ffmpeg -filters`로 `scale`·`pad`·`crop`·`boxblur`·`overlay`·`fps`·`split`·`setsar`·`setparams`·`format`·`tpad`·`trim`·`aresample`·`aformat`·`apad`·`atrim`·`anullsrc`·`setpts`·`asetpts` 존재를 확인한다. `zscale`·`tonemap`은 HDR 소스의 정밀 컷·합본에만 필요하므로 없으면 그 기능만 제한한다. `freezedetect`·`blackdetect`·`astats`·`silencedetect`는 경고용 출력 검사에만 쓰므로 없으면 해당 QC 항목을 `skipped(filter_missing)`로 기록한다 |
+| 기능 프로브 | `yt-dlp --help`에 `--js-runtimes`, `--download-sections`, `--downloader-args`, `--format-sort`, `--ignore-config`, `--no-plugin-dirs`, `--no-remote-components`가 모두 있어야 한다. `ffmpeg -filters`로 `scale`·`pad`·`crop`·`boxblur`·`overlay`·`fps`·`split`·`setsar`·`setparams`·`format`·`tpad`·`trim`·`aresample`·`aformat`·`apad`·`atrim`·`anullsrc`·`setpts`·`asetpts` 존재를 확인한다. `zscale`·`tonemap`은 HDR 소스의 정밀 컷·합본에만 필요하므로 없으면 그 기능만 제한한다. `freezedetect`·`blackdetect`·`astats`·`silencedetect`는 경고용 출력 검사에만 쓰므로 없으면 해당 QC 항목을 `skipped(filter_missing)`로 기록한다. `ffmpeg -h protocol=http`에 `-request_size`가 있는지도 확인하며, 없어도 기능은 제한하지 않는다 |
 | 인코더 시험 | `ffmpeg -encoders`에 보이는 H.264 인코더마다 0.5초 합성 영상을 실제로 인코딩해 본다. 성공한 것만 사용 가능으로 기록한다. 도구 지문이나 GPU 드라이버가 바뀌면 다시 시험한다 |
 | 지문 | SHA-256 + 크기 + 수정 시각 + 버전. 바뀌면 캐시된 상태를 무효화하고 무료 진단을 다시 한다 |
 
@@ -136,6 +136,7 @@
 | 쿠키 사용 소스 | 전체 받기 + `--cookies <사본> --downloader "dash,m3u8:native"` (§6) | 정체 감시 |
 
 - `<url>` 자리에는 `-- <표준 URL>`이 들어간다(§3.1).
+- **YouTube 구간 받기 가속**: FFmpeg가 `-request_size`를 지원하면 두 구간 받기에 `--downloader-args "ffmpeg_i:-request_size 10485760"`를 더한다. YouTube는 한 번에 끝까지 요청하면 속도를 제한하지만 10 MiB씩 나눠 요청하면 그렇지 않다. 받은 파일의 내용은 같다(문서 04 §6.14). 다른 플랫폼에는 넣지 않는다.
 - **형식 선택자**: `bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`. YouTube는 AI로 해상도를 키운 형식의 ID 끝에 `-sr`을 붙인다. `yt-dlp` 2026.12.12는 이 형식을 뒤로 미루지 않으므로 직접 뺀다.
 - **미리보기 형식 선택자 (L 등급 구간 미리보기 전용)**: `b[ext=mp4][vcodec^=avc1][acodec!=none][height<=480]/bv*[protocol^=m3u8][height<=480]+ba[protocol^=m3u8]/b[height<=480]/bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`. 분리 DASH HTTPS의 구간 탐색 속도 제한(스파이크 ⑤ 1시간 영상 p50 39.1초)을 피해 단일 병합 H.264/AAC MP4를 우선하고 HLS·기본 선택자로 폴백해 p50 3.6초와 네이티브 재생을 확보한다. 최종 내보내기는 기존 형식 선택자와 D30을 그대로 쓴다.
 - **정렬**: `proto`는 해상도와 프레임레이트가 같을 때 HTTPS 형식을 HLS보다 먼저 고르게 한다(문서 04 D30). 형식 선택자로 HTTPS만 고르게 하면 큰 화질이 HLS로만 있을 때 화질이 떨어지므로 정렬로 처리한다.
@@ -464,7 +465,7 @@ c1 | duration_ms=754000 | title=… | lang=en
 | --- | --- | --- |
 | `jobs/<job_id>/` | Job 중간 산출물, 도구 임시 파일, 쿠키 사본, concat 목록 | Job 종료 시 삭제 |
 | `sessions/<session_id>/` | 쿠키로 받은 소스·프록시 | 창 세션 종료 시 삭제. 정리기는 `jobs/`와 같은 규칙 |
-| `sources/` | S 등급 소스(쿠키를 쓰지 않은 것만) | LRU, 기본 상한 5 GB, 7일 |
+| `sources/` | S 등급 소스와 L 등급에서 받은 구간(1 GiB까지). 쿠키를 쓰지 않은 것만 | LRU, 기본 상한 5 GB, 7일 |
 | `proxies/` | 미리보기 프록시·구간 프록시 | LRU, 기본 상한 2 GB |
 | `transcripts/` | 자막 | 24시간 |
 | `yt-dlp/` | `yt-dlp` 캐시 | `yt-dlp` 관리 |

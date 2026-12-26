@@ -123,6 +123,7 @@ body {
   border: 1px solid var(--border);
   background: transparent;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .pill-active {
