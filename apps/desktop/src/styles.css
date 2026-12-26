@@ -68,6 +68,10 @@ body {
   border-radius: 8px;
 }
 
+.card > button {
+  justify-self: start;
+}
+
 .banner {
   display: flex;
   justify-content: space-between;
@@ -77,6 +81,14 @@ body {
   border-radius: 6px;
   border: 1px solid var(--accent);
   background: var(--accent-soft);
+}
+
+.banner > .row {
+  flex-shrink: 0;
+}
+
+.banner button {
+  white-space: nowrap;
 }
 
 .badge {
@@ -394,9 +406,14 @@ body {
 
 .tool-row {
   display: grid;
-  grid-template-columns: auto 1fr auto auto auto;
+  grid-template-columns: minmax(88px, auto) auto auto 1fr auto;
   gap: 8px;
   align-items: center;
+  justify-items: start;
+}
+
+.tool-row > .row {
+  justify-self: end;
 }
 
 .clip-row {
