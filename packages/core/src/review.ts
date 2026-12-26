@@ -8,6 +8,7 @@ import type {
   Platform,
   SourceInfo,
   StoryboardSprite,
+  TargetSize,
 } from './generated/contracts';
 import { outputSize } from './geometry';
 
@@ -33,6 +34,18 @@ export const FPS_PRESETS: readonly { label: string; num: number; den: number }[]
   { label: '59.94', num: 60000, den: 1001 },
   { label: '60', num: 60, den: 1 },
 ];
+
+export const TARGET_SIZES: readonly { value: TargetSize; megabytes: number }[] = [
+  { value: 'mb10', megabytes: 10 },
+  { value: 'mb25', megabytes: 25 },
+  { value: 'mb50', megabytes: 50 },
+];
+
+/** Longer clips would not get enough bits. `TargetSize::max_length_ms` has the same limit. */
+export function targetSizeMaxMs(target: TargetSize): number {
+  const megabytes = TARGET_SIZES.find((size) => size.value === target)?.megabytes ?? 0;
+  return megabytes * 36_000;
+}
 
 export interface PreviewWindow {
   in_ms: number;

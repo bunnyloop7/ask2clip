@@ -1,7 +1,5 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use serde::Serialize;
 
@@ -10,22 +8,20 @@ use crate::dto::{
 };
 use crate::edl::{ClipEdl, Composite, ExportMode, Fit, Fps, Frame};
 use crate::engine::failure::{Private, Stage, ffmpeg_error};
-use crate::engine::ffmpeg::{self, Canvas, ClipLength, Color, Encoder};
+use crate::engine::ffmpeg::{self, Canvas, ClipLength, Color};
 use crate::engine::ffprobe::MediaInfo;
-use crate::engine::progress::EncodeProgress;
 use crate::engine::ytdlp::Pick;
 use crate::geometry::{display_ratio, output_size};
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind, composite_output_name};
 use crate::media_pipeline::{
-    SourceDescriptor, ToolRuntime, acquire_source_for_cut, measure_and_build_loudnorm,
-    probe_media_info, probe_video_frames, verify_stream_coverage,
+    SourceDescriptor, ToolRuntime, acquire_source_for_cut, list_video_frames,
+    measure_and_build_loudnorm, probe_media_info, probe_video_frames, run_ffmpeg,
+    verify_stream_coverage,
 };
 use crate::qc::{ExtendedQcInput, evaluate_fps, evaluate_stream_start, run_extended_qc};
 use crate::storage::cache::CacheStore;
 use crate::storage::{StoragePaths, now_utc_secs};
 use crate::time::{FrameRate, PreciseCut, precise_cut};
-
-const ENCODE_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ResolvedCompositeSpec {
@@ -135,11 +131,13 @@ pub fn run_composite_export(
             retryable: false,
             detail_redacted: "missing composite settings".into(),
         })?;
-    let primary_encoder = params.tools.preferred_encoder.ok_or_else(|| AppError {
-        code: ErrorCode::EncoderUnavailable,
-        retryable: false,
-        detail_redacted: "no working H.264 encoder available".into(),
-    })?;
+    if params.tools.preferred_encoder.is_none() {
+        return Err(AppError {
+            code: ErrorCode::EncoderUnavailable,
+            retryable: false,
+            detail_redacted: "no working H.264 encoder available".into(),
+        });
+    }
 
     let private = Private::default();
     let pick = Pick::Encode(params.edl.export.quality);
@@ -178,11 +176,10 @@ pub fn run_composite_export(
         )?;
         if info.is_mpeg_ts {
             let remuxed = ctx.workspace_dir().join(format!("remux_{idx:03}.mp4"));
-            let res = ctx.run_process(
+            let res = run_ffmpeg(
+                ctx,
                 &params.tools.ffmpeg,
                 ffmpeg::copy(&path, &remuxed),
-                Some(ENCODE_TIMEOUT),
-                None,
                 |_| {},
             )?;
             if !res.status.success() {
@@ -237,15 +234,18 @@ pub fn run_composite_export(
     ctx.set_stage(JobState::Processing)?;
     let _enc_slot = ctx.acquire_slot(SlotKind::ExportEncode)?;
 
-    let mut chosen_encoder = primary_encoder;
+    let (width, height) = canvas.size;
+    let pixels = u64::from(width) * u64::from(height) * cum_frames;
+    let encoders = params.tools.encoders_for(pixels);
     let mut stage_b_done = false;
     let mut total_cloned_frames = 0u64;
     let any_source_has_audio = stage_a
         .iter()
         .any(|(_, info, _, _, _)| !info.audio.is_empty());
     let total_clips = stage_a.len().max(1) as f64;
-    for attempt in 0..2 {
-        let mut failed_hw = false;
+    for (attempt, &encoder) in encoders.iter().enumerate() {
+        let can_retry = attempt + 1 < encoders.len();
+        let mut has_failed = false;
         total_cloned_frames = 0;
         for (idx, (path, info, in_ms, eff_out_ms, _)) in stage_a.iter().enumerate() {
             ctx.check_cancelled()?;
@@ -321,7 +321,7 @@ pub fn run_composite_export(
                     samples: sample_counts[idx],
                 },
                 &canvas,
-                chosen_encoder,
+                encoder,
                 norm_filter.as_deref(),
                 &clip_out,
             )
@@ -331,35 +331,28 @@ pub fn run_composite_export(
                 detail_redacted: "cannot fit clip onto composite canvas".into(),
             })?;
             let planned_us = cut_plan.length_us;
-            let enc_progress = Arc::new(Mutex::new(EncodeProgress::default()));
-            let enc_clone = Arc::clone(&enc_progress);
             let reporter = ctx.progress_reporter();
-            let res = ctx.run_process(
-                &params.tools.ffmpeg,
-                args,
-                Some(ENCODE_TIMEOUT),
-                None,
-                move |line| {
-                    if let Ok(mut guard) = enc_clone.lock()
-                        && let Some(enc) = guard.line(line)
-                    {
-                        let overall = (idx as f64 + enc.share(planned_us)) / total_clips;
-                        reporter.report(
-                            JobState::Processing,
-                            Some(overall.min(1.0)),
-                            Some(enc.total_size),
-                            None,
-                        );
-                    }
-                },
-            )?;
-            if !res.status.success() {
-                if attempt == 0 && chosen_encoder != Encoder::Libx264 {
-                    chosen_encoder = Encoder::Libx264;
-                    failed_hw = true;
+            let res = run_ffmpeg(ctx, &params.tools.ffmpeg, args, move |enc| {
+                let overall = (idx as f64 + enc.share(planned_us)) / total_clips;
+                reporter.report(
+                    JobState::Processing,
+                    Some(overall.min(1.0)),
+                    Some(enc.total_size),
+                    None,
+                );
+            });
+            let failure = match res {
+                Ok(res) if res.status.success() => None,
+                Ok(res) => Some(ffmpeg_error(&res.log, Stage::Write, &private)),
+                Err(error) if error.code == ErrorCode::JobCancelled => return Err(error),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = failure {
+                if can_retry {
+                    has_failed = true;
                     break;
                 }
-                return Err(ffmpeg_error(&res.log, Stage::Write, &private));
+                return Err(error);
             }
             ctx.report_progress(
                 JobState::Processing,
@@ -368,7 +361,7 @@ pub fn run_composite_export(
                 None,
             );
         }
-        if !failed_hw {
+        if !has_failed {
             stage_b_done = true;
             break;
         }
@@ -391,22 +384,20 @@ pub fn run_composite_export(
     })?;
 
     let staged = ctx.workspace_dir().join("composite_staged.mp4");
-    let join_res = ctx.run_process(
+    let join_res = run_ffmpeg(
+        ctx,
         &params.tools.ffmpeg,
         ffmpeg::join_clips(&list_path, &staged),
-        Some(ENCODE_TIMEOUT),
-        None,
         |_| {},
     )?;
     if !join_res.status.success() {
         return Err(ffmpeg_error(&join_res.log, Stage::Write, &private));
     }
 
-    let decode_res = ctx.run_process(
+    let decode_res = run_ffmpeg(
+        ctx,
         &params.tools.ffmpeg,
         ffmpeg::decode_check(&staged),
-        Some(ENCODE_TIMEOUT),
-        None,
         |_| {},
     )?;
     if !decode_res.status.success() {
@@ -537,15 +528,7 @@ fn build_composite_qc(
 
         checks.push(evaluate_fps(v.average_rate, spec.fps_num, spec.fps_den));
 
-        if let Ok(frames) = probe_video_frames(
-            &tools.ffprobe,
-            staged,
-            workspace,
-            v.time_base,
-            0,
-            u64::MAX / 2,
-            cancel,
-        ) {
+        if let Ok(frames) = list_video_frames(&tools.ffprobe, staged, workspace, None, cancel) {
             let count_ok = frames.len() as u64 == expected_frames;
             checks.push(QcCheck {
                 id: QcCheckId::FrameCount,

@@ -837,6 +837,12 @@ pub fn parse_probe_json(
         .map(|s| sanitize_metadata_text(s, 120))
         .filter(|s| !s.is_empty());
 
+    let fps_milli = obj
+        .get("fps")
+        .and_then(Value::as_f64)
+        .filter(|fps| (1.0..=1000.0).contains(fps))
+        .map(|fps| (fps * 1000.0).round() as u32);
+
     let sibling_count = obj
         .get("playlist_count")
         .and_then(Value::as_u64)
@@ -881,6 +887,7 @@ pub fn parse_probe_json(
             has_hdr,
             has_audio,
             est_bytes,
+            fps_milli,
             original_container,
             preview_tier,
             login_required,

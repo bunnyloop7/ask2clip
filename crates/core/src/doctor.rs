@@ -34,6 +34,8 @@ pub struct ToolCapabilities {
     pub has_hdr_filters: bool,
     #[serde(default)]
     pub has_loudnorm_filters: bool,
+    #[serde(default)]
+    pub has_bounded_requests: bool,
     pub missing_qc_filters: Vec<String>,
     pub working_encoders: Vec<String>,
 }
@@ -49,7 +51,7 @@ pub fn probe_spec_hash(tool: ToolId) -> String {
             }
         }
         ToolId::Ffmpeg => {
-            payload.push_str("ffmpeg:v2:256x144:");
+            payload.push_str("ffmpeg:v3:256x144:request_size:");
             for name in REQUIRED_FFMPEG_FILTERS {
                 payload.push_str(name);
                 payload.push(',');
@@ -121,15 +123,22 @@ impl ScanReport {
     }
 
     pub fn preferred_encoder(&self) -> Option<Encoder> {
-        let caps = self.capabilities.get(&ToolId::Ffmpeg)?;
-        preferred_encoder_order()
-            .iter()
-            .find(|&&encoder| {
-                caps.working_encoders
-                    .iter()
-                    .any(|name| name == encoder.name())
-            })
-            .copied()
+        let order = preferred_encoder_order().iter().copied();
+        order.into_iter().find(|&encoder| self.is_working(encoder))
+    }
+
+    /// For exports that would keep the processor busy for a long time. Only NVENC has been compared
+    /// with libx264: about twice as fast at the same quality and size.
+    pub fn hardware_encoder(&self) -> Option<Encoder> {
+        Some(Encoder::Nvenc).filter(|&encoder| self.is_working(encoder))
+    }
+
+    fn is_working(&self, encoder: Encoder) -> bool {
+        let caps = self.capabilities.get(&ToolId::Ffmpeg);
+        caps.is_some_and(|caps| {
+            let mut working = caps.working_encoders.iter();
+            working.any(|name| name == encoder.name())
+        })
     }
 }
 

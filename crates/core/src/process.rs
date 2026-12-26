@@ -28,7 +28,7 @@ pub use output::{LOG_LIMIT, RESULT_LIMIT};
 const POLL: Duration = Duration::from_millis(10);
 const GRACE: Duration = Duration::from_secs(2);
 const END_LIMIT: Duration = Duration::from_secs(5);
-const STALL_SAMPLE: Duration = Duration::from_secs(1);
+pub(crate) const STALL_SAMPLE: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProcessRecord {
@@ -50,6 +50,8 @@ pub struct StallMonitor {
     pub timeout: Duration,
     pub probe_interval: Duration,
     pub activity_probe: Option<Box<dyn FnMut() -> u64 + Send>>,
+    /// Off for programs that keep printing while they hang.
+    pub lines_are_activity: bool,
 }
 
 impl StallMonitor {
@@ -58,6 +60,7 @@ impl StallMonitor {
             timeout,
             probe_interval: STALL_SAMPLE,
             activity_probe: None,
+            lines_are_activity: true,
         }
     }
 
@@ -70,6 +73,14 @@ impl StallMonitor {
             timeout,
             probe_interval,
             activity_probe: Some(Box::new(probe)),
+            lines_are_activity: true,
+        }
+    }
+
+    pub fn probe_only(timeout: Duration, probe: impl FnMut() -> u64 + Send + 'static) -> Self {
+        Self {
+            lines_are_activity: false,
+            ..Self::with_probe(timeout, STALL_SAMPLE, probe)
         }
     }
 }
@@ -226,7 +237,9 @@ impl Running {
                 break Err(failure(ErrorCode::RequestTimedOut, "out of time"));
             }
             if let Some(monitor) = stall.as_mut() {
-                if let Some(counter) = &line_activity {
+                if monitor.lines_are_activity
+                    && let Some(counter) = &line_activity
+                {
                     let seen = counter.load(Ordering::Relaxed);
                     if seen != last_lines {
                         last_lines = seen;

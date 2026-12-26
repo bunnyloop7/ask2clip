@@ -325,7 +325,8 @@ pub fn parse_search_candidates(raw_bytes: &[u8]) -> Result<Vec<Candidate>, AppEr
     Ok(out)
 }
 
-pub fn parse_storyboard_sheets(raw_json: &[u8]) -> Vec<RawStoryboardSheet> {
+/// The largest pictures that cover the whole video with at most `max_sheets` images.
+pub fn parse_storyboard_sheets(raw_json: &[u8], max_sheets: usize) -> Vec<RawStoryboardSheet> {
     let Ok(root) = serde_json::from_slice::<Value>(raw_json) else {
         return Vec::new();
     };
@@ -335,6 +336,10 @@ pub fn parse_storyboard_sheets(raw_json: &[u8]) -> Vec<RawStoryboardSheet> {
     let best = formats
         .iter()
         .filter(|f| f.get("format_note").and_then(Value::as_str) == Some("storyboard"))
+        .filter(|f| {
+            let sheets = f.get("fragments").and_then(Value::as_array);
+            sheets.is_some_and(|sheets| sheets.len() <= max_sheets)
+        })
         .max_by_key(|f| f.get("width").and_then(Value::as_u64).unwrap_or(0));
     let Some(fmt) = best else {
         return Vec::new();
@@ -350,7 +355,11 @@ pub fn parse_storyboard_sheets(raw_json: &[u8]) -> Vec<RawStoryboardSheet> {
         return Vec::new();
     };
     let per_sheet = cols.saturating_mul(rows).max(1);
-    let mut start_ms = 0u64;
+    let rate = fmt.get("fps").and_then(Value::as_f64);
+    let rate = rate.filter(|rate| rate.is_finite() && *rate > 0.0);
+    let mut total_s = 0.0;
+    let mut tiles_before = Vec::new();
+    let mut tiles = 0u32;
     let mut sheets = Vec::new();
     for frag in frags {
         let Some(url) = frag
@@ -364,19 +373,30 @@ pub fn parse_storyboard_sheets(raw_json: &[u8]) -> Vec<RawStoryboardSheet> {
         if !dur_s.is_finite() || dur_s <= 0.0 {
             continue;
         }
-        let dur_ms = (dur_s * 1000.0).round() as u64;
-        let interval_ms = (dur_ms / u64::from(per_sheet)).max(1);
+        // The last sheet is rarely full.
+        let count = rate.map_or(per_sheet, |rate| {
+            ((dur_s * rate).round() as u32).clamp(1, per_sheet)
+        });
         sheets.push(RawStoryboardSheet {
             url: url.to_owned(),
             cols,
             rows,
             tile_w,
             tile_h,
-            start_ms,
-            interval_ms,
-            count: per_sheet,
+            start_ms: 0,
+            interval_ms: 0,
+            count,
         });
-        start_ms = start_ms.saturating_add(dur_ms);
+        tiles_before.push(tiles);
+        tiles = tiles.saturating_add(count);
+        total_s += dur_s;
+    }
+    // The first picture shows the start and the last one the end, so there is one gap less than
+    // pictures. The durations in the list ignore that and drift by up to one picture.
+    let interval_ms = total_s * 1000.0 / f64::from(tiles.saturating_sub(1).max(1));
+    for (sheet, before) in sheets.iter_mut().zip(tiles_before) {
+        sheet.start_ms = (f64::from(before) * interval_ms).round() as u64;
+        sheet.interval_ms = (interval_ms.round() as u64).max(1);
     }
     sheets
 }
@@ -392,6 +412,38 @@ mod tests {
         assert_eq!(cues.len(), 2);
         assert_eq!(cues[0].text, "Hello world");
         assert_eq!(cues[1].text, "next line");
+    }
+
+    #[test]
+    fn storyboard_covers_the_whole_video() {
+        let level = |width: u64, cols: u64, durations: &[f64]| {
+            let sheets = durations.iter().enumerate().map(
+                |(i, d)| serde_json::json!({ "url": format!("https://i.ytimg.com/{width}/{i}"), "duration": d }),
+            );
+            serde_json::json!({
+                "format_note": "storyboard", "width": width, "height": width / 2,
+                "columns": cols, "rows": cols, "fps": 128.0 / 635.0,
+                "fragments": sheets.collect::<Vec<_>>(),
+            })
+        };
+        let json = serde_json::json!({ "formats": [
+            level(80, 10, &[496.09, 138.91]),
+            level(160, 5, &[124.02, 124.02, 124.02, 124.02, 124.02, 14.9]),
+            level(320, 3, &[44.65; 14]),
+        ] });
+        let raw = serde_json::to_vec(&json).unwrap();
+
+        let sheets = parse_storyboard_sheets(&raw, 6);
+        assert_eq!((sheets.len(), sheets[0].tile_w), (6, 160));
+        assert_eq!((sheets[0].count, sheets[0].interval_ms), (25, 5_000));
+        let last = &sheets[5];
+        assert_eq!(
+            (last.start_ms, last.count, last.interval_ms),
+            (625_000, 3, 5_000)
+        );
+
+        assert_eq!(parse_storyboard_sheets(&raw, 5)[0].tile_w, 80);
+        assert!(parse_storyboard_sheets(&raw, 1).is_empty());
     }
 
     #[test]

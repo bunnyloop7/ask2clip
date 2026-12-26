@@ -550,6 +550,108 @@ ffmpeg_o:-copyts
 --
 https://www.youtube.com/watch?v=aaaaaaaaaaa
 
+# section, bounded requests
+--ignore-config
+--no-plugin-dirs
+--no-exec
+--no-cookies-from-browser
+--no-js-runtimes
+--js-runtimes
+deno:<deno>
+--no-remote-components
+--cache-dir
+<cache>/yt-dlp
+--no-playlist
+--use-extractors
+youtube
+--ffmpeg-location
+<ffmpeg folder>
+--encoding
+utf-8
+--no-mtime
+--socket-timeout
+15
+--retries
+3
+--fragment-retries
+3
+--extractor-retries
+1
+-f
+bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]
+-S
+res,fps,proto
+-P
+<job>
+-o
+source.%(ext)s
+--merge-output-format
+mp4/mkv
+--newline
+--progress
+--progress-template
+download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s
+--print
+after_move:A2CF %(format_id)s %(ext)s
+--download-sections
+*605.250-642.500
+--downloader-args
+ffmpeg_o:-copyts
+--downloader-args
+ffmpeg_i:-request_size 10485760
+--
+https://www.youtube.com/watch?v=aaaaaaaaaaa
+
+# section, TikTok, bounded requests
+--ignore-config
+--no-plugin-dirs
+--no-exec
+--no-cookies-from-browser
+--no-js-runtimes
+--js-runtimes
+deno:<deno>
+--no-remote-components
+--cache-dir
+<cache>/yt-dlp
+--no-playlist
+--use-extractors
+tiktok,vm.tiktok
+--ffmpeg-location
+<ffmpeg folder>
+--encoding
+utf-8
+--no-mtime
+--socket-timeout
+15
+--retries
+3
+--fragment-retries
+3
+--extractor-retries
+1
+-f
+bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]
+-S
+res,fps,proto
+-P
+<job>
+-o
+source.%(ext)s
+--merge-output-format
+mp4/mkv
+--newline
+--progress
+--progress-template
+download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s
+--print
+after_move:A2CF %(format_id)s %(ext)s
+--download-sections
+*605.250-642.500
+--downloader-args
+ffmpeg_o:-copyts
+--
+https://www.tiktok.com/@user/video/7
+
 # whole video with cookies
 --ignore-config
 --no-plugin-dirs

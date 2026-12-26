@@ -176,7 +176,7 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
 - **취소**: 프로세스 트리 종료(§2.4) → 임시 폴더 삭제 → 미확정 대상 폴더의 `.ask2clip-partial` 삭제 → 삭제 결과 확인.
 - **확정 시점**: 이름 변경이 성공한 순간 단일 Job은 `COMPLETED`(일괄 Job은 해당 항목 `completed`)다. 그 뒤 도착한 취소는 무시하고 완성된 파일을 지우지 않는다. 확정 뒤 임시 폴더 정리만 실패하면 완료 상태를 유지하고 남은 폴더를 정리기가 맡는다.
 - **실행 스냅샷**: Job은 시작할 때 EDL 리비전, 클립 목록, 계산이 끝난 출력 설정, 선택한 형식 ID, 도구 버전을 고정한다. 실행 중 EDL이나 설정이 바뀌어도 다시 읽지 않는다.
-- **정체 감시**: 일정 시간(기본 120초) 진행 바이트·프레임이 변하지 않으면 `JOB_STALLED`로 실패 처리한다. 전체량을 모르는 단계는 백분율을 만들지 않고 단계 이름과 경과 시간만 보낸다.
+- **정체 감시**: 일정 시간(받기 120초, FFmpeg 처리 300초) 진행 바이트·프레임이 변하지 않으면 `JOB_STALLED`로 실패 처리한다. 전체량을 모르는 단계는 백분율을 만들지 않고 단계 이름과 경과 시간만 보낸다.
 - **임시 폴더 지우기**는 실패하면 50ms 간격으로 2초까지 다시 시도한다. Windows에서는 도구를 강제 종료한 직후 약 0.1초 동안 파일이 잠겨 있을 수 있다(문서 04 §6.3).
 - **정리 실패**(재시도 뒤에도 남음)는 `ROLLBACK_INCOMPLETE`로 따로 보고하고, 남은 경로를 Job 저널에 기록해 정리기가 다시 시도한다.
 - **Job 저널**은 임시 폴더와 함께 지워지지 않게 `journal/<job_id>.json`(§8.1)에 따로 두며, 상태가 바뀔 때마다 원자적으로 쓴다. 정리가 모두 확인되면 저널도 지운다. 로컬 경로가 들어가므로 진단 내보내기에 넣지 않는다.
@@ -218,7 +218,7 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
 | --- | --- | --- |
 | `yt-dlp` 내장 다운로더 | `--progress-template`이 만든 `A2CP `로 시작하는 줄(문서 03 §3.3). `NA`는 값 없음이고, 모든 숫자는 소수일 수 있다 | 받은 바이트 ÷ 전체(또는 추정) 바이트. 영상·오디오를 따로 받으면 두 번째 파일에서 0%로 되돌아가지 않게 예상 크기로 합산한다 |
 | FFmpeg 재인코딩 | `-progress pipe:1`의 `key=value` 묶음(`progress=continue` 또는 `end`로 끝남) | `out_time_us` ÷ 계획 길이 |
-| FFmpeg 스트림 복사, 구간 다운로드 | 위와 같음 | `out_time_us`가 0으로 남을 수 있어(문서 04 §6 실측) 백분율을 만들지 않는다. `total_size` 변화나 Job 폴더 안 파일 크기 합의 변화(1초마다 확인)로 정체만 판정한다. 구간 다운로드의 `A2CP` 줄은 끝날 때 한 번만 나온다 |
+| FFmpeg 스트림 복사, 구간 다운로드 | 위와 같음 | `out_time_us`가 0으로 남을 수 있어(문서 04 §6 실측) 백분율을 만들지 않는다. `total_size` 변화나 Job 폴더 안 파일 크기 합의 변화(1초마다 확인)로 정체만 판정한다. `-progress` 줄은 멈춘 동안에도 계속 나오므로 줄이 왔다는 것만으로는 진행으로 보지 않는다. 구간 다운로드의 `A2CP` 줄은 끝날 때 한 번만 나온다 |
 
 ### 2.5 AI 요청 상태
 
@@ -425,10 +425,10 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `detect_source_url` | quick | → `{ url?, via: clipboard \| accessibility \| none, skipped?: protected \| denied \| busy }` | 단축키 시점 1회 |
 | `codec_probe_report` | 공통 | `{ webview_version, supported[] }` | §5.2 프로브 결과 전달 |
 | `probe_source` | 공통 | `{ request_id, url }` 또는 `{ request_id, source_key }` → `SourceInfo` | 라이브·DRM이면 오류. 제한 시간 30초(초기값). `source_key`는 검색 후보를 자세히 조회할 때 쓴다 |
-| `fetch_storyboard` | workbench | `{ source_key }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색용(가용 시) |
+| `fetch_storyboard` | 공통 | `{ source_key }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색용(가용 시). 이미지 6장 안에서 영상 전체를 덮는 가장 큰 크기를 고른다 |
 | `prepare_preview` | 공통 | `{ source_key, window? }` → `job_id` | 완료 시 `preview://ready` |
 | `quick_draft_save` / `quick_draft_get` | quick | `{ source_key, draft }` / `{ source_key }` → `{ draft? }` | 5분 메모리 초안 보관·복원(디스크 미저장, 비밀값 금지) |
-| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut }` → `job_id` | 연타 중복 제출 방지 |
+| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size? }` → `job_id` | 연타 중복 제출 방지. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2) |
 | `edl_get_board` | 공통 | → `{ rev, edl }` | 정본 손상 시 `EDL_CORRUPTED` |
 | `edl_recover_board` | workbench | `{ action: restore_backup \| start_fresh }` → `{ rev, edl }` | 손상본을 `.corrupt.<ts>`로 격리 보존 후 복구·초기화 |
 | `edl_apply_ops` | 공통 | `{ base_rev, ops[] }` → `{ rev, affected_clip_ids?, affected_source_ids? }` | 충돌 시 `EDL_REVISION_CONFLICT` |
@@ -453,6 +453,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `job_retry_failed` | workbench | `{ idempotency_key, job_id }` → `{ job_id, parent_job_id }` | `PARTIALLY_COMPLETED` 개별 일괄 Job의 `failed` 항목만 원래 스냅샷으로 새 Job 생성(메모리 세션 범위) |
 | `job_cancel` | 공통 | `{ job_id }` | |
 | `job_reveal_output` | 공통 | `{ job_id }` | OS API(`reveal_item_in_dir`, 셸 실행 금지 S1)로 출력 파일이 선택된 폴더 열기. 경로는 WebView에 주지 않음 |
+| `job_copy_output` | 공통 | `{ job_id }` | 완료된 출력 파일을 클립보드에 파일로 복사(Windows `CF_HDROP`, macOS 파일 이름 목록). 이번 실행에서 끝난 Job만 되고, 파일이 옮겨졌거나 지워졌으면 오류. 경로는 WebView에 주지 않음 |
 | `cache_get_usage` / `cache_clear` | workbench | `{ kind? }` → 사용량 | 사용 중인 파일은 지우지 않음 |
 | `doctor_scan` | workbench | → `ToolReport[]` | 네트워크 없음 |
 | `doctor_pick_tool` / `doctor_reset_tool` | workbench | `{ tool }` → `ToolReport` | 직접 지정할 실행 파일은 Rust 대화상자로 고르고 §2.2 진단을 통과해야 저장한다 |
@@ -512,6 +513,7 @@ interface AppStatus {
 }
 type FeatureId = "probe" | "youtube_full" | "cut_fast" | "cut_precise" | "composite" | "hdr_to_sdr" | "ai";
 type Quality = "original" | { max_short_edge: 2160 | 1440 | 1080 | 720 | 480 };
+type TargetSize = "mb10" | "mb25" | "mb50"; // 1 MB = 1,000,000바이트. EDL에는 넣지 않는다
 
 interface SourceInfo {
   source_key: string; platform: Platform; url: string; media_id: string;
@@ -522,7 +524,8 @@ interface SourceInfo {
   chapters: { start_ms: number; end_ms: number; title: string }[];
   heatmap: HeatmapPoint[] | null; // YouTube 등 가용 시. 비신뢰 JSON 범위 검증·최대 200구간 제한, v0.1 AI 요청 미포함
   short_edges: number[]; has_sdr: boolean; has_hdr: boolean; has_audio: boolean;
-  est_bytes: number | null; original_container: "mp4" | "mkv" | null; preview_tier: "S" | "L";
+  est_bytes: number | null; fps_milli: number | null; // 플랫폼이 알려 준 프레임레이트 × 1000. 프레임 이동 계산용
+  original_container: "mp4" | "mkv" | null; preview_tier: "S" | "L";
   login_required: boolean; // true = 쿠키를 써서만 조회에 성공함 (문서 03 §6)
 }
 interface HeatmapPoint { start_ms: number; end_ms: number; value_milli: number; } // value_milli: 0..1000
@@ -649,6 +652,7 @@ interface AiResult {
   - HTTPS 형식은 세 플랫폼에서 구간의 시각이 전체를 받은 파일과 같았다. **HLS 형식은 영상만 33~84ms(1~2프레임) 늦게 기록된다**(문서 04 §6.3). 그래서 같은 크기면 HTTPS 형식을 고른다(문서 04 D30). HLS 형식만 있는 화질에서는 이 오차를 보정하지 않고 받아들인다.
   - MKV는 스트림별 `duration`이 `N/A`로 나온다. 이때는 패킷 시각의 최솟값·최댓값(`-show_entries packet=pts,duration`)으로 범위를 구한다.
   - **빠른 컷은 앞을 10초 더 받는다.** 영상과 오디오를 따로 받는 소스에서 여유 없이 받으면 영상은 직전 키프레임부터, 오디오는 요청 시각부터 담겨 결과 앞부분이 무음이 된다(문서 04 §6 실측: 3.0초 무음 → 10초 여유로 해소). 키프레임 간격이 10초를 넘어 앞부분 무음이 100ms를 넘으면 저장하되 `audio_lead_gap` 경고와 초를 표시한다.
+- **받은 구간은 다시 쓴다.** 쿠키를 쓰지 않은 구간 파일은 1 GiB까지 `sources/` 캐시에 남기고, 같은 화질의 받은 구간이 새 컷을 덮으면 받지 않는다. 쓰기 전에 `ffprobe`로 실제 범위를 다시 확인한다.
 - **빠른 컷 결과는 등급과 관계없이 같다.** 앞당겨진 부분을 편집 목록으로 숨기지 않고 0초부터 그대로 보이게 저장한다. 실제 시작 시각은 결과 파일에서 읽어 표시한다.
 - **정밀 컷의 탐색 위치와 프레임 수**: `ffprobe`로 영상 패킷의 `pts`와 `flags`를 읽어(버림 표시 `D`가 든 패킷은 제외) `in_ms` 이상 `out_ms` 미만인 프레임을 정한다.
   - 프레임 수를 영상 필터 맨 앞의 `trim=end_frame`에 넣는다. `-t`만 쓰면 요청 시각이 프레임 경계와 어긋날 때 마지막 프레임이 빠질 수 있다. `-frames:v`는 영상이 끝나는 순간 소리 쓰기도 끝내, 마지막 프레임이 긴 가변 프레임레이트 영상에서 소리가 짧아진다(문서 04 §6.5).
@@ -700,13 +704,15 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
 - 중간 파일: MOV 컨테이너, H.264(High) 고품질, GOP `round(2 × NUM / DEN)`프레임, **`-video_track_timescale 120000`**(허용 프레임레이트 8종 `24000/1001`·`24`·`25`·`30000/1001`·`30`·`50`·`60000/1001`·`60` 모두의 프레임 길이가 정확한 정수 틱 `5005`·`5000`·`4800`·`4004`·`4000`·`2400`·`2002`·`2000`으로 나눠지는 최소 공통 타임스케일, 문서 04 §6 실측), PCM 16비트. 모든 클립이 같은 인코더와 파라미터를 써야 Stage C에서 영상 스트림 복사가 가능하다. 인코더는 합본 시작 때 하나로 고정하고 중간에 바꾸지 않는다.
 - Stage C: 작업 폴더 안의 상대 파일명(`clip_000.mov` 형식)과 클립마다 `duration <초>`를 담은 목록 파일로 concat demuxer(`-safe 1`)를 실행하고 `-c:v copy -video_track_timescale 120000 -c:a aac -b:a 192k -movflags +faststart`로 마무리한다. `duration`은 누적 프레임 위치를 소수 6자리 초로 반올림한 값의 차이다. 빼면 FFmpeg가 영상보다 최대 1표본 긴 소리를 클립 길이로 써서 다음 클립의 프레임 간격이 1틱 어긋난다(문서 04 §6.5).
 - **인코더 선택**: `libx264`를 우선 쓰고, 없으면 OS 하드웨어·시스템 인코더(macOS `h264_videotoolbox`, Windows `h264_nvenc`/`h264_qsv`/`h264_amf`/`h264_mf`)로 폴백한다. 모두 없으면 `ENCODER_UNAVAILABLE`.
+  - **긴 작업은 하드웨어를 먼저 쓴다.** 가로 × 세로 × 프레임 수가 80억(1080p60 약 64초, 4K60 약 16초)을 넘으면 동작이 확인된 `h264_nvenc`를 먼저 쓰고, 실패하면(취소 제외) `libx264`로 처음부터 다시 한다. 합본은 모든 클립을 같은 인코더로 다시 만든다. 다른 하드웨어 인코더는 `libx264`와 속도·크기·화질을 비교하지 않아 먼저 쓰지 않는다.
+  - **파일 크기 제한**(`target_size`)은 `libx264`만 쓴다. 비트레이트 = 목표 크기 ÷ 길이에서 소리와 컨테이너 몫을 뺀 값이고, 화질이 무너지지 않게 해상도를 함께 낮춘다. `-preset fast -b:v <V> -maxrate <2V> -bufsize <4V> -pass 1|2`로 2-pass 인코딩한 뒤 실제 크기를 확인하고, 넘으면 비트레이트를 줄여 최대 3번 시도한다.
   - 목록에 있다고 동작하는 것은 아니다. `ffmpeg -encoders`에 보여도 GPU나 드라이버가 없으면 실패하므로, Tool Doctor가 0.5초짜리 합성 영상을 실제로 인코딩해 성공한 것만 후보로 쓴다.
   - 화질 옵션은 인코더마다 다르다. `-crf`는 `libx264`용이며 하드웨어 인코더에서는 경고만 내고 무시될 수 있다. 아래 표를 인자의 정본으로 두고 각각 스냅샷 테스트로 고정한다. 공통으로 `-profile:v high -pix_fmt yuv420p`를 붙인다. `h264_mf`는 `high`라는 이름을 몰라 실패하므로 숫자 `100`을 쓴다. 프로필을 빼면 Baseline으로 저장된다.
 
 | 인코더 | 정밀 컷·합본 | 미리보기 프록시 | 확인 상태(2026-12-23) |
 | --- | --- | --- | --- |
 | `libx264` | `-preset veryfast -crf 18` (합본 중간 파일은 `-crf 16`) | `-preset ultrafast -crf 26` | 세 용도 모두 실행 확인 |
-| `h264_nvenc` | `-preset p5 -rc vbr -cq 19 -b:v 0` | `-preset p1 -rc vbr -cq 28 -b:v 0` | 세 용도 모두 실행 확인 |
+| `h264_nvenc` | `-preset p4 -rc vbr -cq 27 -b:v 0` (합본 중간 파일은 `-cq 25`) | `-preset p1 -rc vbr -cq 28 -b:v 0` | 세 용도 모두 실행 확인 |
 | `h264_mf` | `-rate_control quality -quality 80` | `-rate_control quality -quality 60` | 세 용도 모두 실행 확인 |
 | `h264_qsv` | `-global_quality 20` | `-global_quality 28` | 미확인(장치 없음) |
 | `h264_amf` | `-rc cqp -qp_i 18 -qp_p 20` | `-rc cqp -qp_i 28 -qp_p 30` | 미확인(장치 없음) |

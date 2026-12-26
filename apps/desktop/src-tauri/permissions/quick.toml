@@ -12,6 +12,7 @@ permissions = [
   "allow-codec-probe-report",
   "allow-probe-source",
   "allow-prepare-preview",
+  "allow-fetch-storyboard",
   "allow-quick-draft-save",
   "allow-quick-draft-get",
   "allow-quick-export",
@@ -32,5 +33,6 @@ permissions = [
   "allow-job-list",
   "allow-job-cancel",
   "allow-job-reveal-output",
+  "allow-job-copy-output",
   "allow-quick-prefs-update",
 ]

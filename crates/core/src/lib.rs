@@ -23,6 +23,7 @@ pub mod qc;
 pub mod schema;
 pub mod source;
 pub mod storage;
+pub mod target_size;
 pub mod time;
 pub mod transcript;
 #[cfg(test)]

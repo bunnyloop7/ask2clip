@@ -40,6 +40,7 @@ const COMMANDS: &[&str] = &[
     "job_retry_failed",
     "job_cancel",
     "job_reveal_output",
+    "job_copy_output",
     "cache_get_usage",
     "cache_clear",
     "doctor_scan",

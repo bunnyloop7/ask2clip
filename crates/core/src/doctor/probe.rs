@@ -295,6 +295,19 @@ fn probe_ffmpeg(program: &Path, workspace_dir: &Path, timeouts: &ProbeTimeouts) 
     }
     let listed_encoders = parse_ffmpeg_table_names(&enc_out);
 
+    // An FFmpeg that cannot answer this still works, just without faster sections.
+    let has_bounded_requests = run_capture(
+        program,
+        ["-hide_banner", "-h", "protocol=http"].map(OsString::from),
+        workspace_dir,
+        timeouts.command,
+    )
+    .is_ok_and(|(ok, out)| {
+        ok && out
+            .lines()
+            .any(|line| line.trim_start().starts_with("-request_size "))
+    });
+
     let mut checks = Vec::new();
     let mut working_encoders = Vec::new();
     for encoder in Encoder::ALL {
@@ -347,6 +360,7 @@ fn probe_ffmpeg(program: &Path, workspace_dir: &Path, timeouts: &ProbeTimeouts) 
             has_all_composite_filters,
             has_hdr_filters,
             has_loudnorm_filters,
+            has_bounded_requests,
             missing_qc_filters,
             working_encoders,
         },

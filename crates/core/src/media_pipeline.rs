@@ -9,27 +9,36 @@ use serde::{Deserialize, Serialize};
 
 use crate::dto::{
     AppError, Cut, DurationPrecision, ErrorCode, JobState, Platform, PreviewTier, QcCheck,
-    QcCheckId, QcReceipt, QcResult, Quality,
+    QcCheckId, QcReceipt, QcResult, Quality, TargetSize,
 };
+use crate::engine::Args;
 use crate::engine::failure::{Private, Stage, ffmpeg_error, is_address_refused, ytdlp_error};
-use crate::engine::ffmpeg::{self, Color, Encoder};
+use crate::engine::ffmpeg::{self, BudgetPass, Color, Encoder};
 use crate::engine::ffprobe::{self, MediaInfo, StreamKind};
-use crate::engine::progress::{DownloadLine, DownloadProgress, EncodeProgress};
+use crate::engine::progress::{DownloadLine, DownloadProgress, EncodeProgress, Encoded};
 use crate::engine::ytdlp::{Fetch, Pick, YtDlp};
 use crate::jobs::engine::DEFAULT_STALL_TIMEOUT;
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind};
 use crate::loudness;
 use crate::preview::{CodecSupport, PreviewPath, decide_preview_path, preview_mime_for_ext};
-use crate::process::{CancelToken, Running, StallMonitor};
+use crate::process::{CancelToken, Finished, Running, STALL_SAMPLE, StallMonitor};
 use crate::qc::{ExtendedQcInput, evaluate_stream_start, run_extended_qc};
 use crate::source::SourceUrl;
 use crate::storage::cache::{CacheKey, CacheKind, CacheLease, CacheLookup, CacheStore};
 use crate::storage::{StoragePaths, now_utc_secs};
-use crate::time::{SourceFrame, TimeBase, precise_cut};
+use crate::target_size;
+use crate::time::{PreciseCut, SourceFrame, TimeBase, precise_cut};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const LOUDNESS_MEASURE_TIMEOUT: Duration = Duration::from_secs(60);
-const ENCODE_TIMEOUT: Duration = Duration::from_secs(600);
+/// Also has to cover the start of a file and the last pass over it, which show no progress.
+const FFMPEG_STALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// About one minute of libx264 on a common desktop processor.
+const SOFTWARE_ENCODE_PIXELS: u64 = 8_000_000_000;
+/// Sections are hashed when they enter the cache, so very large ones stay out of it.
+const CACHED_SECTION_MAX_BYTES: u64 = 1 << 30;
+/// How far a cached section has to go beyond a precise cut.
+const REUSED_SECTION_TAIL_MS: u64 = 500;
 const FAST_CUT_PRE_MARGIN_MS: u64 = 10_000;
 const PRECISE_CUT_MARGIN_MS: u64 = 2_000;
 const L_PREVIEW_WINDOW_MS: u64 = 60_000;
@@ -74,9 +83,61 @@ pub struct ToolRuntime {
     pub js_runtime: Option<(crate::dto::JsRuntime, PathBuf)>,
     pub allow_remote_components: bool,
     pub preferred_encoder: Option<Encoder>,
+    pub hardware_encoder: Option<Encoder>,
     pub hdr_available: bool,
     pub loudnorm_available: bool,
     pub missing_qc_filters: Vec<String>,
+    pub bounded_requests: bool,
+}
+
+impl ToolRuntime {
+    /// The encoders to try, one after the other. Long work goes to the video chip first.
+    pub fn encoders_for(&self, pixels: u64) -> Vec<Encoder> {
+        let hardware = self
+            .hardware_encoder
+            .filter(|_| pixels > SOFTWARE_ENCODE_PIXELS);
+        let mut encoders: Vec<_> = hardware.into_iter().chain(self.preferred_encoder).collect();
+        encoders.dedup();
+        encoders
+    }
+}
+
+/// Runs FFmpeg for as long as it gets further. It prints its state even while it hangs, so only
+/// changes of the state count.
+pub(crate) fn run_ffmpeg(
+    ctx: &mut ItemContext<'_>,
+    program: &Path,
+    args: Args,
+    mut on_progress: impl FnMut(Encoded) + Send + 'static,
+) -> Result<Finished, AppError> {
+    let changes = Arc::new(AtomicU64::new(0));
+    let seen = Arc::clone(&changes);
+    let stall =
+        StallMonitor::probe_only(FFMPEG_STALL_TIMEOUT, move || seen.load(Ordering::Relaxed));
+    let mut progress = EncodeProgress::default();
+    let mut last = Encoded::default();
+    ctx.run_process(program, args, None, Some(stall), move |line| {
+        if let Some(state) = progress.line(line) {
+            if state != last {
+                last = state;
+                changes.fetch_add(1, Ordering::Relaxed);
+            }
+            on_progress(state);
+        }
+    })
+}
+
+/// The bytes that a download has written so far.
+fn written_bytes(folder: &Path) -> u64 {
+    // The folder listing of Windows shows old sizes of open files, so every file is asked itself.
+    fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| fs::metadata(entry.path()).ok())
+        .filter(fs::Metadata::is_file)
+        .map(|file| file.len())
+        .sum()
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +161,8 @@ pub struct QuickExportParams {
     pub range: Option<(u64, u64)>,
     pub cut: Cut,
     pub quality: Quality,
+    /// Only for precise cuts.
+    pub target_size: Option<TargetSize>,
     pub normalize_loudness: bool,
     pub cookie_file: Option<PathBuf>,
     pub output_dir: PathBuf,
@@ -188,17 +251,29 @@ pub fn run_quick_export(
         });
     }
 
-    let encoder = if params.range.is_some() && params.cut == Cut::Precise {
-        Some(params.tools.preferred_encoder.ok_or_else(|| AppError {
+    let precise_range = params.range.filter(|_| params.cut == Cut::Precise);
+    if let Some(target) = params.target_size
+        && precise_range.is_none_or(|(in_ms, out_ms)| out_ms - in_ms > target.max_length_ms())
+    {
+        return Err(AppError {
+            code: ErrorCode::RangeInvalid,
+            retryable: false,
+            detail_redacted: "a target size needs a precise cut that is short enough".into(),
+        });
+    }
+    let has_encoder = match params.target_size {
+        Some(_) => params.tools.preferred_encoder == Some(Encoder::Libx264),
+        None => params.tools.preferred_encoder.is_some(),
+    };
+    if precise_range.is_some() && !has_encoder {
+        return Err(AppError {
             code: ErrorCode::EncoderUnavailable,
             retryable: false,
             detail_redacted: "no working H.264 encoder available".into(),
-        })?)
-    } else {
-        None
-    };
+        });
+    }
 
-    let pick = if params.range.is_some() && params.cut == Cut::Precise {
+    let pick = if precise_range.is_some() {
         Pick::Encode(params.quality)
     } else {
         Pick::Copy(params.quality)
@@ -247,11 +322,10 @@ pub fn run_quick_export(
                 .filter(|s| matches!(*s, "mp4" | "mkv" | "webm"))
                 .unwrap_or("mp4");
             let staged = ctx.workspace_dir().join(format!("staged.{ext}"));
-            let res = ctx.run_process(
+            let res = run_ffmpeg(
+                ctx,
                 &params.tools.ffmpeg,
                 ffmpeg::copy(&working_source, &staged),
-                Some(ENCODE_TIMEOUT),
-                None,
                 |_| {},
             )?;
             if !res.status.success() {
@@ -306,11 +380,10 @@ pub fn run_quick_export(
                     let in_us = i128::from(in_ms) * 1000;
                     let from_us = u64::try_from((in_us - i128::from(start_us)).max(0)).unwrap_or(0);
                     let length_us = eff_out_ms.saturating_sub(in_ms) * 1000;
-                    let res = ctx.run_process(
+                    let res = run_ffmpeg(
+                        ctx,
                         &params.tools.ffmpeg,
                         ffmpeg::fast_cut(&working_source, from_us, length_us, &staged),
-                        Some(ENCODE_TIMEOUT),
-                        None,
                         |_| {},
                     )?;
                     if !res.status.success() {
@@ -345,11 +418,10 @@ pub fn run_quick_export(
                 Cut::Precise => {
                     if info.is_mpeg_ts {
                         let remuxed = ctx.workspace_dir().join("remuxed.mp4");
-                        let res = ctx.run_process(
+                        let res = run_ffmpeg(
+                            ctx,
                             &params.tools.ffmpeg,
                             ffmpeg::copy(&working_source, &remuxed),
-                            Some(ENCODE_TIMEOUT),
-                            None,
                             |_| {},
                         )?;
                         if !res.status.success() {
@@ -428,47 +500,37 @@ pub fn run_quick_export(
                     };
 
                     let staged = ctx.workspace_dir().join("staged.mp4");
-                    let planned_us = cut_plan.length_us;
-                    let enc_progress = Arc::new(Mutex::new(EncodeProgress::default()));
-                    let enc_clone = Arc::clone(&enc_progress);
-                    let reporter = ctx.progress_reporter();
-                    let res = ctx.run_process(
-                        &params.tools.ffmpeg,
-                        ffmpeg::precise_cut_with_audio(
+                    match params.target_size {
+                        Some(target) => encode_within(
+                            ctx,
+                            &params.tools.ffmpeg,
                             &src,
                             &cut_plan,
-                            encoder.unwrap(),
+                            target,
                             norm_filter.as_deref(),
                             &staged,
-                        ),
-                        Some(ENCODE_TIMEOUT),
-                        None,
-                        move |line| {
-                            if let Ok(mut guard) = enc_clone.lock()
-                                && let Some(enc) = guard.line(line)
-                            {
-                                reporter.report(
-                                    JobState::Processing,
-                                    Some(enc.share(planned_us)),
-                                    Some(enc.total_size),
-                                    None,
-                                );
-                            }
-                        },
-                    )?;
-                    if !res.status.success() {
-                        return Err(ffmpeg_error(&res.log, Stage::Write, &private));
-                    }
-
-                    let verify = ctx.run_process(
-                        &params.tools.ffmpeg,
-                        ffmpeg::decode_check(&staged),
-                        Some(ENCODE_TIMEOUT),
-                        None,
-                        |_| {},
-                    )?;
-                    if !verify.status.success() {
-                        return Err(ffmpeg_error(&verify.log, Stage::Verify, &private));
+                        )?,
+                        None => {
+                            let (width, height) = video.size;
+                            let pixels = u64::from(width) * u64::from(height) * cut_plan.frames;
+                            let encoders = params.tools.encoders_for(pixels);
+                            encode_with_first_working(
+                                ctx,
+                                &params.tools.ffmpeg,
+                                &encoders,
+                                cut_plan.length_us,
+                                &staged,
+                                |encoder| {
+                                    ffmpeg::precise_cut_with_audio(
+                                        &src,
+                                        &cut_plan,
+                                        encoder,
+                                        norm_filter.as_deref(),
+                                        &staged,
+                                    )
+                                },
+                            )?;
+                        }
                     }
                     checks.push(QcCheck {
                         id: QcCheckId::Decode,
@@ -512,14 +574,11 @@ pub fn run_quick_export(
             out_info.audio.first().and_then(|a| a.start_us),
         ));
         if let Some(expected_frames) = expected_precise_frames
-            && let Some(video) = out_info.video.first()
-            && let Ok(out_frames) = probe_video_frames(
+            && let Ok(out_frames) = list_video_frames(
                 &params.tools.ffprobe,
                 &staged,
                 ctx.workspace_dir(),
-                video.time_base,
-                0,
-                u64::MAX / 2,
+                None,
                 ctx.cancel_token(),
             )
         {
@@ -573,6 +632,108 @@ pub fn run_quick_export(
         actual_in_ms: Some(actual_in_ms),
         actual_out_ms: Some(actual_out_ms),
         qc: Some(QcReceipt { checks }),
+    })
+}
+
+fn encode_with_first_working(
+    ctx: &mut ItemContext<'_>,
+    ffmpeg_path: &Path,
+    encoders: &[Encoder],
+    planned_us: u64,
+    staged: &Path,
+    args_for: impl Fn(Encoder) -> Args,
+) -> Result<(), AppError> {
+    let mut result = Ok(());
+    for &encoder in encoders {
+        let args = args_for(encoder);
+        result = encode_and_check(ctx, ffmpeg_path, args, planned_us, (0.0, 1.0), staged);
+        match &result {
+            Err(error) if error.code != ErrorCode::JobCancelled => {
+                tracing::warn!(
+                    encoder = encoder.name(),
+                    code = ?error.code,
+                    "encoder failed"
+                );
+            }
+            _ => break,
+        }
+    }
+    result
+}
+
+/// Encodes a file and decodes it once. `share` is the part of the progress bar for this.
+fn encode_and_check(
+    ctx: &mut ItemContext<'_>,
+    ffmpeg_path: &Path,
+    args: Args,
+    planned_us: u64,
+    share: (f64, f64),
+    staged: &Path,
+) -> Result<(), AppError> {
+    let private = Private::default();
+    let encoded = run_encoder(ctx, ffmpeg_path, args, planned_us, share)?;
+    if !encoded.status.success() {
+        return Err(ffmpeg_error(&encoded.log, Stage::Write, &private));
+    }
+    let checked = run_ffmpeg(ctx, ffmpeg_path, ffmpeg::decode_check(staged), |_| {})?;
+    if !checked.status.success() {
+        return Err(ffmpeg_error(&checked.log, Stage::Verify, &private));
+    }
+    Ok(())
+}
+
+fn run_encoder(
+    ctx: &mut ItemContext<'_>,
+    ffmpeg_path: &Path,
+    args: Args,
+    planned_us: u64,
+    (from, to): (f64, f64),
+) -> Result<Finished, AppError> {
+    let reporter = ctx.progress_reporter();
+    run_ffmpeg(ctx, ffmpeg_path, args, move |state| {
+        reporter.report(
+            JobState::Processing,
+            Some(from + (to - from) * state.share(planned_us)),
+            Some(state.total_size),
+            None,
+        );
+    })
+}
+
+/// Encodes so that the file is not larger than `target`.
+fn encode_within(
+    ctx: &mut ItemContext<'_>,
+    ffmpeg_path: &Path,
+    source: &ffmpeg::Source,
+    cut: &PreciseCut,
+    target: TargetSize,
+    audio_norm_filter: Option<&str>,
+    staged: &Path,
+) -> Result<(), AppError> {
+    let private = Private::default();
+    let mut budget = target_size::budget(target, source, cut);
+    let measure = ffmpeg::precise_cut_within(source, cut, &budget, BudgetPass::Measure);
+    let measured = run_encoder(ctx, ffmpeg_path, measure, cut.length_us, (0.0, 0.4))?;
+    if !measured.status.success() {
+        return Err(ffmpeg_error(&measured.log, Stage::Write, &private));
+    }
+    for _ in 0..3 {
+        let pass = BudgetPass::Write {
+            audio_norm_filter,
+            output: staged,
+        };
+        let write = ffmpeg::precise_cut_within(source, cut, &budget, pass);
+        encode_and_check(ctx, ffmpeg_path, write, cut.length_us, (0.4, 1.0), staged)?;
+        let bytes = fs::metadata(staged).map_or(u64::MAX, |file| file.len());
+        if bytes <= target.bytes() {
+            return Ok(());
+        }
+        budget = target_size::reduced(budget, target, bytes);
+    }
+    Err(AppError {
+        code: ErrorCode::OutputVerifyFailed,
+        retryable: false,
+        detail_redacted: "output stays above the target size".into(),
     })
 }
 
@@ -796,11 +957,10 @@ fn prepare_playable_file(
                 });
             }
             let staged = ctx.workspace_dir().join(format!("preview.{container}"));
-            let res = ctx.run_process(
+            let res = run_ffmpeg(
+                ctx,
                 &params.tools.ffmpeg,
                 ffmpeg::copy(input_path, &staged),
-                Some(ENCODE_TIMEOUT),
-                None,
                 |_| {},
             )?;
             if !res.status.success() {
@@ -871,13 +1031,7 @@ fn prepare_playable_file(
                 retryable: false,
                 detail_redacted: "source geometry unsupported for proxy".into(),
             })?;
-            let res = ctx.run_process(
-                &params.tools.ffmpeg,
-                args,
-                Some(ENCODE_TIMEOUT),
-                None,
-                |_| {},
-            )?;
+            let res = run_ffmpeg(ctx, &params.tools.ffmpeg, args, |_| {})?;
             if !res.status.success() {
                 return Err(AppError {
                     code: ErrorCode::PreviewCodecUnsupported,
@@ -1024,7 +1178,47 @@ pub fn acquire_source_for_cut(
                         .min(source.duration_ms),
                 ),
             };
-            let (dl_path, _, _) = download_source(
+            let needed = match cut {
+                Cut::Fast => (sec_from, sec_to),
+                Cut::Precise => (
+                    in_ms,
+                    out_ms
+                        .saturating_add(REUSED_SECTION_TAIL_MS)
+                        .min(source.duration_ms),
+                ),
+            };
+            // A section that turned out too short must not come back from the cache.
+            let covers_cut = |ctx: &ItemContext<'_>, file: &Path| {
+                let (workspace, cancel) = (ctx.workspace_dir(), ctx.cancel_token());
+                probe_media_info(&tools.ffprobe, file, workspace, cancel)
+                    .and_then(|info| {
+                        verify_stream_coverage(
+                            &info,
+                            &tools.ffprobe,
+                            file,
+                            workspace,
+                            cancel,
+                            in_ms,
+                            out_ms,
+                            source.duration_ms,
+                            source.duration_precision,
+                        )
+                    })
+                    .is_ok()
+            };
+            if let CacheLookup::Hit(hit) = cache.lookup_covering(
+                CacheKind::Sources,
+                source.platform,
+                &source.media_id,
+                &format_key,
+                needed,
+                now_utc_secs(),
+            ) && covers_cut(ctx, hit.lease.path())
+            {
+                return Ok((hit.lease.path().to_path_buf(), Some(hit.lease)));
+            }
+
+            let (dl_path, fmt_id, ext) = download_source(
                 ctx,
                 tools,
                 paths,
@@ -1033,7 +1227,34 @@ pub fn acquire_source_for_cut(
                 DownloadRange::Section(sec_from, sec_to),
                 source.raw_lookup_json.as_deref(),
             )?;
-            Ok((dl_path, None))
+            let is_small =
+                fs::metadata(&dl_path).is_ok_and(|file| file.len() <= CACHED_SECTION_MAX_BYTES);
+            if !is_small || !covers_cut(ctx, &dl_path) {
+                return Ok((dl_path, None));
+            }
+            let key = CacheKey {
+                platform: source.platform,
+                media_id: source.media_id.clone(),
+                format_key,
+                range_ms: Some((sec_from, sec_to)),
+            };
+            let stored = cache.put(
+                CacheKind::Sources,
+                key.clone(),
+                Some(fmt_id),
+                Some(ext),
+                &dl_path,
+                now_utc_secs(),
+            );
+            match cache.lookup(CacheKind::Sources, &key, now_utc_secs()) {
+                CacheLookup::Hit(hit) => Ok((hit.lease.path().to_path_buf(), Some(hit.lease))),
+                _ if dl_path.is_file() => Ok((dl_path, None)),
+                _ => Err(stored.err().unwrap_or_else(|| AppError {
+                    code: ErrorCode::InputChangedDuringJob,
+                    retryable: true,
+                    detail_redacted: "downloaded section left the cache".into(),
+                })),
+            }
         }
     }
 }
@@ -1064,6 +1285,7 @@ fn download_source(
             cache_dir: &ytdlp_cache,
             job_dir: &dl_dir,
             paced: false,
+            bounded_requests: tools.bounded_requests,
         };
         let lookup_file = if attempt == 0 {
             raw_lookup_json.and_then(|raw| {
@@ -1091,38 +1313,37 @@ fn download_source(
         let progress_tracker = Arc::new(Mutex::new(DownloadProgress::new(vec![None, None])));
         let prog_clone = Arc::clone(&progress_tracker);
         let reporter = ctx.progress_reporter();
-        let res = ctx.run_process(
-            &tools.yt_dlp,
-            args,
-            None,
-            Some(StallMonitor::new(DEFAULT_STALL_TIMEOUT)),
-            move |line| {
-                if let Some(parsed) = DownloadLine::parse(line) {
-                    match parsed {
-                        DownloadLine::Received(rec) => {
-                            if is_section {
-                                reporter.report(JobState::Fetching, None, Some(rec.bytes), None);
-                            } else if let Ok(mut guard) = prog_clone.lock() {
-                                let pct = guard.update(&rec);
-                                let eta = rec
-                                    .seconds_left
-                                    .filter(|s| s.is_finite() && *s >= 0.0)
-                                    .map(|s| s.round() as u64);
-                                reporter.report(JobState::Fetching, pct, Some(rec.bytes), eta);
-                            }
+        // Sections come without any line until they are complete.
+        let watched = dl_dir.clone();
+        let stall = StallMonitor::with_probe(DEFAULT_STALL_TIMEOUT, STALL_SAMPLE, move || {
+            written_bytes(&watched)
+        });
+        let res = ctx.run_process(&tools.yt_dlp, args, None, Some(stall), move |line| {
+            if let Some(parsed) = DownloadLine::parse(line) {
+                match parsed {
+                    DownloadLine::Received(rec) => {
+                        if is_section {
+                            reporter.report(JobState::Fetching, None, Some(rec.bytes), None);
+                        } else if let Ok(mut guard) = prog_clone.lock() {
+                            let pct = guard.update(&rec);
+                            let eta = rec
+                                .seconds_left
+                                .filter(|s| s.is_finite() && *s >= 0.0)
+                                .map(|s| s.round() as u64);
+                            reporter.report(JobState::Fetching, pct, Some(rec.bytes), eta);
                         }
-                        DownloadLine::Finished {
-                            format_id,
-                            extension,
-                        } => {
-                            if let Ok(mut guard) = fin_clone.lock() {
-                                *guard = Some((format_id, extension));
-                            }
+                    }
+                    DownloadLine::Finished {
+                        format_id,
+                        extension,
+                    } => {
+                        if let Ok(mut guard) = fin_clone.lock() {
+                            *guard = Some((format_id, extension));
                         }
                     }
                 }
-            },
-        )?;
+            }
+        })?;
         if let Some(ref p) = lookup_file {
             let _ = fs::remove_file(p);
         }
@@ -1306,6 +1527,31 @@ pub fn probe_media_info(
     })
 }
 
+/// `around` is a cut in milliseconds. `None` lists the whole file.
+pub(crate) fn list_video_frames(
+    ffprobe_path: &Path,
+    media: &Path,
+    workspace: &Path,
+    around: Option<(u64, u64)>,
+    cancel: &CancelToken,
+) -> Result<Vec<SourceFrame>, AppError> {
+    let finished = Running::start(ffprobe_path, ffprobe::frames(media, around), workspace)?
+        .wait_for_output(cancel, Some(PROBE_TIMEOUT))?;
+    if !finished.status.success() {
+        return Err(AppError {
+            code: ErrorCode::ToolOutputInvalid,
+            retryable: true,
+            detail_redacted: "ffprobe packet listing failed".into(),
+        });
+    }
+    let text = String::from_utf8_lossy(&finished.stdout);
+    ffprobe::read_frames(&text).ok_or_else(|| AppError {
+        code: ErrorCode::ToolOutputInvalid,
+        retryable: true,
+        detail_redacted: "invalid ffprobe packet CSV".into(),
+    })
+}
+
 pub fn probe_video_frames(
     ffprobe_path: &Path,
     media: &Path,
@@ -1315,23 +1561,7 @@ pub fn probe_video_frames(
     out_ms: u64,
     cancel: &CancelToken,
 ) -> Result<Vec<SourceFrame>, AppError> {
-    let run = |around: Option<(u64, u64)>| -> Result<Vec<SourceFrame>, AppError> {
-        let finished = Running::start(ffprobe_path, ffprobe::frames(media, around), workspace)?
-            .wait_for_output(cancel, Some(PROBE_TIMEOUT))?;
-        if !finished.status.success() {
-            return Err(AppError {
-                code: ErrorCode::ToolOutputInvalid,
-                retryable: true,
-                detail_redacted: "ffprobe packet listing failed".into(),
-            });
-        }
-        let text = String::from_utf8_lossy(&finished.stdout);
-        ffprobe::read_frames(&text).ok_or_else(|| AppError {
-            code: ErrorCode::ToolOutputInvalid,
-            retryable: true,
-            detail_redacted: "invalid ffprobe packet CSV".into(),
-        })
-    };
+    let run = |around| list_video_frames(ffprobe_path, media, workspace, around, cancel);
 
     let windowed = run(Some((in_ms, out_ms)))?;
     let has_preceding = windowed.iter().any(|frame| {
@@ -1455,6 +1685,342 @@ fn replace_extension(name: &str, ext: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn find_tool(name: &str) -> PathBuf {
+        let paths = std::env::var_os("PATH").unwrap();
+        std::env::split_paths(&paths)
+            .map(|dir| {
+                dir.join(name)
+                    .with_extension(std::env::consts::EXE_EXTENSION)
+            })
+            .find(|path| path.is_file())
+            .unwrap_or_else(|| panic!("{name} not found on PATH"))
+    }
+
+    /// `yt-dlp` does not exist here, so whatever needs a download fails.
+    fn offline_tools() -> ToolRuntime {
+        ToolRuntime {
+            yt_dlp: std::env::temp_dir().join("ask2clip_no_yt_dlp.exe"),
+            ffmpeg: find_tool("ffmpeg"),
+            ffprobe: find_tool("ffprobe"),
+            js_runtime: None,
+            allow_remote_components: false,
+            preferred_encoder: Some(Encoder::Libx264),
+            hardware_encoder: None,
+            hdr_available: false,
+            loudnorm_available: false,
+            missing_qc_filters: Vec::new(),
+            bounded_requests: false,
+        }
+    }
+
+    fn long_source() -> SourceDescriptor {
+        SourceDescriptor {
+            source_key: "youtube:aaaaaaaaaaa".into(),
+            platform: Platform::Youtube,
+            media_id: "aaaaaaaaaaa".into(),
+            canonical_url: "https://www.youtube.com/watch?v=aaaaaaaaaaa".into(),
+            title: "Test".into(),
+            duration_ms: 600_000,
+            duration_precision: DurationPrecision::Exact,
+            preview_tier: PreviewTier::L,
+            login_required: false,
+            has_hdr: Some(false),
+            raw_lookup_json: None,
+        }
+    }
+
+    /// Noise, so that a size limit has something to do.
+    fn make_video(ffmpeg: &Path, file: &Path, seconds: u32) {
+        let video =
+            format!("testsrc2=size=1280x720:rate=30:duration={seconds},noise=alls=40:allf=t");
+        let audio = format!("sine=frequency=440:sample_rate=48000:duration={seconds}");
+        let status = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-y", "-f", "lavfi", "-i", &video])
+            .args(["-f", "lavfi", "-i", &audio])
+            .args(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "20"])
+            .args(["-pix_fmt", "yuv420p", "-g", "30", "-c:a", "aac"])
+            .arg(file)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn run_job(
+        name: &str,
+        mut work: impl FnMut(&mut ItemContext<'_>, &CacheStore, &StoragePaths) -> Result<(), AppError>,
+    ) -> JobState {
+        use crate::dto::JobKind;
+        use crate::jobs::{JobEngine, JobRequest, JobSnapshot, JobSnapshotItem};
+        use crate::storage::log::{LogRing, RedactionConfig};
+
+        let root = std::env::temp_dir().join(format!("ask2clip_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = StoragePaths::under_root(&root);
+        let output_dir = root.join("output");
+        fs::create_dir_all(&output_dir).unwrap();
+        let engine = JobEngine::new(paths.clone(), LogRing::new(RedactionConfig::default()));
+        let cache = CacheStore::new(paths.clone());
+        let request = JobRequest {
+            idempotency_key: None,
+            parent_job_id: None,
+            snapshot: JobSnapshot {
+                kind: JobKind::QuickExport,
+                edl_rev: None,
+                items: vec![JobSnapshotItem {
+                    index: 0,
+                    clip_id: None,
+                    source_key: None,
+                    output_dir,
+                    output_name: "clip.mp4".into(),
+                    estimated_bytes: None,
+                    payload: "{}".into(),
+                }],
+            },
+            available_space_override: Some(1 << 30),
+        };
+        let (job_id, _) = engine.register(&request).unwrap();
+        let summary = engine.execute_registered(&job_id, None, |ctx, _| {
+            work(ctx, &cache, &paths)?;
+            Ok(ItemOutcome {
+                output_name: None,
+                actual_in_ms: None,
+                actual_out_ms: None,
+                qc: None,
+            })
+        });
+        let _ = fs::remove_dir_all(&root);
+        if let Some(error) = &summary.error {
+            eprintln!("{error:?}");
+        }
+        summary.state
+    }
+
+    #[test]
+    fn long_work_goes_to_the_video_chip_first() {
+        let mut tools = offline_tools();
+        assert_eq!(tools.encoders_for(u64::MAX), [Encoder::Libx264]);
+        tools.hardware_encoder = Some(Encoder::Nvenc);
+        let limit = SOFTWARE_ENCODE_PIXELS;
+        assert_eq!(tools.encoders_for(limit), [Encoder::Libx264]);
+        let both = [Encoder::Nvenc, Encoder::Libx264];
+        assert_eq!(tools.encoders_for(limit + 1), both);
+        tools.preferred_encoder = Some(Encoder::Nvenc);
+        assert_eq!(tools.encoders_for(limit + 1), [Encoder::Nvenc]);
+    }
+
+    #[test]
+    fn next_encoder_follows_a_broken_one() {
+        let tools = offline_tools();
+        let state = run_job("encoder_fallback", |ctx, _, _| {
+            let source = ctx.workspace_dir().join("source.mp4");
+            let staged = ctx.workspace_dir().join("staged.mp4");
+            make_video(&tools.ffmpeg, &source, 1);
+            let encoders = [Encoder::VideoToolbox, Encoder::Libx264];
+            let args_for = |encoder| {
+                // An encoder that no build has, on every system.
+                let name = match encoder {
+                    Encoder::Libx264 => "libx264",
+                    _ => "no_such_encoder",
+                };
+                Args::new(["-nostdin", "-v", "error", "-y", "-progress", "pipe:1"])
+                    .option("-i", &source)
+                    .with(["-c:v", name])
+                    .value(&staged)
+            };
+            let mut run = |encoders: &[Encoder]| {
+                encode_with_first_working(
+                    ctx,
+                    &tools.ffmpeg,
+                    encoders,
+                    1_000_000,
+                    &staged,
+                    args_for,
+                )
+            };
+            assert!(run(&encoders[..1]).is_err());
+            run(&encoders)
+        });
+        assert_eq!(state, JobState::Completed);
+    }
+
+    #[test]
+    fn cached_section_serves_a_later_cut_without_a_download() {
+        let tools = offline_tools();
+        let source = long_source();
+        let state = run_job("section_cache", |ctx, cache, paths| {
+            let file = ctx.workspace_dir().join("section.mp4");
+            make_video(&tools.ffmpeg, &file, 10);
+            let key = CacheKey {
+                platform: source.platform,
+                media_id: source.media_id.clone(),
+                format_key: quality_format_key(Pick::Encode(Quality::Original)),
+                range_ms: Some((0, 10_000)),
+            };
+            let now = now_utc_secs();
+            cache
+                .put(
+                    CacheKind::Sources,
+                    key,
+                    None,
+                    Some("mp4".into()),
+                    &file,
+                    now,
+                )
+                .unwrap();
+
+            let mut acquire = |range, quality| {
+                acquire_source_for_cut(
+                    ctx,
+                    cache,
+                    &source,
+                    Some(range),
+                    Cut::Precise,
+                    Pick::Encode(quality),
+                    None,
+                    &tools,
+                    paths,
+                )
+            };
+            let (_, lease) = acquire((2_000, 9_500), Quality::Original).unwrap();
+            assert!(lease.is_some());
+            drop(lease);
+            assert!(acquire((2_000, 9_600), Quality::Original).is_err());
+            let other = Quality::MaxShortEdge(crate::dto::ShortEdge::P720);
+            assert!(acquire((2_000, 9_500), other).is_err());
+            Ok(())
+        });
+        assert_eq!(state, JobState::Completed);
+    }
+
+    #[test]
+    fn short_cached_section_is_not_used() {
+        let tools = offline_tools();
+        let source = long_source();
+        let state = run_job("short_section", |ctx, cache, paths| {
+            let file = ctx.workspace_dir().join("section.mp4");
+            make_video(&tools.ffmpeg, &file, 2);
+            let key = CacheKey {
+                platform: source.platform,
+                media_id: source.media_id.clone(),
+                format_key: quality_format_key(Pick::Encode(Quality::Original)),
+                range_ms: Some((0, 10_000)),
+            };
+            let now = now_utc_secs();
+            cache
+                .put(
+                    CacheKind::Sources,
+                    key,
+                    None,
+                    Some("mp4".into()),
+                    &file,
+                    now,
+                )
+                .unwrap();
+            let acquired = acquire_source_for_cut(
+                ctx,
+                cache,
+                &source,
+                Some((1_000, 8_000)),
+                Cut::Precise,
+                Pick::Encode(Quality::Original),
+                None,
+                &tools,
+                paths,
+            );
+            assert!(acquired.is_err());
+            Ok(())
+        });
+        assert_eq!(state, JobState::Completed);
+    }
+
+    #[test]
+    fn target_size_is_kept_with_sound_and_every_frame() {
+        let tools = offline_tools();
+        let state = run_job("target_size", |ctx, _, _| {
+            let file = ctx.workspace_dir().join("source.mp4");
+            make_video(&tools.ffmpeg, &file, 12);
+            assert!(fs::metadata(&file).unwrap().len() > 20_000_000);
+            let probe = |ctx: &ItemContext<'_>, file: &Path| {
+                let (workspace, cancel) = (ctx.workspace_dir(), ctx.cancel_token());
+                probe_media_info(&tools.ffprobe, file, workspace, cancel).unwrap()
+            };
+            let info = probe(ctx, &file);
+            let source = ffmpeg::Source::new(&file, &info).unwrap();
+            let cut = PreciseCut {
+                seek_us: 0,
+                frames: 330,
+                length_us: 11_000_000,
+                held: None,
+            };
+            let staged = ctx.workspace_dir().join("staged.mp4");
+            let target = TargetSize::Mb10;
+            encode_within(ctx, &tools.ffmpeg, &source, &cut, target, None, &staged)?;
+            let bytes = fs::metadata(&staged).unwrap().len();
+            assert!(bytes <= target.bytes(), "{bytes}");
+            assert!(bytes > target.bytes() / 2, "{bytes}");
+            let output = probe(ctx, &staged);
+            assert_eq!((output.video.len(), output.audio.len()), (1, 1));
+            let frames = list_video_frames(
+                &tools.ffprobe,
+                &staged,
+                ctx.workspace_dir(),
+                None,
+                ctx.cancel_token(),
+            )?;
+            assert_eq!(frames.len(), 330);
+            Ok(())
+        });
+        assert_eq!(state, JobState::Completed);
+    }
+
+    #[test]
+    fn printing_alone_does_not_count_as_progress() {
+        let folder = std::env::temp_dir().join(format!("ask2clip_stall_{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let run = |stall: StallMonitor| {
+            let args = Args::new(["-nostdin", "-v", "error", "-re", "-progress", "pipe:1"])
+                .with([
+                    "-stats_period",
+                    "0.1",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=duration=60",
+                ])
+                .with(["-f", "null", "-"]);
+            Running::start(&find_tool("ffmpeg"), args, &folder)
+                .unwrap()
+                .wait_with_monitor(
+                    &CancelToken::default(),
+                    Some(Duration::from_secs(5)),
+                    Some(stall),
+                    |_| {},
+                )
+                .unwrap_err()
+                .code
+        };
+        let by_lines = StallMonitor::new(Duration::from_secs(4));
+        assert_eq!(run(by_lines), ErrorCode::RequestTimedOut);
+        let by_state = StallMonitor::probe_only(Duration::from_secs(1), || 7);
+        assert_eq!(run(by_state), ErrorCode::JobStalled);
+        fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn written_bytes_follow_an_open_file() {
+        use std::io::Write;
+
+        let folder = std::env::temp_dir().join(format!("ask2clip_written_{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let mut file = fs::File::create(folder.join("source.mp4.part")).unwrap();
+        assert_eq!(written_bytes(&folder), 0);
+        file.write_all(&[0; 5000]).unwrap();
+        assert_eq!(written_bytes(&folder), 5000);
+        drop(file);
+        fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(written_bytes(&folder), 0);
+    }
 
     #[test]
     fn clamps_l_preview_window_to_60s_and_duration() {
@@ -1644,9 +2210,11 @@ mod tests {
                 js_runtime: None,
                 allow_remote_components: false,
                 preferred_encoder: Some(Encoder::Libx264),
+                hardware_encoder: None,
                 hdr_available: false,
                 loudnorm_available: false,
                 missing_qc_filters: Vec::new(),
+                bounded_requests: false,
             },
             paths: paths.clone(),
         };
@@ -1802,7 +2370,7 @@ mod tests {
             &root,
         )
         .unwrap()
-        .wait_for_output(&cancel, Some(ENCODE_TIMEOUT))
+        .wait_for_output(&cancel, Some(Duration::from_secs(60)))
         .unwrap();
         assert!(
             norm_run.status.success(),

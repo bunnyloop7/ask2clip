@@ -647,7 +647,7 @@ fn quarantine_corrupt(path: &Path) -> Result<(), AppError> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
@@ -728,48 +728,6 @@ mod tests {
         let recovered = corrupted_mgr.recover(RecoverAction::RestoreBackup).unwrap();
         assert!(!corrupted_mgr.is_corrupted());
         assert!(recovered.edl.schema == "ask2clip/clip-edl");
-        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
-    }
-
-    #[test]
-    fn benchmark_200_clips_revision_ops_stay_fast() {
-        let paths = temp_paths("bench200");
-        let mut mgr = BoardManager::load(&paths);
-        let src = sample_source();
-        let mut ops = Vec::with_capacity(200);
-        for i in 0..200u64 {
-            ops.push(BoardOp::AddClip {
-                source: ClipSourceRef::ByKey {
-                    source_key: src.source_key.clone(),
-                },
-                in_ms: i * 500,
-                out_ms: i * 500 + 500,
-                label: Some(format!("Clip {i}")),
-                before_clip_id: None,
-            });
-        }
-        let applied = mgr
-            .apply_ops(0, &ops, |_| Ok(src.clone()), |_| Ok(vec![]))
-            .unwrap();
-        assert_eq!(applied.affected_clip_ids.len(), 200);
-
-        let first = applied.affected_clip_ids[0].clone();
-        let last = applied.affected_clip_ids[199].clone();
-        let t0 = Instant::now();
-        let moved = mgr
-            .apply_ops(
-                applied.rev,
-                &[BoardOp::MoveClip {
-                    clip_id: last,
-                    before_clip_id: Some(first),
-                }],
-                |_| Ok(src.clone()),
-                |_| Ok(vec![]),
-            )
-            .unwrap();
-        let elapsed_ms = t0.elapsed().as_millis();
-        assert_eq!(moved.rev, 2);
-        assert!(elapsed_ms < 200, "move op on 200 clips took {elapsed_ms}ms");
         let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }

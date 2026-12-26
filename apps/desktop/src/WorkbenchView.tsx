@@ -38,6 +38,7 @@ import {
   type SourceInfo,
   type StoryboardSprite,
   snapRangeToCues,
+  stepFrameMs,
   stepPlaybackRate,
   type ToolReport,
 } from '@ask2clip/core';
@@ -186,6 +187,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const selectedClipIdRef = useRef<string | null>(null);
   const transcriptLangRef = useRef('');
   const pendingSeekMsRef = useRef<number | null>(null);
+  const isScrubbingRef = useRef(false);
   const requestedWindowRef = useRef<PreviewWindow | null>(null);
   const activePreviewJobIdRef = useRef<string | null>(null);
   const previewPendingRef = useRef(false);
@@ -322,6 +324,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       const info = selectedSourceRef.current;
       if (!info) return;
       const clamped = Math.max(0, Math.min(info.duration_ms, Math.round(targetMs)));
+      isScrubbingRef.current = false;
       setCurrentMs(clamped);
       if (
         info.preview_tier === 'L' &&
@@ -349,6 +352,40 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       }
     },
     [cancelPendingPreview, mediaOriginMs, previewPath, previewWindow, requestPreview],
+  );
+
+  /** For a handle that is still moving: outside the loaded part, only the time follows. */
+  const scrubTo = useCallback(
+    (targetMs: number) => {
+      const info = selectedSourceRef.current;
+      if (!info) return;
+      const clamped = Math.max(0, Math.min(info.duration_ms, Math.round(targetMs)));
+      if (
+        info.preview_tier === 'L' &&
+        !isTargetInPreviewWindow(clamped, previewWindow, info.duration_ms)
+      ) {
+        isScrubbingRef.current = true;
+        videoRef.current?.pause();
+        setCurrentMs(clamped);
+        return;
+      }
+      seekTo(clamped);
+    },
+    [previewWindow, seekTo],
+  );
+
+  const stepFrame = useCallback(
+    (delta: -1 | 1) => {
+      const info = selectedSourceRef.current;
+      if (!info) return;
+      const video = videoRef.current;
+      // `currentMs` lags behind a video that plays.
+      const isPlaying = video !== null && !video.paused;
+      const fromMs = isPlaying ? mediaOriginMs + video.currentTime * 1000 : currentMs;
+      video?.pause();
+      seekTo(stepFrameMs(fromMs, info.fps_milli, delta, info.duration_ms));
+    },
+    [currentMs, mediaOriginMs, seekTo],
   );
 
   const loadTranscript = useCallback(async (info: SourceInfo, langOverride?: string) => {
@@ -391,7 +428,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       void loadTranscript(info);
       if (info.preview_tier === 'L' && info.has_storyboard) {
         void invoke<StoryboardSprite[]>('fetch_storyboard', { sourceKey: info.source_key })
-          .then((sprites) => setStoryboards(sprites))
+          .then((sprites) => {
+            if (selectedSourceRef.current?.source_key === info.source_key) setStoryboards(sprites);
+          })
           .catch(() => {});
       }
     },
@@ -726,6 +765,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         case 'seek':
           seekTo(currentMs + action.deltaMs);
           break;
+        case 'step_frame':
+          stepFrame(action.delta);
+          break;
         case 'delete_clip':
           if (selectedClipId) {
             cancelPendingNudge();
@@ -811,6 +853,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     selectedClip,
     selectedClipId,
     selectedSource,
+    stepFrame,
     tab,
   ]);
 
@@ -1264,7 +1307,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   }
                 }}
                 onTimeUpdate={(event) => {
-                  if (pendingSeekMsRef.current !== null) return;
+                  if (pendingSeekMsRef.current !== null || isScrubbingRef.current) return;
                   const ms = mediaOriginMs + Math.round(event.currentTarget.currentTime * 1000);
                   setCurrentMs(ms);
                   if (abLoop && activeClipRange) {
@@ -1279,6 +1322,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               </video>
 
               <TrimTimeline
+                key={selectedSource.source_key}
                 os={bootstrap.os}
                 durationMs={selectedSource.duration_ms}
                 currentMs={currentMs}
@@ -1293,6 +1337,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 t={t}
                 onActiveHandleChange={setActiveHandle}
                 onSeek={seekTo}
+                onScrub={scrubTo}
                 onRangeChange={(nextIn, nextOut) =>
                   setClipDraftRange({ inMs: nextIn, outMs: nextOut })
                 }
@@ -1931,6 +1976,15 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   t={t}
                   onCancel={(jobId) => void invoke('job_cancel', { jobId })}
                   onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
+                  onCopy={(jobId) =>
+                    invoke('job_copy_output', { jobId }).then(
+                      () => true,
+                      (err: unknown) => {
+                        setErrorCode(parseErrorCode(err));
+                        return false;
+                      },
+                    )
+                  }
                   onRetryFailed={(jobId) =>
                     void invoke('job_retry_failed', {
                       idempotencyKey: `retry_${jobId}_${Date.now()}`,
