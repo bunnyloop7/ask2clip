@@ -7,8 +7,8 @@ use serde_json::Value;
 use url::Url;
 
 use crate::dto::{
-    AppError, Chapter, Cue, DurationPrecision, ErrorCode, HeatmapPoint, OriginalContainer,
-    Platform, SourceInfo, SubtitleKind, SubtitleTrack,
+    AppError, Candidate, Chapter, Cue, DurationPrecision, ErrorCode, HeatmapPoint,
+    OriginalContainer, Platform, SourceInfo, SubtitleKind, SubtitleTrack,
 };
 use crate::preview::classify_preview_tier;
 
@@ -943,6 +943,21 @@ impl SourceRegistry {
         );
     }
 
+    pub fn remember_candidates(&mut self, candidates: &[Candidate]) {
+        for candidate in candidates {
+            if let Some(id) = candidate.source_key.strip_prefix("youtube:") {
+                self.known_urls
+                    .entry(candidate.source_key.clone())
+                    .or_insert_with(|| {
+                        (
+                            Platform::Youtube,
+                            format!("https://www.youtube.com/watch?v={id}"),
+                        )
+                    });
+            }
+        }
+    }
+
     pub fn get_fresh(&self, source_key: &str) -> Option<&ProbedSource> {
         let entry = self.entries.get(source_key)?;
         (entry.inserted_at.elapsed() <= SOURCE_REGISTRY_TTL).then_some(&entry.probed)
@@ -988,6 +1003,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn search_candidates_can_be_looked_up_by_key() {
+        let raw = json!({ "entries": [{ "id": "EXAMPLE0001", "title": "Sample Talk" }] });
+        let candidates =
+            crate::transcript::parse_search_candidates(raw.to_string().as_bytes()).unwrap();
+        let mut registry = SourceRegistry::default();
+        registry.remember_candidates(&candidates);
+        assert_eq!(
+            registry.known_url("youtube:EXAMPLE0001"),
+            Some((
+                Platform::Youtube,
+                "https://www.youtube.com/watch?v=EXAMPLE0001"
+            ))
+        );
+        assert!(registry.get_fresh("youtube:EXAMPLE0001").is_none());
     }
 
     #[test]

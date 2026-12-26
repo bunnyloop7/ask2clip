@@ -127,6 +127,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const urlInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const sourceRef = useRef<SourceInfo | null>(null);
   const transcriptLangRef = useRef('');
@@ -396,6 +397,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           void loadSource(result.url);
         } else if (!preserveActiveWork) {
           setErrorCode('URL_NOT_DETECTED');
+          urlInputRef.current?.focus();
         }
       } catch (err: unknown) {
         setErrorCode(parseAppError(err));
@@ -705,6 +707,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         }}
       >
         <input
+          ref={urlInputRef}
           className="grow"
           type="url"
           value={urlInput}
@@ -771,6 +774,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             }}
             onError={() => {
               if (source && previewToken && previewPath !== 'proxy') {
+                pendingSeekMsRef.current ??= currentMs;
                 void requestPreview(
                   source,
                   source.preview_tier === 'L'

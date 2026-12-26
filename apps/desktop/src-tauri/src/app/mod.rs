@@ -1223,6 +1223,10 @@ impl AppState {
             .map(|(p, u)| (p, u.to_owned()))
     }
 
+    pub fn remember_candidates(&self, candidates: &[ask2clip_core::dto::Candidate]) {
+        self.lock().sources.remember_candidates(candidates);
+    }
+
     pub fn cache_probed_source(&self, probed: ask2clip_core::source::ProbedSource) {
         self.lock().sources.insert(probed);
     }

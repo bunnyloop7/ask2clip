@@ -395,6 +395,27 @@ fn previews_keep_all_frames() {
     }
 }
 
+#[test]
+fn copied_sections_start_at_zero() {
+    let job = job("section");
+    for name in ["gaps.mp4", "vp9.mkv"] {
+        let source = Media::test(name);
+        let shifted = job.join(format!("shifted-{name}"));
+        let mut shift = Command::new("ffmpeg");
+        shift.args(["-v", "error", "-y", "-i"]).arg(&source.file);
+        shift.args(["-c", "copy", "-output_ts_offset", "43"]);
+        assert!(shift.arg(&shifted).status().unwrap().success());
+        let section = Media::open(shifted);
+        assert!(section.start_us() >= 43 * SECOND, "{name}");
+
+        let output = job.join(name);
+        ffmpeg_run(ffmpeg::copy(&section.file, &output));
+        let copy = Media::open(output);
+        assert_eq!(copy.start_us(), 0, "{name}");
+        assert_same_pictures(&copy.levels, &source.levels);
+    }
+}
+
 /// Joins parts of the files and checks the row "composite" of docs/02 §6.3.
 fn check_composite(name: &str, encoder: Encoder, canvas: Canvas, clips: &[(&str, (u64, u64))]) {
     let job = job(name);

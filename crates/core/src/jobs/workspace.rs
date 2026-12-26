@@ -2,6 +2,8 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use ulid::Ulid;
+
 use crate::dto::{AppError, ErrorCode};
 use crate::storage::StoragePaths;
 use crate::storage::atomic::remove_dir_with_retry;
@@ -21,6 +23,10 @@ impl JobWorkspace {
     pub fn create(paths: &StoragePaths, job_id: &str) -> Result<Self, AppError> {
         let dir = paths.job_dir(job_id);
         Self::create_at(dir)
+    }
+
+    pub fn create_unique(paths: &StoragePaths, prefix: &str) -> Result<Self, AppError> {
+        Self::create(paths, &format!("{prefix}-{}", Ulid::generate()))
     }
 
     pub fn create_at(dir: PathBuf) -> Result<Self, AppError> {
@@ -215,5 +221,25 @@ mod tests {
         let err =
             check_disk_space(Path::new("."), None, Some(DEFAULT_MIN_FREE_BYTES - 1)).unwrap_err();
         assert_eq!(err.code, ErrorCode::DiskSpaceLow);
+    }
+
+    #[test]
+    fn unique_workspaces_do_not_collide() {
+        let root = std::env::temp_dir().join(format!("ask2clip-workspace-{}", Ulid::generate()));
+        let paths = StoragePaths::under_root(&root);
+        let first = JobWorkspace::create_unique(&paths, "probe").unwrap();
+        let second = JobWorkspace::create_unique(&paths, "probe").unwrap();
+        assert_ne!(first.dir(), second.dir());
+        for workspace in [first, second] {
+            let name = workspace.dir().file_name().unwrap().to_str().unwrap();
+            assert!(
+                name.strip_prefix("probe-")
+                    .unwrap()
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric())
+            );
+            workspace.cleanup().unwrap();
+        }
+        fs::remove_dir_all(&root).unwrap();
     }
 }

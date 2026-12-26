@@ -420,3 +420,23 @@ macOS 27.4 (Apple Silicon arm64), Rust 1.100.1, Node 26.8.2 환경에서 실행�
 | `WU 4-3` 코드 서명(`OQ-15`) | 인증서 미보유로 v0.1.0 미서명 후보 빌드 + macOS Gatekeeper / Windows SmartScreen 안내 문구를 4개 언어 `README.md` 및 앱 [정보] 탭에 반영 | 완료(미서명 결정) |
 | `WU 4-4` 보안 불변식 S1~S12 자동 점검 | S1(`check-repo` 셸 실행 0건), S2(64건 AI 인젝션 스위트), S3(Capability 권한 0건·SSRF·`a2cmedia` `O_NOFOLLOW`/`no-store`), S4(`doctor_plan` 1회용·네이티브 대화상자), S5(`yt-dlp` 고정 인자 스냅샷), S6(쿠키 도메인 필터·`#HttpOnly_`·Job 사본), S7(OS 키체인·DLP·리다이렉트 차단·`localhost` 핀), S8(취소 50회·강제 종료 10회), S9(EDL 스키마), S10(클립보드 비공개 마커), S11(CSPRNG 1회용 `preview_id`·페이로드 해시), S12(`ui-security` HTML 싱크 0건) | 실행 통과 |
 | Windows NSIS 설치·업데이트·삭제 및 실기기 WebView2/UIA 수동 검증 | macOS 단독 환경에서 실행 불가 | `미검증(환경 제한)` |
+
+### 6.13 2026-12-26 (Windows 실기기 검증)
+
+Windows 11 Pro 26200(Ryzen 5 5600X, RTX 3070), WebView2 159, `yt-dlp 2026.12.12`, `deno 2.9.10`, `ffmpeg 9.0`, Node 24.18.0 환경에서 실행했다. 영상은 Blender 재단의 공개 영화 2편이다.
+
+| 확인 | 결과 | 상태 |
+| --- | --- | --- |
+| Tool Doctor와 H.264 인코더 | 도구 5종 `Ready`. `libx264`·`h264_nvenc`·`h264_mf` 동작, `h264_qsv`·`h264_amf`는 해당 GPU가 없어 실패 | 실행 통과, `h264_qsv`·`h264_amf`는 `환경 제한` |
+| 주소창 읽기(`detect/address_bar.rs`, 브라우저별 20회) | Edge 20/20(23~92ms), Chrome 20/20(20~57ms). 전역 단축키와 트레이 클릭 모두 `accessibility`로 감지 | 실행 통과, Firefox는 미설치로 `환경 제한` |
+| YouTube 정밀 컷 + 2-pass 라우드니스 | 8.33초, 200프레임, -14.6 LUFS / -1.9 dBTP, `-xerror` 디코드 통과 | 실행 통과 |
+| 보드 9:16 합본(60fps + 24fps 클립) | 1080×1920, 60fps, 734프레임, 영상·오디오 12.233초로 일치, `-xerror` 디코드 통과. 원본이 -45 LUFS대인 클립은 증폭 상한 24dB 때문에 -21.8 LUFS까지만 올라감 | 실행 통과 |
+| `.srt`·FCPXML·EDL 저장, EDL 불러오기, 부분 실패 뒤 재시도 | 네이티브 저장 창으로 저장하고 자막 시각이 클립 시작 기준으로 바뀐 것을 확인. 없는 영상 1개를 섞은 보드는 `PARTIALLY_COMPLETED`, 재시도는 실패 항목만 실행 | 실행 통과 |
+| 창 2개를 설정 파일에서 자동 생성할 때 | 상태 등록보다 먼저 웹 화면이 떠서 Quick Clip이 빈 화면에 머묾. 상태 등록 뒤 `setup`에서 창을 만들도록 수정 | 결함 수정 |
+| CSP `connect-src`에 `http://ipc.localhost`가 없을 때 | Windows IPC가 차단되어 콘솔 오류 뒤 우회 경로로 동작. 주소 추가 | 결함 수정 |
+| `-copyts` 구간 파일을 WebView2에서 재생 | `currentTime`이 원본 시각(43.03초)에서 시작하고 `duration`은 62.0초라 표시 위치가 26초 어긋나고 뒤쪽 탐색 불가. 0초 시작으로 다시 담은 뒤 1:00.000 탐색이 정확히 일치(다시 담기 0.2초) | 결함 수정 |
+| 보드에서 검색 결과를 불러올 때 | 요청 ID(`cand_youtube:…`)를 작업 폴더 이름에 그대로 써서, `:`를 쓸 수 없는 Windows에서 `INTERNAL_STATE_ERROR`로 항상 실패. 폴더 이름을 앱이 만든 ULID로 바꿈 | 결함 수정 |
+| 검색 직후 후보 조회(OS 공통) | 검색 결과의 주소를 소스 목록에 등록하지 않아 `SOURCE_NOT_PROBED`로 실패. 검색이 끝날 때 등록 | 결함 수정 |
+| 타임라인 끝에서 스토리보드 미리보기(OS 공통) | 원본 크기(422px)로 띄워 창 밖으로 95px 넘침. 최대 160px로 줄임 | 결함 수정 |
+| 네이티브 디코드 실패 뒤 프록시 전환 | 전환은 되지만 재생 위치가 구간 처음으로 돌아감. 위치를 유지하도록 수정 | 결함 수정 |
+| 60fps 합본에 24fps 클립을 넣을 때 `cloned_frames` | 원본과 출력의 프레임 수를 그대로 비교해 291프레임 복제로 잘못 경고. 출력 프레임률로 환산해 비교 | 결함 수정 |
