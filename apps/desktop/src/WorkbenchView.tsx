@@ -428,7 +428,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       void loadTranscript(info);
       if (info.preview_tier === 'L' && info.has_storyboard) {
         void invoke<StoryboardSprite[]>('fetch_storyboard', { sourceKey: info.source_key })
-          .then((sprites) => setStoryboards(sprites))
+          .then((sprites) => {
+            if (selectedSourceRef.current?.source_key === info.source_key) setStoryboards(sprites);
+          })
           .catch(() => {});
       }
     },

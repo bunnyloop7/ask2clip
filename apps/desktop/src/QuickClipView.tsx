@@ -118,6 +118,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [mediaOriginMs, setMediaOriginMs] = useState(0);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [storyboards, setStoryboards] = useState<StoryboardSprite[]>([]);
+  const storyboardRequestRef = useRef('');
   const [activeJob, setActiveJob] = useState<JobSummary | null>(null);
   const [jobProgress, setJobProgress] = useState<JobProgressView | null>(null);
   const [showTranscript, setShowTranscript] = useState(false);
@@ -312,6 +313,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       if (!trimmed) return;
       const requestId = `req_${Date.now()}`;
       setProbingId(requestId);
+      storyboardRequestRef.current = requestId;
       setErrorCode(null);
       setNotice(null);
       setPendingSwitchUrl(null);
@@ -348,7 +350,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         void requestPreview(info, lWindow, false);
         if (info.preview_tier === 'L' && info.has_storyboard) {
           void invoke<StoryboardSprite[]>('fetch_storyboard', { sourceKey: info.source_key })
-            .then((sprites) => setStoryboards(sprites))
+            .then((sprites) => {
+              if (storyboardRequestRef.current === requestId) setStoryboards(sprites);
+            })
             .catch(() => {});
         }
       } catch (err: unknown) {

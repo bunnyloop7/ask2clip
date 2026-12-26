@@ -12,6 +12,7 @@ permissions = [
   "allow-codec-probe-report",
   "allow-probe-source",
   "allow-prepare-preview",
+  "allow-fetch-storyboard",
   "allow-quick-draft-save",
   "allow-quick-draft-get",
   "allow-quick-export",

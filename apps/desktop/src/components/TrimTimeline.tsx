@@ -397,7 +397,7 @@ export function TrimTimeline({
         {hoverMs !== null && (
           <div
             className="timeline-hover-tooltip"
-            style={{ left: `${Math.max(8, Math.min(92, pctOf(hoverMs)))}%` }}
+            style={{ left: `clamp(85px, ${pctOf(hoverMs)}%, calc(100% - 85px))` }}
           >
             {hoverTile && (
               <div

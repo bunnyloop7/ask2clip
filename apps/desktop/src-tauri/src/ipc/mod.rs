@@ -62,7 +62,7 @@ pub const COMMAND_SCOPES: &[(&str, WindowScope)] = &[
     ("detect_source_url", WindowScope::QuickOnly),
     ("codec_probe_report", WindowScope::Common),
     ("probe_source", WindowScope::Common),
-    ("fetch_storyboard", WindowScope::WorkbenchOnly),
+    ("fetch_storyboard", WindowScope::Common),
     ("prepare_preview", WindowScope::Common),
     ("quick_draft_save", WindowScope::QuickOnly),
     ("quick_draft_get", WindowScope::QuickOnly),
@@ -1270,7 +1270,7 @@ pub async fn fetch_storyboard(
     window: WebviewWindow,
     source_key: String,
 ) -> Result<Vec<StoryboardSprite>, AppError> {
-    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    check_window_allowed(window.label(), WindowScope::Common)?;
     run_blocking(move || {
         let state = app.state::<AppState>();
         state.require_onboarding()?;
@@ -1281,12 +1281,12 @@ pub async fn fetch_storyboard(
                 retryable: true,
                 detail_redacted: "source must be probed before fetching storyboard".into(),
             })?;
-        let sheets = parse_storyboard_sheets(&probed.raw_json);
+        let sheets = parse_storyboard_sheets(&probed.raw_json, 6);
         let paths = state.storage_paths();
         let dir = paths.cache_root().join("thumbs");
         let _ = fs::create_dir_all(&dir);
         let mut sprites = Vec::new();
-        for sheet in sheets.into_iter().take(6) {
+        for sheet in sheets {
             if let Ok(img) = fetch_pinned_image_blocking(&sheet.url) {
                 let ext = match img.mime {
                     "image/png" => "png",
