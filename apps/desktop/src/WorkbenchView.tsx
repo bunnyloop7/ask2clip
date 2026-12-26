@@ -2,27 +2,51 @@ import {
   type AiPreview,
   type AiResult,
   type AppError,
+  type Aspect,
   type Bootstrap,
+  buildFixedFrame,
   type Candidate,
   type ClipEdl,
   type Cue,
-  cuesToRange,
+  type Cut,
+  describeCompositeOutput,
   errorGuidance,
   type Fit,
+  FPS_PRESETS,
+  type Fps,
   formatTime,
   type Hit,
+  isTargetInPreviewWindow,
+  type JobSummary,
   type JsRuntime,
   type Locale,
+  loopPositionMs,
   MAX_BOARD_CLIP_MS,
   messagesFor,
+  nudgeRangeEdge,
+  PLAYBACK_RATES,
   type Platform,
+  type PlaybackRate,
+  type PreviewWindow,
+  parseTime,
+  previewWindowForTarget,
+  type Quality,
+  resolveShortcut,
   type Settings,
+  SHORT_EDGE_PRESETS,
+  type ShortcutTargetKind,
   type SourceInfo,
+  type StoryboardSprite,
+  snapRangeToCues,
+  stepPlaybackRate,
   type ToolReport,
 } from '@ask2clip/core';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type JobProgressView, JobStatusCard } from './components/JobStatusCard';
+import { TranscriptPanel } from './components/TranscriptPanel';
+import { mediaUrlForToken, TrimTimeline } from './components/TrimTimeline';
 import { THIRD_PARTY_NOTICES } from './notices.generated';
 
 type WorkbenchTab = 'board' | 'onboarding' | 'settings' | 'doctor' | 'about';
@@ -47,8 +71,38 @@ interface CacheUsageView {
   total_bytes: number;
 }
 
+interface PreviewReadyEvent {
+  source_key: string;
+  media_token: string;
+  path: 'native' | 'proxy';
+  window?: { in_ms: number; out_ms: number } | null;
+  media_origin_ms: number;
+}
+
+interface JobProgressEvent {
+  job_id: string;
+  item_index: number;
+  stage: string;
+  pct?: number | null;
+  bytes?: number | null;
+  eta_s?: number | null;
+}
+
 interface WorkbenchViewProps {
   bootstrap: Bootstrap;
+}
+
+function classifyTarget(target: EventTarget | null): ShortcutTargetKind {
+  if (!(target instanceof HTMLElement)) return 'none';
+  const tag = target.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable) {
+    return target instanceof HTMLInputElement &&
+      (target.type === 'checkbox' || target.type === 'radio' || target.type === 'range')
+      ? 'interactive'
+      : 'text_input';
+  }
+  if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'A') return 'interactive';
+  return 'none';
 }
 
 function parseErrorCode(err: unknown): string {
@@ -72,30 +126,111 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [planPreview, setPlanPreview] = useState<DoctorPlanPreview | null>(null);
   const [board, setBoard] = useState<BoardView | null>(null);
   const [boardCorrupted, setBoardCorrupted] = useState(false);
+
   const [searchQuery, setSearchQuery] = useState('');
+  const [pasteUrlsText, setPasteUrlsText] = useState('');
   const [candidates, setCandidates] = useState<Candidate[]>([]);
-  const [selectedSource, setSelectedSource] = useState<SourceInfo | null>(null);
+  const [probingKeys, setProbingKeys] = useState<Record<string, boolean>>({});
+  const [probedMap, setProbedMap] = useState<Record<string, SourceInfo>>({});
+  const [aiSelectedKeys, setAiSelectedKeys] = useState<string[]>([]);
+
+  const [selectedSourceKey, setSelectedSourceKey] = useState<string | null>(null);
+  const [selectedClipId, setSelectedClipId] = useState<string | null>(null);
+  const [clipDraftRange, setClipDraftRange] = useState<{ inMs: number; outMs: number } | null>(
+    null,
+  );
+  const [clipLabelDraft, setClipLabelDraft] = useState('');
+  const [activeHandle, setActiveHandle] = useState<'in' | 'out'>('in');
+
+  const [previewToken, setPreviewToken] = useState<string | null>(null);
+  const [previewPath, setPreviewPath] = useState<'native' | 'proxy' | null>(null);
+  const [previewWindow, setPreviewWindow] = useState<PreviewWindow | null>(null);
+  const [mediaOriginMs, setMediaOriginMs] = useState(0);
+  const [previewLoading, setPreviewLoading] = useState(false);
+  const [storyboards, setStoryboards] = useState<StoryboardSprite[]>([]);
+  const [playbackRate, setPlaybackRate] = useState<PlaybackRate>(1);
+  const [abLoop, setAbLoop] = useState(false);
+  const [playing, setPlaying] = useState(false);
+  const [currentMs, setCurrentMs] = useState(0);
+
   const [cues, setCues] = useState<Cue[]>([]);
-  const [cueAnchor, setCueAnchor] = useState<number | null>(null);
+  const [transcriptLang, setTranscriptLang] = useState('');
   const [localTerm, setLocalTerm] = useState('');
   const [hits, setHits] = useState<Hit[]>([]);
+
   const [aiIntent, setAiIntent] = useState('');
   const [aiPreview, setAiPreview] = useState<AiPreview | null>(null);
+  const [aiRequestId, setAiRequestId] = useState<string | null>(null);
   const [aiResult, setAiResult] = useState<AiResult | null>(null);
+  const [proposalEdits, setProposalEdits] = useState<
+    Record<string, { start: string; end: string }>
+  >({});
+
+  const [boardJobs, setBoardJobs] = useState<JobSummary[]>([]);
+  const [jobProgressById, setJobProgressById] = useState<Record<string, JobProgressView>>({});
+
   const [aiKeyDraft, setAiKeyDraft] = useState('');
   const [aiModelDraft, setAiModelDraft] = useState('');
+  const [aiBaseUrlDraft, setAiBaseUrlDraft] = useState('');
+  const [aiTokenBudgetDraft, setAiTokenBudgetDraft] = useState('8000');
   const [cacheUsage, setCacheUsage] = useState<CacheUsageView | null>(null);
   const [acceptedUse, setAcceptedUse] = useState(bootstrap.onboarding_done);
   const [autostartChoice, setAutostartChoice] = useState(true);
   const [shortcutDraft, setShortcutDraft] = useState(bootstrap.shortcut_global);
-  const [outputDisplay, setOutputDisplay] = useState('Videos/ask2clip');
+  const defaultOutputDisplay = bootstrap.os === 'macos' ? 'Movies/ask2clip' : 'Videos/ask2clip';
+  const [outputDisplay, setOutputDisplay] = useState(defaultOutputDisplay);
   const [errorCode, setErrorCode] = useState<string | null>(null);
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const selectedSourceRef = useRef<SourceInfo | null>(null);
+  const selectedClipIdRef = useRef<string | null>(null);
+  const transcriptLangRef = useRef('');
+  const pendingSeekMsRef = useRef<number | null>(null);
+  const requestedWindowRef = useRef<PreviewWindow | null>(null);
+  const activePreviewJobIdRef = useRef<string | null>(null);
+  const previewPendingRef = useRef(false);
+  const nudgeCommitTimerRef = useRef<number | null>(null);
+
+  const selectedSource = selectedSourceKey ? (probedMap[selectedSourceKey] ?? null) : null;
+  useEffect(() => {
+    selectedSourceRef.current = selectedSource;
+  }, [selectedSource]);
+  useEffect(() => {
+    selectedClipIdRef.current = selectedClipId;
+  }, [selectedClipId]);
+  useEffect(() => {
+    transcriptLangRef.current = transcriptLang;
+  }, [transcriptLang]);
+
+  const cancelPendingNudge = useCallback(() => {
+    if (nudgeCommitTimerRef.current !== null) {
+      window.clearTimeout(nudgeCommitTimerRef.current);
+      nudgeCommitTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => cancelPendingNudge(), [cancelPendingNudge]);
+
+  const selectedClip = useMemo(() => {
+    if (!board || !selectedClipId) return null;
+    return board.edl.clips.find((c) => c.clip_id === selectedClipId) ?? null;
+  }, [board, selectedClipId]);
 
   const loadBoard = useCallback(async () => {
     try {
       const view = await invoke<BoardView>('edl_get_board');
       setBoard(view);
       setBoardCorrupted(false);
+      setClipDraftRange(null);
+      const curId = selectedClipIdRef.current;
+      if (curId) {
+        const updatedClip = view.edl.clips.find((c) => c.clip_id === curId);
+        if (updatedClip) {
+          setClipLabelDraft(updatedClip.label);
+        } else {
+          setSelectedClipId(null);
+        }
+      }
     } catch (err: unknown) {
       const code = parseErrorCode(err);
       if (code === 'EDL_CORRUPTED') {
@@ -110,13 +245,17 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       const loaded = await invoke<Settings>('settings_get');
       setSettings(loaded);
       setShortcutDraft(loaded.shortcut_global);
+      setAiModelDraft(loaded.ai.model ?? '');
+      setAiBaseUrlDraft(loaded.ai.base_url ?? '');
+      setAiTokenBudgetDraft(String(loaded.ai.token_budget));
+      setOutputDisplay(loaded.output_dir ?? defaultOutputDisplay);
       const usage = await invoke<CacheUsageView>('cache_get_usage');
       setCacheUsage(usage);
       setErrorCode(null);
     } catch (err: unknown) {
       setErrorCode(parseErrorCode(err));
     }
-  }, []);
+  }, [defaultOutputDisplay]);
 
   const runDoctor = useCallback(async () => {
     try {
@@ -128,10 +267,297 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     }
   }, []);
 
+  const loadJobs = useCallback(async () => {
+    try {
+      const list = await invoke<JobSummary[]>('job_list');
+      setBoardJobs(
+        list.filter((j) => j.kind === 'board_individual' || j.kind === 'board_composite'),
+      );
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const cancelPendingPreview = useCallback(() => {
+    const prevJobId = activePreviewJobIdRef.current;
+    activePreviewJobIdRef.current = null;
+    previewPendingRef.current = false;
+    requestedWindowRef.current = null;
+    if (prevJobId) {
+      void invoke('job_cancel', { jobId: prevJobId });
+    }
+  }, []);
+
+  const requestPreview = useCallback(
+    async (info: SourceInfo, windowRange: PreviewWindow | null, forceProxy: boolean) => {
+      cancelPendingPreview();
+      previewPendingRef.current = true;
+      requestedWindowRef.current = windowRange;
+      setPreviewLoading(true);
+      try {
+        const jobId = await invoke<string>('prepare_preview', {
+          sourceKey: info.source_key,
+          windowRange,
+          forceProxy,
+        });
+        if (previewPendingRef.current) {
+          activePreviewJobIdRef.current = jobId;
+        } else {
+          void invoke('job_cancel', { jobId });
+        }
+      } catch (err: unknown) {
+        activePreviewJobIdRef.current = null;
+        previewPendingRef.current = false;
+        requestedWindowRef.current = null;
+        pendingSeekMsRef.current = null;
+        setPreviewLoading(false);
+        setErrorCode(parseErrorCode(err));
+      }
+    },
+    [cancelPendingPreview],
+  );
+
+  const seekTo = useCallback(
+    (targetMs: number) => {
+      const info = selectedSourceRef.current;
+      if (!info) return;
+      const clamped = Math.max(0, Math.min(info.duration_ms, Math.round(targetMs)));
+      setCurrentMs(clamped);
+      if (
+        info.preview_tier === 'L' &&
+        !isTargetInPreviewWindow(clamped, previewWindow, info.duration_ms)
+      ) {
+        pendingSeekMsRef.current = clamped;
+        if (
+          !previewPendingRef.current ||
+          !isTargetInPreviewWindow(clamped, requestedWindowRef.current, info.duration_ms)
+        ) {
+          const nextWindow = previewWindowForTarget(clamped, info.duration_ms);
+          if (nextWindow) {
+            void requestPreview(info, nextWindow, previewPath === 'proxy');
+          }
+        }
+        return;
+      }
+      if (previewPendingRef.current) {
+        cancelPendingPreview();
+        setPreviewLoading(false);
+      }
+      pendingSeekMsRef.current = null;
+      if (videoRef.current) {
+        videoRef.current.currentTime = Math.max(0, (clamped - mediaOriginMs) / 1000);
+      }
+    },
+    [cancelPendingPreview, mediaOriginMs, previewPath, previewWindow, requestPreview],
+  );
+
+  const loadTranscript = useCallback(async (info: SourceInfo, langOverride?: string) => {
+    const lang = langOverride ?? info.subtitles[0]?.lang ?? '';
+    setTranscriptLang(lang);
+    try {
+      const existing = await invoke<Cue[]>('transcript_get', {
+        sourceKey: info.source_key,
+        lang,
+        range: null,
+      });
+      setCues(existing);
+      return;
+    } catch {
+      // Fetch if not loaded yet.
+    }
+    if (info.subtitles.length > 0) {
+      await invoke('fetch_transcripts', {
+        items: [{ source_key: info.source_key, lang: lang || null }],
+      }).catch(() => {});
+    }
+  }, []);
+
+  const activateSource = useCallback(
+    async (info: SourceInfo, startAtMs = 0) => {
+      setSelectedSourceKey(info.source_key);
+      setPreviewToken(null);
+      setPreviewPath(null);
+      setPreviewWindow(null);
+      setMediaOriginMs(0);
+      setStoryboards([]);
+      setCues([]);
+      setHits([]);
+      setCurrentMs(startAtMs);
+      pendingSeekMsRef.current = startAtMs > 0 ? startAtMs : null;
+
+      const lWindow =
+        info.preview_tier === 'L' ? previewWindowForTarget(startAtMs, info.duration_ms) : null;
+      void requestPreview(info, lWindow, false);
+      void loadTranscript(info);
+      if (info.preview_tier === 'L' && info.has_storyboard) {
+        void invoke<StoryboardSprite[]>('fetch_storyboard', { sourceKey: info.source_key })
+          .then((sprites) => setStoryboards(sprites))
+          .catch(() => {});
+      }
+    },
+    [loadTranscript, requestPreview],
+  );
+
+  const probeCandidate = useCallback(
+    async (
+      cand: Candidate,
+      openAfter: boolean,
+    ): Promise<{ info: SourceInfo | null; errorCode: string | null }> => {
+      setProbingKeys((prev) => ({ ...prev, [cand.source_key]: true }));
+      try {
+        const info = await invoke<SourceInfo>('probe_source', {
+          requestId: `cand_${cand.source_key}_${Date.now()}`,
+          url: null,
+          sourceKey: cand.source_key,
+        });
+        setProbedMap((prev) => ({ ...prev, [info.source_key]: info }));
+        setCandidates((prev) =>
+          prev.map((c) =>
+            c.source_key === cand.source_key
+              ? {
+                  ...c,
+                  title: info.title,
+                  channel: info.channel,
+                  duration_ms: info.duration_ms,
+                  thumb_token: info.thumb_token ?? c.thumb_token,
+                  detail: 'ready',
+                  error: undefined,
+                }
+              : c,
+          ),
+        );
+        setAiSelectedKeys((prev) =>
+          prev.includes(info.source_key) ? prev : [...prev, info.source_key].slice(0, 10),
+        );
+        if (info.subtitles.length > 0) {
+          void invoke('fetch_transcripts', {
+            items: [{ source_key: info.source_key, lang: null }],
+          }).catch(() => {});
+        }
+        if (openAfter) {
+          cancelPendingNudge();
+          setSelectedClipId(null);
+          setClipDraftRange(null);
+          void activateSource(info, 0);
+        }
+        return { info, errorCode: null };
+      } catch (err: unknown) {
+        const code = parseErrorCode(err);
+        setCandidates((prev) =>
+          prev.map((c) =>
+            c.source_key === cand.source_key
+              ? {
+                  ...c,
+                  detail: 'failed',
+                  error: { code: code as AppError['code'], retryable: true, detail_redacted: '' },
+                }
+              : c,
+          ),
+        );
+        setErrorCode(code);
+        return { info: null, errorCode: code };
+      } finally {
+        setProbingKeys((prev) => ({ ...prev, [cand.source_key]: false }));
+      }
+    },
+    [activateSource, cancelPendingNudge],
+  );
+
+  const applyBoardOps = useCallback(
+    async (ops: Record<string, unknown>[]) => {
+      if (!board) return;
+      cancelPendingNudge();
+      try {
+        await invoke('edl_apply_ops', { baseRev: board.rev, ops });
+        await loadBoard();
+        setErrorCode(null);
+      } catch (err: unknown) {
+        setErrorCode(parseErrorCode(err));
+      }
+    },
+    [board, cancelPendingNudge, loadBoard],
+  );
+
+  const selectClipForEdit = useCallback(
+    async (clipId: string) => {
+      if (!board) return;
+      const clip = board.edl.clips.find((c) => c.clip_id === clipId);
+      if (!clip) return;
+      const src = board.edl.sources.find((s) => s.source_id === clip.source_id);
+      if (!src) return;
+      cancelPendingNudge();
+      const sourceKey = `${src.platform}:${src.media_id}`;
+      setSelectedClipId(clip.clip_id);
+      setClipDraftRange({ inMs: clip.in_ms, outMs: clip.out_ms });
+      setClipLabelDraft(clip.label);
+
+      let info: SourceInfo | undefined = probedMap[sourceKey];
+      if (!info) {
+        try {
+          const probed = await invoke<SourceInfo>('probe_source', {
+            requestId: `clip_${Date.now()}`,
+            url: src.url,
+            sourceKey: null,
+          });
+          info = probed;
+          setProbedMap((prev) => ({ ...prev, [probed.source_key]: probed }));
+        } catch (err: unknown) {
+          setErrorCode(parseErrorCode(err));
+          return;
+        }
+      }
+      if (selectedSourceKey !== info.source_key) {
+        void activateSource(info, clip.in_ms);
+      } else {
+        seekTo(clip.in_ms);
+      }
+    },
+    [activateSource, board, cancelPendingNudge, probedMap, seekTo, selectedSourceKey],
+  );
+
+  const jumpToSourceAt = useCallback(
+    async (sourceKey: string, atMs: number) => {
+      if (selectedSourceRef.current?.source_key === sourceKey) {
+        seekTo(atMs);
+        return;
+      }
+      cancelPendingNudge();
+      setSelectedClipId(null);
+      setClipDraftRange(null);
+      let info: SourceInfo | undefined = probedMap[sourceKey];
+      if (!info) {
+        try {
+          const probed = await invoke<SourceInfo>('probe_source', {
+            requestId: `ev_${Date.now()}`,
+            url: null,
+            sourceKey,
+          });
+          info = probed;
+          setProbedMap((prev) => ({ ...prev, [probed.source_key]: probed }));
+        } catch (err: unknown) {
+          setErrorCode(parseErrorCode(err));
+          return;
+        }
+      }
+      void activateSource(info, atMs);
+    },
+    [activateSource, cancelPendingNudge, probedMap, seekTo],
+  );
+
+  const commitClipRange = useCallback(
+    (clipId: string, inMs: number, outMs: number) => {
+      void applyBoardOps([
+        { op: 'update_clip_range', clip_id: clipId, in_ms: inMs, out_ms: outMs },
+      ]);
+    },
+    [applyBoardOps],
+  );
+
   useEffect(() => {
     void loadBoard();
     void loadSettings();
     void runDoctor();
+    void loadJobs();
     const unlistenRoute = listen<{ route: string }>('workbench://route', (event) => {
       const next = event.payload.route;
       if (next === 'board' || next === 'onboarding' || next === 'settings' || next === 'doctor') {
@@ -144,20 +570,249 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     const unlistenEdl = listen<{ rev: number }>('edl://changed', () => {
       void loadBoard();
     });
+    const unlistenPreview = listen<PreviewReadyEvent>('preview://ready', (event) => {
+      const current = selectedSourceRef.current;
+      if (current && event.payload.source_key !== current.source_key) return;
+      if (!previewPendingRef.current) return;
+      const pending = pendingSeekMsRef.current;
+      if (
+        current?.preview_tier === 'L' &&
+        pending !== null &&
+        event.payload.window &&
+        !isTargetInPreviewWindow(pending, event.payload.window, current.duration_ms)
+      ) {
+        return;
+      }
+      activePreviewJobIdRef.current = null;
+      previewPendingRef.current = false;
+      requestedWindowRef.current = null;
+      setPreviewToken(event.payload.media_token);
+      setPreviewPath(event.payload.path);
+      setPreviewWindow(event.payload.window ?? null);
+      setMediaOriginMs(event.payload.media_origin_ms);
+      setPreviewLoading(false);
+    });
+    const unlistenJob = listen<JobSummary>('job://state', (event) => {
+      const summary = event.payload;
+      if (summary.kind === 'board_individual' || summary.kind === 'board_composite') {
+        setBoardJobs((prev) => {
+          const idx = prev.findIndex((j) => j.job_id === summary.job_id);
+          if (idx >= 0) {
+            const copy = [...prev];
+            copy[idx] = summary;
+            return copy;
+          }
+          return [...prev, summary];
+        });
+        if (summary.error) {
+          setErrorCode(summary.error.code);
+        }
+      } else if (summary.kind === 'transcripts' && summary.state === 'COMPLETED') {
+        const current = selectedSourceRef.current;
+        if (current && summary.items.some((item) => item.source_key === current.source_key)) {
+          void invoke<Cue[]>('transcript_get', {
+            sourceKey: current.source_key,
+            lang: transcriptLangRef.current,
+            range: null,
+          })
+            .then((loaded) => setCues(loaded))
+            .catch(() => {});
+        }
+      } else if (
+        summary.kind === 'preview' &&
+        summary.job_id === activePreviewJobIdRef.current &&
+        ['FAILED', 'CANCELLED', 'ROLLBACK_INCOMPLETE'].includes(summary.state)
+      ) {
+        activePreviewJobIdRef.current = null;
+        previewPendingRef.current = false;
+        requestedWindowRef.current = null;
+        pendingSeekMsRef.current = null;
+        setPreviewLoading(false);
+      }
+    });
+    const unlistenProg = listen<JobProgressEvent>('job://progress', (event) => {
+      setJobProgressById((prev) => ({
+        ...prev,
+        [event.payload.job_id]: {
+          stage: event.payload.stage,
+          pct: event.payload.pct ?? null,
+          bytes: event.payload.bytes ?? null,
+          eta_s: event.payload.eta_s ?? null,
+        },
+      }));
+    });
     const unlistenAi = listen<{ request_id: string; state: string }>('ai://state', (event) => {
       if (event.payload.state === 'completed') {
+        setAiRequestId(null);
         void invoke<AiResult>('ai_get_result', { requestId: event.payload.request_id })
-          .then((res) => setAiResult(res))
+          .then((res) => {
+            setAiResult(res);
+            if (res.proposals) {
+              const init: Record<string, { start: string; end: string }> = {};
+              for (const p of res.proposals) {
+                init[p.proposal_id] = {
+                  start: formatTime(p.in_ms),
+                  end: formatTime(p.out_ms),
+                };
+              }
+              setProposalEdits(init);
+            }
+          })
           .catch(() => {});
+      } else if (event.payload.state === 'failed' || event.payload.state === 'cancelled') {
+        setAiRequestId(null);
       }
     });
     return () => {
       void unlistenRoute.then((fn) => fn());
       void unlistenDoctor.then((fn) => fn());
       void unlistenEdl.then((fn) => fn());
+      void unlistenPreview.then((fn) => fn());
+      void unlistenJob.then((fn) => fn());
+      void unlistenProg.then((fn) => fn());
       void unlistenAi.then((fn) => fn());
     };
-  }, [loadBoard, loadSettings, runDoctor]);
+  }, [loadBoard, loadJobs, loadSettings, runDoctor]);
+
+  useEffect(() => {
+    if (videoRef.current) {
+      videoRef.current.playbackRate = playbackRate;
+    }
+  }, [playbackRate]);
+
+  useEffect(() => {
+    if (tab !== 'board') return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      const action = resolveShortcut(
+        {
+          code: event.code,
+          shiftKey: event.shiftKey,
+          ctrlKey: event.ctrlKey,
+          metaKey: event.metaKey,
+          altKey: event.altKey,
+          isComposing: event.isComposing,
+          keyCode: event.keyCode,
+          targetKind: classifyTarget(event.target),
+        },
+        'workbench',
+        bootstrap.os,
+      );
+      if (!action) return;
+      event.preventDefault();
+      switch (action.kind) {
+        case 'undo':
+          cancelPendingNudge();
+          setClipDraftRange(null);
+          void invoke('edl_undo');
+          break;
+        case 'redo':
+          cancelPendingNudge();
+          setClipDraftRange(null);
+          void invoke('edl_redo');
+          break;
+        case 'toggle_ab_loop':
+          setAbLoop((prev) => !prev);
+          break;
+        case 'step_playback_rate':
+          setPlaybackRate((prev) => stepPlaybackRate(prev, action.delta));
+          break;
+        case 'toggle_play': {
+          const el = videoRef.current;
+          if (!el) break;
+          if (el.paused) void el.play();
+          else el.pause();
+          break;
+        }
+        case 'seek':
+          seekTo(currentMs + action.deltaMs);
+          break;
+        case 'delete_clip':
+          if (selectedClipId) {
+            cancelPendingNudge();
+            void applyBoardOps([{ op: 'remove_clip', clip_id: selectedClipId }]);
+            setSelectedClipId(null);
+            setClipDraftRange(null);
+          }
+          break;
+        case 'move_clip': {
+          if (!board || !selectedClipId) break;
+          const idx = board.edl.sequence.indexOf(selectedClipId);
+          if (idx < 0) break;
+          if (action.direction < 0 && idx > 0) {
+            void applyBoardOps([
+              {
+                op: 'move_clip',
+                clip_id: selectedClipId,
+                before_clip_id: board.edl.sequence[idx - 1] ?? null,
+              },
+            ]);
+          } else if (action.direction > 0 && idx < board.edl.sequence.length - 1) {
+            void applyBoardOps([
+              {
+                op: 'move_clip',
+                clip_id: selectedClipId,
+                before_clip_id: board.edl.sequence[idx + 2] ?? null,
+              },
+            ]);
+          }
+          break;
+        }
+        case 'set_in':
+        case 'set_out': {
+          if (!selectedClip || !selectedSource) break;
+          const cur = clipDraftRange ?? { inMs: selectedClip.in_ms, outMs: selectedClip.out_ms };
+          const nextIn = action.kind === 'set_in' ? Math.round(currentMs) : cur.inMs;
+          const nextOut = action.kind === 'set_out' ? Math.round(currentMs) : cur.outMs;
+          if (nextOut - nextIn >= 500 && nextOut - nextIn <= MAX_BOARD_CLIP_MS) {
+            setActiveHandle(action.kind === 'set_in' ? 'in' : 'out');
+            setClipDraftRange({ inMs: nextIn, outMs: nextOut });
+            commitClipRange(selectedClip.clip_id, nextIn, nextOut);
+          }
+          break;
+        }
+        case 'nudge_handle': {
+          if (!selectedClip || !selectedSource) break;
+          const cur = clipDraftRange ?? { inMs: selectedClip.in_ms, outMs: selectedClip.out_ms };
+          const next = nudgeRangeEdge(
+            cur.inMs,
+            cur.outMs,
+            activeHandle,
+            action.deltaMs,
+            selectedSource.duration_ms,
+            MAX_BOARD_CLIP_MS,
+          );
+          setClipDraftRange(next);
+          seekTo(activeHandle === 'in' ? next.inMs : next.outMs);
+          cancelPendingNudge();
+          const clipId = selectedClip.clip_id;
+          nudgeCommitTimerRef.current = window.setTimeout(() => {
+            nudgeCommitTimerRef.current = null;
+            if (selectedClipIdRef.current !== clipId) return;
+            commitClipRange(clipId, next.inMs, next.outMs);
+          }, 300);
+          break;
+        }
+        default:
+          break;
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    activeHandle,
+    applyBoardOps,
+    board,
+    bootstrap.os,
+    cancelPendingNudge,
+    clipDraftRange,
+    commitClipRange,
+    currentMs,
+    seekTo,
+    selectedClip,
+    selectedClipId,
+    selectedSource,
+    tab,
+  ]);
 
   const updateSettings = async (patch: Record<string, unknown>) => {
     try {
@@ -169,18 +824,133 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     }
   };
 
-  const applyBoardOps = async (ops: Record<string, unknown>[]) => {
-    if (!board) return;
+  const runSearchQueries = async (queries: string[]) => {
+    const clean = queries.map((q) => q.trim()).filter(Boolean);
+    if (clean.length === 0) return;
     try {
-      await invoke('edl_apply_ops', { baseRev: board.rev, ops });
-      await loadBoard();
+      const found = await invoke<Candidate[]>('search_sources', {
+        requestId: `search_${Date.now()}`,
+        queries: clean,
+      });
+      setCandidates(found);
       setErrorCode(null);
     } catch (err: unknown) {
       setErrorCode(parseErrorCode(err));
     }
   };
 
+  const probeTopCandidates = async () => {
+    const targets = candidates.filter((c) => c.detail === 'none').slice(0, 5);
+    let openedAny = Boolean(selectedSourceRef.current);
+    for (const cand of targets) {
+      const result = await probeCandidate(cand, !openedAny);
+      if (result.info) {
+        openedAny = true;
+      } else if (
+        result.errorCode === 'SOURCE_BOT_CHECK' ||
+        result.errorCode === 'SOURCE_RATE_LIMITED'
+      ) {
+        break;
+      }
+    }
+  };
+
+  const loadPastedUrls = async () => {
+    const lines = pasteUrlsText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return;
+    let firstOpened = false;
+    for (const rawUrl of lines.slice(0, 10)) {
+      try {
+        const info = await invoke<SourceInfo>('probe_source', {
+          requestId: `url_${Date.now()}`,
+          url: rawUrl,
+          sourceKey: null,
+        });
+        setProbedMap((prev) => ({ ...prev, [info.source_key]: info }));
+        setCandidates((prev) => {
+          if (prev.some((c) => c.source_key === info.source_key)) return prev;
+          return [
+            {
+              source_key: info.source_key,
+              title: info.title,
+              channel: info.channel,
+              duration_ms: info.duration_ms,
+              thumb_token: info.thumb_token,
+              detail: 'ready',
+            },
+            ...prev,
+          ];
+        });
+        setAiSelectedKeys((prev) =>
+          prev.includes(info.source_key) ? prev : [...prev, info.source_key].slice(0, 10),
+        );
+        if (info.subtitles.length > 0) {
+          void invoke('fetch_transcripts', {
+            items: [{ source_key: info.source_key, lang: null }],
+          }).catch(() => {});
+        }
+        if (!firstOpened) {
+          firstOpened = true;
+          void activateSource(info, info.start_hint_ms ?? 0);
+        }
+        setErrorCode(null);
+      } catch (err: unknown) {
+        setErrorCode(parseErrorCode(err));
+      }
+    }
+    setPasteUrlsText('');
+  };
+
+  const requestSegmentAiPreview = async (excludeInspected: boolean) => {
+    const scopeKeys =
+      aiSelectedKeys.length > 0
+        ? aiSelectedKeys
+        : selectedSource
+          ? [selectedSource.source_key]
+          : [];
+    if (!aiIntent.trim() || scopeKeys.length === 0) return;
+    try {
+      const prev = await invoke<AiPreview>('ai_preview_request', {
+        kind: 'segment_proposal',
+        intent: aiIntent.trim(),
+        scope: { source_keys: scopeKeys },
+        excludeInspected,
+      });
+      setAiPreview(prev);
+      setErrorCode(null);
+    } catch (err: unknown) {
+      setErrorCode(parseErrorCode(err));
+    }
+  };
+
+  const totalBoardDurationMs = useMemo(() => {
+    if (!board) return 0;
+    return board.edl.sequence.reduce((sum, clipId) => {
+      const clip = board.edl.clips.find((c) => c.clip_id === clipId);
+      return clip ? sum + Math.max(0, clip.out_ms - clip.in_ms) : sum;
+    }, 0);
+  }, [board]);
+
+  const firstClipSourceEdge = useMemo(() => {
+    if (!board || board.edl.sequence.length === 0) return null;
+    const firstClip = board.edl.clips.find((c) => c.clip_id === board.edl.sequence[0]);
+    if (!firstClip) return null;
+    const src = board.edl.sources.find((s) => s.source_id === firstClip.source_id);
+    if (!src) return null;
+    const probed = probedMap[`${src.platform}:${src.media_id}`];
+    if (!probed || probed.short_edges.length === 0) return null;
+    return probed.short_edges[probed.short_edges.length - 1] ?? null;
+  }, [board, probedMap]);
+
+  const latestBoardJob = boardJobs.length > 0 ? (boardJobs[boardJobs.length - 1] ?? null) : null;
   const guidance = errorCode ? errorGuidance(errorCode, bootstrap.locale) : null;
+  const activeClipRange =
+    clipDraftRange ??
+    (selectedClip ? { inMs: selectedClip.in_ms, outMs: selectedClip.out_ms } : null);
+  const hasRemainingCoverage = Boolean(aiResult?.coverage?.some((cov) => cov.cumulative_pct < 99));
 
   return (
     <main className="shell" data-window="workbench">
@@ -258,20 +1028,10 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           )}
 
           <form
-            className="row"
-            onSubmit={async (event) => {
+            className="row wrap"
+            onSubmit={(event) => {
               event.preventDefault();
-              if (!searchQuery.trim()) return;
-              try {
-                const found = await invoke<Candidate[]>('search_sources', {
-                  requestId: `search_${Date.now()}`,
-                  queries: [searchQuery.trim()],
-                });
-                setCandidates(found);
-                setErrorCode(null);
-              } catch (err: unknown) {
-                setErrorCode(parseErrorCode(err));
-              }
+              void runSearchQueries([searchQuery]);
             }}
           >
             <input
@@ -282,237 +1042,560 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               aria-label={t.searchPlaceholder}
             />
             <button type="submit">{t.searchBtn}</button>
+            {bootstrap.ai_destination !== null && (
+              <button
+                type="button"
+                disabled={!searchQuery.trim()}
+                onClick={async () => {
+                  try {
+                    const prev = await invoke<AiPreview>('ai_preview_request', {
+                      kind: 'search_plan',
+                      intent: searchQuery.trim(),
+                      scope: null,
+                      excludeInspected: false,
+                    });
+                    setAiPreview(prev);
+                    setErrorCode(null);
+                  } catch (err: unknown) {
+                    setErrorCode(parseErrorCode(err));
+                  }
+                }}
+              >
+                {t.aiSearchPlanBtn}
+              </button>
+            )}
           </form>
+
+          <div className="row wrap">
+            <textarea
+              className="url-textarea grow"
+              value={pasteUrlsText}
+              onChange={(e) => setPasteUrlsText(e.target.value)}
+              placeholder={t.boardPasteUrlsPlaceholder}
+              aria-label={t.boardPasteUrlsPlaceholder}
+            />
+            <button
+              type="button"
+              disabled={!pasteUrlsText.trim()}
+              onClick={() => void loadPastedUrls()}
+            >
+              {t.boardAddUrls}
+            </button>
+          </div>
 
           {candidates.length > 0 && (
             <div className="tool-list">
-              {candidates.map((cand) => (
-                <div key={cand.source_key} className="tool-row">
-                  <strong className="ellipsis">{cand.title}</strong>
-                  <span className="muted">
-                    {cand.duration_ms ? formatTime(cand.duration_ms) : '-'}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        const info = await invoke<SourceInfo>('probe_source', {
-                          requestId: `cand_${Date.now()}`,
-                          url: null,
-                          sourceKey: cand.source_key,
-                        });
-                        setSelectedSource(info);
-                        if (info.subtitles.length > 0) {
-                          await invoke('fetch_transcripts', {
-                            items: [{ source_key: info.source_key, lang: null }],
-                          });
+              <div className="header-row">
+                <span className="muted">
+                  {t.aiSelectedSources}: {aiSelectedKeys.length}
+                </span>
+                <button type="button" onClick={() => void probeTopCandidates()}>
+                  {t.boardProbeAll}
+                </button>
+              </div>
+              {candidates.map((cand) => {
+                const isProbing = Boolean(probingKeys[cand.source_key]);
+                const statusLabel = isProbing
+                  ? t.candidateStatusProbing
+                  : cand.detail === 'ready'
+                    ? t.candidateStatusReady
+                    : cand.detail === 'failed'
+                      ? t.candidateStatusFailed
+                      : t.candidateStatusNone;
+                return (
+                  <div key={cand.source_key} className="clip-row">
+                    {cand.detail === 'ready' && (
+                      <input
+                        type="checkbox"
+                        checked={aiSelectedKeys.includes(cand.source_key)}
+                        aria-label={cand.title}
+                        onChange={(e) => {
+                          setAiSelectedKeys((prev) =>
+                            e.target.checked
+                              ? [...prev, cand.source_key].slice(0, 10)
+                              : prev.filter((k) => k !== cand.source_key),
+                          );
+                        }}
+                      />
+                    )}
+                    {cand.thumb_token && (
+                      <img
+                        className="thumb-sm"
+                        src={mediaUrlForToken(bootstrap.os, cand.thumb_token)}
+                        alt=""
+                      />
+                    )}
+                    <strong className="ellipsis grow">{cand.title}</strong>
+                    <span className="muted mono">
+                      {cand.duration_ms ? formatTime(cand.duration_ms) : '-'}
+                    </span>
+                    <span className="badge">{statusLabel}</span>
+                    <button
+                      type="button"
+                      disabled={isProbing}
+                      onClick={() => {
+                        const existing = probedMap[cand.source_key];
+                        if (existing) {
+                          setSelectedClipId(null);
+                          setClipDraftRange(null);
+                          void activateSource(existing, 0);
+                        } else {
+                          void probeCandidate(cand, true);
                         }
-                      } catch (err: unknown) {
-                        setErrorCode(parseErrorCode(err));
-                      }
-                    }}
-                  >
-                    {t.probeSource}
-                  </button>
-                </div>
-              ))}
+                      }}
+                    >
+                      {t.probeSource}
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           )}
 
-          {selectedSource && (
-            <div className="card">
-              <div className="header-row">
-                <strong className="ellipsis">{selectedSource.title}</strong>
-                <span>{formatTime(selectedSource.duration_ms)}</span>
+          {aiPreview && (
+            <div className="job-card">
+              <div className="row wrap">
+                <span className="badge">
+                  {aiPreview.destination.provider}/{aiPreview.destination.model}
+                </span>
+                <span className="muted mono">~{aiPreview.est_tokens} tok</span>
+                {aiPreview.redaction_count > 0 && (
+                  <span className="badge">redacted: {aiPreview.redaction_count}</span>
+                )}
+                {aiPreview.coverage.map((cov) => (
+                  <span key={cov.source_key} className="muted mono">
+                    {cov.source_key}: {Math.round(cov.cumulative_pct)}%
+                  </span>
+                ))}
               </div>
+              <pre className="preview-payload mono">{aiPreview.payload_preview.slice(0, 600)}</pre>
               <div className="row">
-                <input
-                  className="grow"
-                  value={localTerm}
-                  onChange={(event) => setLocalTerm(event.target.value)}
-                  placeholder={t.transcriptSearch}
-                />
                 <button
                   type="button"
-                  onClick={async () => {
-                    const loadedCues = await invoke<Cue[]>('transcript_get', {
-                      sourceKey: selectedSource.source_key,
-                      lang: '',
-                      range: null,
-                    }).catch(() => [] as Cue[]);
-                    setCues(loadedCues);
-                    const foundHits = await invoke<Hit[]>('transcript_search_local', {
-                      sourceKey: selectedSource.source_key,
-                      terms: localTerm
-                        .split(/\s+/)
-                        .map((s) => s.trim())
-                        .filter(Boolean),
-                    });
-                    setHits(foundHits);
-                  }}
-                >
-                  {t.transcriptSearch}
-                </button>
-              </div>
-              <div className="row">
-                <input
-                  className="grow"
-                  value={aiIntent}
-                  onChange={(event) => setAiIntent(event.target.value)}
-                  placeholder={t.aiPreviewBtn}
-                />
-                <button
-                  type="button"
-                  disabled={!aiIntent.trim()}
                   onClick={async () => {
                     try {
-                      const prev = await invoke<AiPreview>('ai_preview_request', {
-                        kind: 'segment_proposal',
-                        intent: aiIntent.trim(),
-                        scope: { source_keys: [selectedSource.source_key] },
-                        excludeInspected: false,
+                      const reqId = await invoke<string>('ai_submit', {
+                        previewId: aiPreview.preview_id,
                       });
-                      setAiPreview(prev);
+                      setAiRequestId(reqId);
+                      setAiPreview(null);
                       setErrorCode(null);
                     } catch (err: unknown) {
                       setErrorCode(parseErrorCode(err));
                     }
                   }}
                 >
-                  {t.aiPreviewBtn}
+                  {t.aiSubmitBtn}
+                </button>
+                <button type="button" onClick={() => setAiPreview(null)}>
+                  {t.cancel}
                 </button>
               </div>
-              {aiPreview && (
-                <div className="card">
-                  <div className="row wrap">
-                    <span className="badge">
-                      {aiPreview.destination.provider}/{aiPreview.destination.model}
-                    </span>
-                    <span className="muted">~{aiPreview.est_tokens} tok</span>
-                    {aiPreview.redaction_count > 0 && (
-                      <span className="badge">redacted: {aiPreview.redaction_count}</span>
-                    )}
-                  </div>
-                  <pre className="muted">{aiPreview.payload_preview.slice(0, 600)}</pre>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        await invoke<string>('ai_submit', { previewId: aiPreview.preview_id });
-                        setAiPreview(null);
-                        setErrorCode(null);
-                      } catch (err: unknown) {
-                        setErrorCode(parseErrorCode(err));
-                      }
-                    }}
+            </div>
+          )}
+
+          {aiResult?.plan && (
+            <div className="job-card">
+              <div className="header-row wrap">
+                <strong>{aiResult.plan.queries.map((q) => q.q).join(' · ')}</strong>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const queries = aiResult.plan?.queries.map((q) => q.q) ?? [];
+                    const terms = aiResult.plan?.terms.map((item) => item.t).join(' ') ?? '';
+                    if (terms) setLocalTerm(terms);
+                    void runSearchQueries(queries);
+                  }}
+                >
+                  {t.aiSearchPlanRun}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {selectedSource && (
+            <div className="card">
+              <div className="header-row wrap">
+                <strong className="ellipsis">
+                  {selectedClip
+                    ? `${t.boardPreviewTitle}: ${selectedSource.title}`
+                    : selectedSource.title}
+                </strong>
+                <span className="mono">{formatTime(selectedSource.duration_ms)}</span>
+              </div>
+
+              {previewLoading && <p className="muted">{t.previewLoading}</p>}
+              {previewPath === 'proxy' && <span className="badge">{t.previewProxyActive}</span>}
+
+              <video
+                ref={videoRef}
+                className="player"
+                controls
+                src={previewToken ? mediaUrlForToken(bootstrap.os, previewToken) : undefined}
+                poster={
+                  selectedSource.thumb_token
+                    ? mediaUrlForToken(bootstrap.os, selectedSource.thumb_token)
+                    : undefined
+                }
+                onPlay={() => setPlaying(true)}
+                onPause={() => setPlaying(false)}
+                onLoadedMetadata={(event) => {
+                  const target = pendingSeekMsRef.current;
+                  if (target === null) return;
+                  if (
+                    selectedSource.preview_tier !== 'L' ||
+                    isTargetInPreviewWindow(target, previewWindow, selectedSource.duration_ms)
+                  ) {
+                    event.currentTarget.currentTime = Math.max(0, (target - mediaOriginMs) / 1000);
+                    pendingSeekMsRef.current = null;
+                  }
+                }}
+                onError={() => {
+                  if (selectedSource && previewToken && previewPath !== 'proxy') {
+                    void requestPreview(
+                      selectedSource,
+                      selectedSource.preview_tier === 'L'
+                        ? (previewWindow ??
+                            previewWindowForTarget(mediaOriginMs, selectedSource.duration_ms))
+                        : null,
+                      true,
+                    );
+                  }
+                }}
+                onTimeUpdate={(event) => {
+                  if (pendingSeekMsRef.current !== null) return;
+                  const ms = mediaOriginMs + Math.round(event.currentTarget.currentTime * 1000);
+                  setCurrentMs(ms);
+                  if (abLoop && activeClipRange) {
+                    const target = loopPositionMs(ms, activeClipRange.inMs, activeClipRange.outMs);
+                    if (target !== null) {
+                      seekTo(target);
+                    }
+                  }
+                }}
+              >
+                <track kind="captions" />
+              </video>
+
+              <TrimTimeline
+                os={bootstrap.os}
+                durationMs={selectedSource.duration_ms}
+                currentMs={currentMs}
+                inMs={activeClipRange?.inMs ?? 0}
+                outMs={activeClipRange?.outMs ?? Math.min(selectedSource.duration_ms, 30_000)}
+                activeHandle={activeHandle}
+                maxClipMs={MAX_BOARD_CLIP_MS}
+                heatmap={selectedSource.heatmap}
+                chapters={selectedSource.chapters}
+                previewWindow={previewWindow}
+                storyboards={storyboards}
+                t={t}
+                onActiveHandleChange={setActiveHandle}
+                onSeek={seekTo}
+                onRangeChange={(nextIn, nextOut) =>
+                  setClipDraftRange({ inMs: nextIn, outMs: nextOut })
+                }
+                onRangeCommit={(nextIn, nextOut) => {
+                  if (selectedClip) {
+                    commitClipRange(selectedClip.clip_id, nextIn, nextOut);
+                  }
+                }}
+              />
+
+              <div className="row wrap">
+                <label className="row">
+                  <span>{t.playbackRate}</span>
+                  <select
+                    value={playbackRate}
+                    onChange={(event) =>
+                      setPlaybackRate(Number(event.target.value) as PlaybackRate)
+                    }
                   >
-                    {t.aiSubmitBtn}
-                  </button>
-                </div>
-              )}
-              {aiResult?.proposals && aiResult.proposals.length > 0 && (
-                <div className="tool-list">
-                  {aiResult.proposals.map((prop) => (
-                    <div key={prop.proposal_id} className="tool-row">
-                      <span className="badge">
-                        {formatTime(prop.in_ms)} - {formatTime(prop.out_ms)}
-                      </span>
-                      <strong className="ellipsis">{prop.label}</strong>
-                      <span className="muted ellipsis">{prop.reason}</span>
-                      <button
-                        type="button"
-                        onClick={() =>
+                    {PLAYBACK_RATES.map((rate) => (
+                      <option key={rate} value={rate}>
+                        {rate}x
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button type="button" onClick={() => setAbLoop((prev) => !prev)}>
+                  {abLoop ? t.abLoopOn : t.abLoopOff}
+                </button>
+                {selectedClip ? (
+                  <label className="row grow">
+                    <span>{t.boardClipLabel}</span>
+                    <input
+                      className="grow"
+                      value={clipLabelDraft}
+                      onChange={(e) => setClipLabelDraft(e.target.value)}
+                      onBlur={() => {
+                        if (clipLabelDraft !== selectedClip.label) {
                           void applyBoardOps([
                             {
-                              op: 'accept_proposal',
-                              request_id: aiResult.request_id,
-                              items: [{ proposal_id: prop.proposal_id, user_range: null }],
+                              op: 'set_clip_label',
+                              clip_id: selectedClip.clip_id,
+                              label: clipLabelDraft,
                             },
-                          ])
-                        }
-                      >
-                        {t.aiAcceptProposal}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {hits.length > 0 && (
-                <div className="tool-list">
-                  {hits.slice(0, 8).map((hit) => (
-                    <div key={`${hit.kind}-${hit.start_ms}`} className="tool-row">
-                      <span className="badge">{formatTime(hit.start_ms)}</span>
-                      <span className="ellipsis">{hit.text}</span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void applyBoardOps([
-                            {
-                              op: 'add_clip',
-                              source: { source_key: selectedSource.source_key },
-                              in_ms: hit.start_ms,
-                              out_ms: Math.min(
-                                selectedSource.duration_ms,
-                                Math.max(hit.end_ms, hit.start_ms + 500),
-                              ),
-                              label: null,
-                              before_clip_id: null,
-                            },
-                          ])
-                        }
-                      >
-                        {t.sendToWorkbench}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-              {cues.length > 0 && (
-                <div className="tool-list">
-                  {cues.slice(0, 20).map((cue, idx) => (
-                    <button
-                      key={`${cue.start_ms}-${cue.end_ms}-${cue.text.slice(0, 12)}`}
-                      type="button"
-                      className="chip"
-                      onClick={(event) => {
-                        if (event.shiftKey && cueAnchor !== null) {
-                          const selected = cuesToRange(
-                            cues,
-                            cueAnchor,
-                            idx,
-                            selectedSource.duration_ms,
-                            MAX_BOARD_CLIP_MS,
-                          );
-                          if (selected) {
-                            void applyBoardOps([
-                              {
-                                op: 'add_clip',
-                                source: { source_key: selectedSource.source_key },
-                                in_ms: selected.inMs,
-                                out_ms: selected.outMs,
-                                label: null,
-                                before_clip_id: null,
-                              },
-                            ]);
-                          }
-                        } else {
-                          setCueAnchor(idx);
+                          ]);
                         }
                       }}
-                    >
-                      {formatTime(cue.start_ms)} {cue.text}
-                    </button>
-                  ))}
+                    />
+                  </label>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const range = activeClipRange ?? {
+                        inMs: 0,
+                        outMs: Math.min(selectedSource.duration_ms, 30_000),
+                      };
+                      void applyBoardOps([
+                        {
+                          op: 'add_clip',
+                          source: { source_key: selectedSource.source_key },
+                          in_ms: range.inMs,
+                          out_ms: range.outMs,
+                          label: null,
+                          before_clip_id: null,
+                        },
+                      ]);
+                    }}
+                  >
+                    {t.sendToWorkbench}
+                  </button>
+                )}
+              </div>
+
+              <div className="row wrap">
+                <input
+                  className="grow"
+                  value={aiIntent}
+                  onChange={(event) => setAiIntent(event.target.value)}
+                  placeholder={t.aiQuickPlaceholder}
+                />
+                {aiRequestId ? (
+                  <button
+                    type="button"
+                    onClick={() => void invoke('ai_cancel', { requestId: aiRequestId })}
+                  >
+                    {t.aiCancelBtn}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={!aiIntent.trim()}
+                    onClick={() => void requestSegmentAiPreview(false)}
+                  >
+                    {t.aiPreviewBtn}
+                  </button>
+                )}
+              </div>
+
+              {aiResult && aiResult.kind === 'segment_proposal' && (
+                <div className="tool-list">
+                  <div className="row wrap muted mono">
+                    {aiResult.actual_usage && (
+                      <span>
+                        {t.aiActualUsage}: {aiResult.actual_usage.input}/
+                        {aiResult.actual_usage.output}
+                      </span>
+                    )}
+                    {aiResult.dropped_count > 0 && (
+                      <span>
+                        {t.aiDroppedCount}: {aiResult.dropped_count}
+                      </span>
+                    )}
+                    {hasRemainingCoverage && (
+                      <button type="button" onClick={() => void requestSegmentAiPreview(true)}>
+                        {t.aiCheckMoreTranscript}
+                      </button>
+                    )}
+                  </div>
+                  {!aiResult.proposals || aiResult.proposals.length === 0 ? (
+                    <p className="muted">{t.aiNoProposals}</p>
+                  ) : (
+                    aiResult.proposals.map((prop) => {
+                      const edit = proposalEdits[prop.proposal_id] ?? {
+                        start: formatTime(prop.in_ms),
+                        end: formatTime(prop.out_ms),
+                      };
+                      return (
+                        <div key={prop.proposal_id} className="job-card">
+                          <div className="header-row wrap">
+                            <strong>{prop.label}</strong>
+                            <div className="row wrap">
+                              <span className="badge mono">
+                                {t.aiConfidenceLabel}: {Math.round(prop.confidence * 100)}%
+                              </span>
+                              {prop.weak_evidence && (
+                                <span className="warn">{t.aiWeakEvidence}</span>
+                              )}
+                            </div>
+                          </div>
+                          <p className="muted">{prop.reason}</p>
+                          <div className="row wrap">
+                            {prop.evidence.map((ev) => (
+                              <button
+                                key={`${prop.proposal_id}-${ev.at_ms}`}
+                                type="button"
+                                className="pill-btn mono"
+                                title={ev.text}
+                                onClick={() => void jumpToSourceAt(prop.source_key, ev.at_ms)}
+                              >
+                                {formatTime(ev.at_ms)}
+                              </button>
+                            ))}
+                          </div>
+                          <div className="row wrap">
+                            <input
+                              className="mono"
+                              value={edit.start}
+                              aria-label={t.startTime}
+                              onChange={(e) =>
+                                setProposalEdits((prev) => ({
+                                  ...prev,
+                                  [prop.proposal_id]: { ...edit, start: e.target.value },
+                                }))
+                              }
+                            />
+                            <input
+                              className="mono"
+                              value={edit.end}
+                              aria-label={t.endTime}
+                              onChange={(e) =>
+                                setProposalEdits((prev) => ({
+                                  ...prev,
+                                  [prop.proposal_id]: { ...edit, end: e.target.value },
+                                }))
+                              }
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const parsedIn = parseTime(edit.start);
+                                const parsedOut = parseTime(edit.end);
+                                const changed =
+                                  parsedIn !== null &&
+                                  parsedOut !== null &&
+                                  (parsedIn !== prop.in_ms || parsedOut !== prop.out_ms);
+                                void applyBoardOps([
+                                  {
+                                    op: 'accept_proposal',
+                                    request_id: aiResult.request_id,
+                                    items: [
+                                      {
+                                        proposal_id: prop.proposal_id,
+                                        user_range: changed
+                                          ? { in_ms: parsedIn, out_ms: parsedOut }
+                                          : null,
+                                      },
+                                    ],
+                                  },
+                                ]);
+                              }}
+                            >
+                              {t.aiAcceptProposal}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })
+                  )}
                 </div>
               )}
+
+              <TranscriptPanel
+                cues={cues}
+                subtitles={selectedSource.subtitles}
+                selectedLang={transcriptLang}
+                currentMs={currentMs}
+                playing={playing}
+                durationMs={selectedSource.duration_ms}
+                searchQuery={localTerm}
+                hits={hits}
+                t={t}
+                onSearchQueryChange={setLocalTerm}
+                onRunLocalSearch={async () => {
+                  const foundHits = await invoke<Hit[]>('transcript_search_local', {
+                    sourceKey: selectedSource.source_key,
+                    terms: localTerm
+                      .split(/\s+/)
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                  });
+                  setHits(foundHits);
+                }}
+                onSelectTrack={(lang) => void loadTranscript(selectedSource, lang)}
+                onSeek={seekTo}
+                onSelectRange={(nextIn, nextOut) => {
+                  if (selectedClip) {
+                    setClipDraftRange({ inMs: nextIn, outMs: nextOut });
+                    commitClipRange(selectedClip.clip_id, nextIn, nextOut);
+                  } else {
+                    void applyBoardOps([
+                      {
+                        op: 'add_clip',
+                        source: { source_key: selectedSource.source_key },
+                        in_ms: nextIn,
+                        out_ms: nextOut,
+                        label: null,
+                        before_clip_id: null,
+                      },
+                    ]);
+                  }
+                }}
+                onSnapCurrentRange={
+                  selectedClip
+                    ? () => {
+                        const base = activeClipRange ?? {
+                          inMs: selectedClip.in_ms,
+                          outMs: selectedClip.out_ms,
+                        };
+                        const snapped = snapRangeToCues(
+                          cues,
+                          base.inMs,
+                          base.outMs,
+                          selectedSource.duration_ms,
+                          MAX_BOARD_CLIP_MS,
+                        );
+                        if (!snapped) return;
+                        setClipDraftRange({ inMs: snapped.inMs, outMs: snapped.outMs });
+                        commitClipRange(selectedClip.clip_id, snapped.inMs, snapped.outMs);
+                      }
+                    : undefined
+                }
+                onExportSrt={() =>
+                  void invoke('transcript_export_srt', {
+                    sourceKey: selectedSource.source_key,
+                    lang: transcriptLang || null,
+                    range: activeClipRange
+                      ? { in_ms: activeClipRange.inMs, out_ms: activeClipRange.outMs }
+                      : null,
+                  }).catch((err: unknown) => setErrorCode(parseErrorCode(err)))
+                }
+              />
             </div>
           )}
 
           <div className="row wrap">
-            <button type="button" onClick={() => void invoke('edl_undo')}>
+            <button
+              type="button"
+              onClick={() => {
+                cancelPendingNudge();
+                setClipDraftRange(null);
+                void invoke('edl_undo');
+              }}
+            >
               {t.boardUndo}
             </button>
-            <button type="button" onClick={() => void invoke('edl_redo')}>
+            <button
+              type="button"
+              onClick={() => {
+                cancelPendingNudge();
+                setClipDraftRange(null);
+                void invoke('edl_redo');
+              }}
+            >
               {t.boardRedo}
             </button>
             <button type="button" onClick={() => void invoke('edl_export_file')}>
@@ -521,6 +1604,31 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
             <button type="button" onClick={() => void invoke('edl_import_file')}>
               {t.boardImport}
             </button>
+            <button
+              type="button"
+              disabled={!board || board.edl.sequence.length === 0}
+              onClick={() =>
+                void invoke('edl_export_nle', { format: 'fcpxml' }).catch((err: unknown) =>
+                  setErrorCode(parseErrorCode(err)),
+                )
+              }
+            >
+              {t.boardExportFcpxml}
+            </button>
+            <button
+              type="button"
+              disabled={!board || board.edl.sequence.length === 0}
+              onClick={() =>
+                void invoke('edl_export_nle', { format: 'srt' }).catch((err: unknown) =>
+                  setErrorCode(parseErrorCode(err)),
+                )
+              }
+            >
+              {t.boardExportSrt}
+            </button>
+            <span className="muted mono">
+              {t.boardTotalDuration}: {formatTime(totalBoardDurationMs)}
+            </span>
           </div>
 
           {board && (
@@ -539,8 +1647,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                               mode,
                               cut: 'precise',
                               composite: board.edl.export.composite ?? {
-                                frame: { kind: 'fixed', aspect: '9:16', width: 1080, height: 1920 },
-                                fps: { kind: 'fixed', num: 30, den: 1 },
+                                frame: { kind: 'match_first_clip', short_edge: 1080 },
+                                fps: { kind: 'match_first_clip' },
                                 fit: 'blur_pad',
                                 video_codec: 'h264',
                                 audio_codec: 'aac',
@@ -555,31 +1663,226 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     <option value="composite">{t.modeComposite}</option>
                   </select>
                 </label>
-                {board.edl.export.mode === 'composite' && board.edl.export.composite && (
+
+                {board.edl.export.mode === 'individual' && (
                   <label className="row">
-                    <span>{t.fitMode}</span>
+                    <span>{t.cutMode}</span>
                     <select
-                      value={board.edl.export.composite.fit}
-                      onChange={(event) => {
-                        const fit = event.target.value as Fit;
-                        if (!board.edl.export.composite) return;
+                      value={board.edl.export.cut}
+                      onChange={(e) =>
+                        void applyBoardOps([
+                          {
+                            op: 'set_export',
+                            export: { ...board.edl.export, cut: e.target.value as Cut },
+                          },
+                        ])
+                      }
+                    >
+                      <option value="fast">{t.cutFast}</option>
+                      <option value="precise">{t.cutPrecise}</option>
+                    </select>
+                  </label>
+                )}
+
+                <label className="row">
+                  <span>{t.quality}</span>
+                  <select
+                    value={
+                      board.edl.export.quality === 'original'
+                        ? 'original'
+                        : String(board.edl.export.quality.max_short_edge)
+                    }
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      const quality: Quality =
+                        raw === 'original'
+                          ? 'original'
+                          : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
+                      void applyBoardOps([
+                        { op: 'set_export', export: { ...board.edl.export, quality } },
+                      ]);
+                    }}
+                  >
+                    <option value="original">{t.qualityOriginal}</option>
+                    {SHORT_EDGE_PRESETS.map((edge) => (
+                      <option key={edge} value={String(edge)}>
+                        {edge}p
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                {board.edl.export.mode === 'composite' && board.edl.export.composite && (
+                  <>
+                    <label className="row">
+                      <span>{t.aspectRatio}</span>
+                      <select
+                        value={
+                          board.edl.export.composite.frame.kind === 'fixed'
+                            ? board.edl.export.composite.frame.aspect
+                            : 'match_first_clip'
+                        }
+                        onChange={(e) => {
+                          const comp = board.edl.export.composite;
+                          if (!comp) return;
+                          const shortEdge = (
+                            comp.frame.kind === 'fixed'
+                              ? Math.min(comp.frame.width, comp.frame.height)
+                              : comp.frame.short_edge
+                          ) as 2160 | 1440 | 1080 | 720 | 480;
+                          const validEdge = SHORT_EDGE_PRESETS.includes(shortEdge)
+                            ? shortEdge
+                            : 1080;
+                          const val = e.target.value;
+                          const nextFrame =
+                            val === 'match_first_clip'
+                              ? ({ kind: 'match_first_clip', short_edge: validEdge } as const)
+                              : buildFixedFrame(val as Aspect, validEdge);
+                          void applyBoardOps([
+                            {
+                              op: 'set_export',
+                              export: {
+                                ...board.edl.export,
+                                composite: { ...comp, frame: nextFrame },
+                              },
+                            },
+                          ]);
+                        }}
+                      >
+                        <option value="match_first_clip">{t.aspectMatchFirst}</option>
+                        <option value="16:9">16:9</option>
+                        <option value="9:16">9:16</option>
+                        <option value="1:1">1:1</option>
+                        <option value="4:5">4:5</option>
+                      </select>
+                    </label>
+
+                    <label className="row">
+                      <span>{t.resolutionShortEdge}</span>
+                      <select
+                        value={String(
+                          board.edl.export.composite.frame.kind === 'fixed'
+                            ? Math.min(
+                                board.edl.export.composite.frame.width,
+                                board.edl.export.composite.frame.height,
+                              )
+                            : board.edl.export.composite.frame.short_edge,
+                        )}
+                        onChange={(e) => {
+                          const comp = board.edl.export.composite;
+                          if (!comp) return;
+                          const edge = Number(e.target.value) as 2160 | 1440 | 1080 | 720 | 480;
+                          const nextFrame =
+                            comp.frame.kind === 'fixed'
+                              ? buildFixedFrame(comp.frame.aspect, edge)
+                              : ({ kind: 'match_first_clip', short_edge: edge } as const);
+                          void applyBoardOps([
+                            {
+                              op: 'set_export',
+                              export: {
+                                ...board.edl.export,
+                                composite: { ...comp, frame: nextFrame },
+                              },
+                            },
+                          ]);
+                        }}
+                      >
+                        {SHORT_EDGE_PRESETS.map((edge) => (
+                          <option key={edge} value={String(edge)}>
+                            {edge}p
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="row">
+                      <span>{t.frameRateLabel}</span>
+                      <select
+                        value={
+                          board.edl.export.composite.fps.kind === 'match_first_clip'
+                            ? 'match_first_clip'
+                            : `${board.edl.export.composite.fps.num}/${board.edl.export.composite.fps.den}`
+                        }
+                        onChange={(e) => {
+                          const comp = board.edl.export.composite;
+                          if (!comp) return;
+                          const val = e.target.value;
+                          let nextFps: Fps = { kind: 'match_first_clip' };
+                          if (val !== 'match_first_clip') {
+                            const [numStr, denStr] = val.split('/');
+                            nextFps = {
+                              kind: 'fixed',
+                              num: Number(numStr),
+                              den: Number(denStr),
+                            };
+                          }
+                          void applyBoardOps([
+                            {
+                              op: 'set_export',
+                              export: {
+                                ...board.edl.export,
+                                composite: { ...comp, fps: nextFps },
+                              },
+                            },
+                          ]);
+                        }}
+                      >
+                        <option value="match_first_clip">{t.fpsMatchFirst}</option>
+                        {FPS_PRESETS.map((preset) => (
+                          <option key={preset.label} value={`${preset.num}/${preset.den}`}>
+                            {preset.label} fps
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <label className="row">
+                      <span>{t.fitMode}</span>
+                      <select
+                        value={board.edl.export.composite.fit}
+                        onChange={(event) => {
+                          const fit = event.target.value as Fit;
+                          if (!board.edl.export.composite) return;
+                          void applyBoardOps([
+                            {
+                              op: 'set_export',
+                              export: {
+                                ...board.edl.export,
+                                composite: { ...board.edl.export.composite, fit },
+                              },
+                            },
+                          ]);
+                        }}
+                      >
+                        <option value="blur_pad">Blur Pad</option>
+                        <option value="letterbox">Letterbox</option>
+                        <option value="crop_center">Crop Center</option>
+                      </select>
+                    </label>
+                  </>
+                )}
+
+                {(board.edl.export.mode === 'composite' || board.edl.export.cut === 'precise') && (
+                  <label className="row" title={t.normalizeLoudnessHint}>
+                    <input
+                      type="checkbox"
+                      checked={Boolean(board.edl.export.normalize_loudness)}
+                      onChange={(e) =>
                         void applyBoardOps([
                           {
                             op: 'set_export',
                             export: {
                               ...board.edl.export,
-                              composite: { ...board.edl.export.composite, fit },
+                              normalize_loudness: e.target.checked,
                             },
                           },
-                        ]);
-                      }}
-                    >
-                      <option value="blur_pad">Blur Pad</option>
-                      <option value="letterbox">Letterbox</option>
-                      <option value="crop_center">Crop Center</option>
-                    </select>
+                        ])
+                      }
+                    />
+                    <span>{t.normalizeLoudnessLabel}</span>
                   </label>
                 )}
+
                 <button
                   type="button"
                   disabled={board.edl.sequence.length === 0}
@@ -599,17 +1902,54 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 </button>
               </div>
 
+              {board.edl.export.mode === 'composite' && board.edl.export.composite && (
+                <p className="muted mono">
+                  {t.outputSpecPreview}:{' '}
+                  {describeCompositeOutput(board.edl.export.composite, firstClipSourceEdge)}
+                </p>
+              )}
+
+              {latestBoardJob && (
+                <JobStatusCard
+                  job={latestBoardJob}
+                  progress={jobProgressById[latestBoardJob.job_id] ?? null}
+                  t={t}
+                  onCancel={(jobId) => void invoke('job_cancel', { jobId })}
+                  onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
+                  onRetryFailed={(jobId) =>
+                    void invoke('job_retry_failed', {
+                      idempotencyKey: `retry_${jobId}_${Date.now()}`,
+                      jobId,
+                    }).catch((err: unknown) => setErrorCode(parseErrorCode(err)))
+                  }
+                />
+              )}
+
+              {board.edl.sequence.length > 0 && !selectedClip && (
+                <p className="muted">{t.boardSelectClipHint}</p>
+              )}
+
               <div className="tool-list">
                 {board.edl.sequence.map((clipId, index) => {
                   const clip = board.edl.clips.find((c) => c.clip_id === clipId);
                   if (!clip) return null;
                   const src = board.edl.sources.find((s) => s.source_id === clip.source_id);
+                  const isSelected = selectedClipId === clip.clip_id;
                   return (
-                    <div key={clip.clip_id} className="tool-row">
-                      <strong>#{index + 1}</strong>
-                      <span className="ellipsis">{clip.label || src?.title || clip.clip_id}</span>
-                      <span className="badge">
-                        {formatTime(clip.in_ms)} - {formatTime(clip.out_ms)}
+                    <div
+                      key={clip.clip_id}
+                      className={`clip-row ${isSelected ? 'clip-row-selected' : ''}`}
+                    >
+                      <strong className="mono">#{index + 1}</strong>
+                      <button
+                        type="button"
+                        className="pill-btn ellipsis grow"
+                        onClick={() => void selectClipForEdit(clip.clip_id)}
+                      >
+                        {clip.label || src?.title || clip.clip_id}
+                      </button>
+                      <span className="badge mono">
+                        {formatTime(clip.in_ms)} – {formatTime(clip.out_ms)}
                       </span>
                       <button
                         type="button"
@@ -643,9 +1983,13 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                       </button>
                       <button
                         type="button"
-                        onClick={() =>
-                          void applyBoardOps([{ op: 'remove_clip', clip_id: clip.clip_id }])
-                        }
+                        onClick={() => {
+                          if (selectedClipId === clip.clip_id) {
+                            setSelectedClipId(null);
+                            setClipDraftRange(null);
+                          }
+                          void applyBoardOps([{ op: 'remove_clip', clip_id: clip.clip_id }]);
+                        }}
                       >
                         {t.removeClip}
                       </button>
@@ -774,16 +2118,18 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
             </button>
           </div>
 
-          <label className="row">
-            <input
-              type="checkbox"
-              checked={settings?.detect.address_bar ?? true}
-              onChange={(event) =>
-                void updateSettings({ detect: { address_bar: event.target.checked } })
-              }
-            />
-            <span>{t.addressBarLabel}</span>
-          </label>
+          {bootstrap.os !== 'macos' && (
+            <label className="row">
+              <input
+                type="checkbox"
+                checked={settings?.detect.address_bar ?? true}
+                onChange={(event) =>
+                  void updateSettings({ detect: { address_bar: event.target.checked } })
+                }
+              />
+              <span>{t.addressBarLabel}</span>
+            </label>
+          )}
 
           <label className="row">
             <span>{t.jsRuntimeLabel}</span>
@@ -849,13 +2195,51 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               <label className="row">
                 <span>{t.aiModelLabel}</span>
                 <input
-                  value={aiModelDraft || settings?.ai.model || ''}
+                  value={aiModelDraft}
                   onChange={(event) => setAiModelDraft(event.target.value)}
                   onBlur={() => {
-                    if (!settings || !aiModelDraft.trim()) return;
+                    if (!settings) return;
                     void updateSettings({
-                      ai: { ...settings.ai, model: aiModelDraft.trim() },
+                      ai: { ...settings.ai, model: aiModelDraft.trim() || null },
                     });
+                  }}
+                />
+              </label>
+            </div>
+            <div className="row wrap">
+              {(settings?.ai.provider === 'openai_compatible' ||
+                settings?.ai.provider === 'ollama') && (
+                <label className="row grow">
+                  <span>{t.aiBaseUrlLabel}</span>
+                  <input
+                    className="grow"
+                    value={aiBaseUrlDraft}
+                    onChange={(event) => setAiBaseUrlDraft(event.target.value)}
+                    onBlur={() => {
+                      if (!settings) return;
+                      void updateSettings({
+                        ai: { ...settings.ai, base_url: aiBaseUrlDraft.trim() || null },
+                      });
+                    }}
+                  />
+                </label>
+              )}
+              <label className="row">
+                <span>{t.aiTokenBudgetLabel}</span>
+                <input
+                  type="number"
+                  min={512}
+                  max={128000}
+                  value={aiTokenBudgetDraft}
+                  onChange={(event) => setAiTokenBudgetDraft(event.target.value)}
+                  onBlur={() => {
+                    if (!settings) return;
+                    const parsed = Number(aiTokenBudgetDraft);
+                    if (Number.isInteger(parsed) && parsed >= 512) {
+                      void updateSettings({
+                        ai: { ...settings.ai, token_budget: parsed },
+                      });
+                    }
                   }}
                 />
               </label>
@@ -976,6 +2360,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
             onClick={async () => {
               const reset = await invoke<Settings>('settings_reset');
               setSettings(reset);
+              setOutputDisplay(reset.output_dir ?? defaultOutputDisplay);
               setErrorCode(null);
             }}
           >
@@ -999,57 +2384,59 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 <span className="badge">{report.status}</span>
                 <span>{report.version ?? '-'}</span>
                 <span className="muted">{report.license}</span>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      const action = report.status === 'missing' ? 'install' : 'update';
-                      const plan = await invoke<DoctorPlanPreview>('doctor_plan', {
-                        action,
-                        tool: report.tool,
-                        target: null,
-                      });
-                      setPlanPreview(plan);
-                      setErrorCode(null);
-                    } catch (err: unknown) {
-                      setErrorCode(parseErrorCode(err));
-                    }
-                  }}
-                >
-                  {report.status === 'missing' ? t.doctorInstall : t.doctorUpdate}
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await invoke('doctor_pick_tool', { tool: report.tool });
-                      setErrorCode(null);
-                    } catch (err: unknown) {
-                      setErrorCode(parseErrorCode(err));
-                    }
-                  }}
-                >
-                  {t.doctorPickTool}
-                </button>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await invoke('doctor_reset_tool', { tool: report.tool });
-                      setErrorCode(null);
-                    } catch (err: unknown) {
-                      setErrorCode(parseErrorCode(err));
-                    }
-                  }}
-                >
-                  {t.doctorResetTool}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void invoke('app_open_link', { linkId: report.homepage })}
-                >
-                  {t.doctorHomepage}
-                </button>
+                <div className="row wrap">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const action = report.status === 'missing' ? 'install' : 'update';
+                        const plan = await invoke<DoctorPlanPreview>('doctor_plan', {
+                          action,
+                          tool: report.tool,
+                          target: null,
+                        });
+                        setPlanPreview(plan);
+                        setErrorCode(null);
+                      } catch (err: unknown) {
+                        setErrorCode(parseErrorCode(err));
+                      }
+                    }}
+                  >
+                    {report.status === 'missing' ? t.doctorInstall : t.doctorUpdate}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await invoke('doctor_pick_tool', { tool: report.tool });
+                        setErrorCode(null);
+                      } catch (err: unknown) {
+                        setErrorCode(parseErrorCode(err));
+                      }
+                    }}
+                  >
+                    {t.doctorPickTool}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await invoke('doctor_reset_tool', { tool: report.tool });
+                        setErrorCode(null);
+                      } catch (err: unknown) {
+                        setErrorCode(parseErrorCode(err));
+                      }
+                    }}
+                  >
+                    {t.doctorResetTool}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void invoke('app_open_link', { linkId: report.homepage })}
+                  >
+                    {t.doctorHomepage}
+                  </button>
+                </div>
               </div>
             ))}
           </div>

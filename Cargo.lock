@@ -95,6 +95,7 @@ name = "ask2clip-desktop"
 version = "0.1.0"
 dependencies = [
  "ask2clip-core",
+ "block2",
  "objc2-app-kit",
  "objc2-foundation",
  "serde",

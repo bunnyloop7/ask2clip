@@ -22,7 +22,7 @@ use crate::storage::{StoragePaths, sha256_hex};
 pub use cache::{CachedTool, ToolsCache, ToolsCacheStore};
 pub use discover::{CandidatePath, SearchEnv};
 pub use probe::{
-    HDR_FILTERS, MIN_DENO_VERSION, MIN_NODE_VERSION, ProbeTimeouts, QC_FILTERS,
+    HDR_FILTERS, LOUDNORM_FILTERS, MIN_DENO_VERSION, MIN_NODE_VERSION, ProbeTimeouts, QC_FILTERS,
     REQUIRED_FFMPEG_FILTERS, REQUIRED_YTDLP_FLAGS,
 };
 
@@ -32,6 +32,8 @@ pub struct ToolCapabilities {
     pub version_ok: bool,
     pub has_all_composite_filters: bool,
     pub has_hdr_filters: bool,
+    #[serde(default)]
+    pub has_loudnorm_filters: bool,
     pub missing_qc_filters: Vec<String>,
     pub working_encoders: Vec<String>,
 }
@@ -47,7 +49,7 @@ pub fn probe_spec_hash(tool: ToolId) -> String {
             }
         }
         ToolId::Ffmpeg => {
-            payload.push_str("ffmpeg:v1:256x144:");
+            payload.push_str("ffmpeg:v2:256x144:");
             for name in REQUIRED_FFMPEG_FILTERS {
                 payload.push_str(name);
                 payload.push(',');
@@ -59,6 +61,11 @@ pub fn probe_spec_hash(tool: ToolId) -> String {
             }
             payload.push('|');
             for name in QC_FILTERS {
+                payload.push_str(name);
+                payload.push(',');
+            }
+            payload.push('|');
+            for name in LOUDNORM_FILTERS {
                 payload.push_str(name);
                 payload.push(',');
             }

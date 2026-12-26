@@ -47,6 +47,8 @@ pub const HDR_FILTERS: [&str; 2] = ["zscale", "tonemap"];
 
 pub const QC_FILTERS: [&str; 4] = ["freezedetect", "blackdetect", "astats", "silencedetect"];
 
+pub const LOUDNORM_FILTERS: [&str; 2] = ["loudnorm", "alimiter"];
+
 #[derive(Debug, Clone, Copy)]
 pub struct ProbeTimeouts {
     pub command: Duration,
@@ -275,6 +277,10 @@ fn probe_ffmpeg(program: &Path, workspace_dir: &Path, timeouts: &ProbeTimeouts) 
         .map(|&name| name.to_owned())
         .collect();
 
+    let has_loudnorm_filters = LOUDNORM_FILTERS
+        .iter()
+        .all(|&name| present_filters.contains(name));
+
     let (enc_ok, enc_out) = match run_capture(
         program,
         [OsString::from("-hide_banner"), OsString::from("-encoders")],
@@ -340,6 +346,7 @@ fn probe_ffmpeg(program: &Path, workspace_dir: &Path, timeouts: &ProbeTimeouts) 
             version_ok: true,
             has_all_composite_filters,
             has_hdr_filters,
+            has_loudnorm_filters,
             missing_qc_filters,
             working_encoders,
         },

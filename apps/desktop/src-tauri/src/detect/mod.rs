@@ -50,8 +50,18 @@ pub fn is_windows_private_clipboard(formats: &[(&str, Option<u32>)]) -> bool {
     })
 }
 
+const MACOS_PLAIN_TEXT_TYPES: &[&str] = &[
+    "public.utf8-plain-text",
+    "NSStringPboardType",
+    "public.plain-text",
+];
+
 pub fn is_macos_private_pasteboard(types: &[&str]) -> bool {
     types.iter().any(|ty| MACOS_PRIVATE_TYPES.contains(ty))
+}
+
+pub fn has_macos_plain_text_type(types: &[&str]) -> bool {
+    types.iter().any(|ty| MACOS_PLAIN_TEXT_TYPES.contains(ty))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -59,6 +69,22 @@ enum ClipboardRead {
     Text(String),
     Skipped(DetectSkipped),
     Empty,
+}
+
+fn detected_url_with_hint(normalized: &ask2clip_core::source::NormalizedUrl) -> String {
+    if normalized.platform == ask2clip_core::dto::Platform::Youtube
+        && let Some(ms) = normalized.start_hint_ms
+        && ms >= 1000
+        && !normalized.canonical_url.contains("t=")
+    {
+        let sep = if normalized.canonical_url.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
+        return format!("{}{sep}t={}", normalized.canonical_url, ms / 1000);
+    }
+    normalized.canonical_url.clone()
 }
 
 pub fn detect_source_url(address_bar_enabled: bool) -> DetectResult {
@@ -69,7 +95,7 @@ pub fn detect_source_url(address_bar_enabled: bool) -> DetectResult {
                 && let Ok(normalized) = normalize_url(&text, UrlInputOrigin::Clipboard)
             {
                 return DetectResult {
-                    url: Some(normalized.canonical_url),
+                    url: Some(detected_url_with_hint(&normalized)),
                     via: DetectVia::Clipboard,
                     skipped: None,
                 };
@@ -84,7 +110,7 @@ pub fn detect_source_url(address_bar_enabled: bool) -> DetectResult {
         && let Ok(normalized) = normalize_url(&raw, UrlInputOrigin::AddressBar)
     {
         return DetectResult {
-            url: Some(normalized.canonical_url),
+            url: Some(detected_url_with_hint(&normalized)),
             via: DetectVia::Accessibility,
             skipped: None,
         };
@@ -98,10 +124,111 @@ pub fn detect_source_url(address_bar_enabled: bool) -> DetectResult {
 }
 
 #[cfg(target_os = "macos")]
-fn read_clipboard_once() -> ClipboardRead {
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosPatternCheck {
+    Found,
+    NotFound,
+    Denied,
+    Unavailable,
+}
 
-    let pasteboard = NSPasteboard::generalPasteboard();
+#[cfg(target_os = "macos")]
+fn resolve_probable_web_url_pattern() -> Option<&'static objc2_foundation::NSString> {
+    use std::ffi::{c_char, c_void};
+
+    use objc2_foundation::NSString;
+
+    unsafe extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+
+    const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
+    let sym = unsafe {
+        dlsym(
+            RTLD_DEFAULT,
+            c"NSPasteboardDetectionPatternProbableWebURL".as_ptr(),
+        )
+    };
+    if sym.is_null() {
+        return None;
+    }
+    // SAFETY: AppKit exports NSPasteboardDetectionPatternProbableWebURL as `NSString * const`.
+    let ns_ptr = unsafe { *(sym as *const *const NSString) };
+    if ns_ptr.is_null() {
+        return None;
+    }
+    Some(unsafe { &*ns_ptr })
+}
+
+#[cfg(target_os = "macos")]
+fn detect_macos_probable_web_url(pasteboard: &objc2_app_kit::NSPasteboard) -> MacosPatternCheck {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    use block2::RcBlock;
+    use objc2_app_kit::NSPasteboardAccessBehavior;
+    use objc2_foundation::{NSError, NSSet, NSString};
+
+    let Some(pattern) = resolve_probable_web_url_pattern() else {
+        return MacosPatternCheck::Unavailable;
+    };
+    let patterns = NSSet::setWithObject(pattern);
+    let (tx, rx) = mpsc::channel::<MacosPatternCheck>();
+    let tx_cell = Arc::new(Mutex::new(Some(tx)));
+    let block = RcBlock::new(move |detected: *mut NSSet<NSString>, err: *mut NSError| {
+        let outcome = if !err.is_null() {
+            // SAFETY: AppKit supplies a valid NSError pointer for the duration of the callback.
+            let code = unsafe { (*err).code() };
+            tracing::debug!(
+                error_code = code,
+                "macOS pasteboard pattern detection failed"
+            );
+            MacosPatternCheck::Unavailable
+        } else if detected.is_null() {
+            MacosPatternCheck::NotFound
+        } else {
+            // SAFETY: AppKit supplies a valid NSSet pointer for the duration of the callback.
+            let set = unsafe { &*detected };
+            if set.containsObject(pattern) {
+                MacosPatternCheck::Found
+            } else {
+                MacosPatternCheck::NotFound
+            }
+        };
+        if let Ok(mut guard) = tx_cell.lock()
+            && let Some(sender) = guard.take()
+        {
+            let _ = sender.send(outcome);
+        }
+    });
+    pasteboard.detectPatternsForPatterns_completionHandler(&patterns, &block);
+    match rx.recv_timeout(Duration::from_millis(500)) {
+        Ok(MacosPatternCheck::Unavailable) => {
+            if pasteboard.accessBehavior() == NSPasteboardAccessBehavior::AlwaysDeny {
+                MacosPatternCheck::Denied
+            } else {
+                MacosPatternCheck::Unavailable
+            }
+        }
+        Ok(result) => result,
+        Err(_) => {
+            tracing::debug!("macOS pasteboard pattern detection timed out");
+            MacosPatternCheck::Unavailable
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_clipboard_once() -> ClipboardRead {
+    let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+    read_pasteboard_once(&pasteboard)
+}
+
+#[cfg(target_os = "macos")]
+fn read_pasteboard_once(pasteboard: &objc2_app_kit::NSPasteboard) -> ClipboardRead {
+    use objc2_app_kit::{NSPasteboardAccessBehavior, NSPasteboardTypeString};
+    use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
+
     let before = pasteboard.changeCount();
 
     let types: Vec<String> = pasteboard
@@ -118,6 +245,26 @@ fn read_clipboard_once() -> ClipboardRead {
     if is_macos_private_pasteboard(&type_refs) {
         return ClipboardRead::Skipped(DetectSkipped::Protected);
     }
+    if !has_macos_plain_text_type(&type_refs) {
+        return ClipboardRead::Empty;
+    }
+
+    let is_15_4_or_newer =
+        NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(NSOperatingSystemVersion {
+            majorVersion: 15,
+            minorVersion: 4,
+            patchVersion: 0,
+        });
+    if is_15_4_or_newer {
+        if pasteboard.accessBehavior() == NSPasteboardAccessBehavior::AlwaysDeny {
+            return ClipboardRead::Skipped(DetectSkipped::Denied);
+        }
+        match detect_macos_probable_web_url(pasteboard) {
+            MacosPatternCheck::Found | MacosPatternCheck::Unavailable => {}
+            MacosPatternCheck::NotFound => return ClipboardRead::Empty,
+            MacosPatternCheck::Denied => return ClipboardRead::Skipped(DetectSkipped::Denied),
+        }
+    }
 
     let text = unsafe { pasteboard.stringForType(NSPasteboardTypeString) }.map(|s| s.to_string());
     let after = pasteboard.changeCount();
@@ -127,6 +274,11 @@ fn read_clipboard_once() -> ClipboardRead {
 
     match text {
         Some(value) if value.len() <= MAX_CLIPBOARD_BYTES => ClipboardRead::Text(value),
+        None if is_15_4_or_newer
+            && pasteboard.accessBehavior() == NSPasteboardAccessBehavior::AlwaysDeny =>
+        {
+            ClipboardRead::Skipped(DetectSkipped::Denied)
+        }
         _ => ClipboardRead::Empty,
     }
 }
@@ -296,6 +448,38 @@ mod tests {
     }
 
     #[test]
+    fn youtube_clipboard_detection_preserves_start_timestamp_only() {
+        let norm = normalize_url(
+            "https://youtu.be/dQw4w9WgXcQ?si=tracking123&t=125",
+            UrlInputOrigin::Clipboard,
+        )
+        .unwrap();
+        let detected = detected_url_with_hint(&norm);
+        assert_eq!(
+            detected,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=125"
+        );
+        let roundtrip = normalize_url(&detected, UrlInputOrigin::Manual).unwrap();
+        assert_eq!(roundtrip.canonical_url, norm.canonical_url);
+        assert_eq!(roundtrip.media_id, norm.media_id);
+        assert_eq!(roundtrip.start_hint_ms, Some(125_000));
+
+        let shorts = normalize_url(
+            "https://www.youtube.com/shorts/dQw4w9WgXcQ?t=42",
+            UrlInputOrigin::Clipboard,
+        )
+        .unwrap();
+        let shorts_detected = detected_url_with_hint(&shorts);
+        let shorts_rt = normalize_url(&shorts_detected, UrlInputOrigin::Manual).unwrap();
+        assert_eq!(
+            shorts_rt.canonical_url,
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        );
+        assert_eq!(shorts_rt.media_id.as_deref(), Some("dQw4w9WgXcQ"));
+        assert_eq!(shorts_rt.start_hint_ms, Some(42_000));
+    }
+
+    #[test]
     fn macos_private_pasteboard_types_are_blocked() {
         assert!(is_macos_private_pasteboard(&[
             "public.utf8-plain-text",
@@ -308,5 +492,55 @@ mod tests {
             "org.nspasteboard.AutoGeneratedType"
         ]));
         assert!(!is_macos_private_pasteboard(&["public.utf8-plain-text"]));
+        assert!(has_macos_plain_text_type(&["public.utf8-plain-text"]));
+        assert!(has_macos_plain_text_type(&["NSStringPboardType"]));
+        assert!(!has_macos_plain_text_type(&[
+            "public.png",
+            "public.file-url"
+        ]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_unique_pasteboard_pattern_detection_and_concealed_guard() {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+        use objc2_foundation::{NSArray, NSString};
+
+        let pb = NSPasteboard::pasteboardWithUniqueName();
+        struct ReleaseOnDrop<'a>(&'a NSPasteboard);
+        impl Drop for ReleaseOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.clearContents();
+            }
+        }
+        let _guard = ReleaseOnDrop(&pb);
+
+        let url_str = NSString::from_str("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+        let text_types = NSArray::from_slice(&[unsafe { NSPasteboardTypeString }]);
+        unsafe { pb.declareTypes_owner(&text_types, None) };
+        assert!(pb.setString_forType(&url_str, unsafe { NSPasteboardTypeString }));
+        assert_eq!(detect_macos_probable_web_url(&pb), MacosPatternCheck::Found);
+        assert_eq!(
+            read_pasteboard_once(&pb),
+            ClipboardRead::Text("https://www.youtube.com/watch?v=dQw4w9WgXcQ".into())
+        );
+
+        let plain = NSString::from_str("hello world not a link");
+        unsafe { pb.declareTypes_owner(&text_types, None) };
+        assert!(pb.setString_forType(&plain, unsafe { NSPasteboardTypeString }));
+        assert_eq!(
+            detect_macos_probable_web_url(&pb),
+            MacosPatternCheck::NotFound
+        );
+        assert_eq!(read_pasteboard_once(&pb), ClipboardRead::Empty);
+
+        let concealed = NSString::from_str("org.nspasteboard.ConcealedType");
+        let secret_types = NSArray::from_slice(&[unsafe { NSPasteboardTypeString }, &*concealed]);
+        unsafe { pb.declareTypes_owner(&secret_types, None) };
+        assert!(pb.setString_forType(&url_str, unsafe { NSPasteboardTypeString }));
+        assert_eq!(
+            read_pasteboard_once(&pb),
+            ClipboardRead::Skipped(DetectSkipped::Protected)
+        );
     }
 }

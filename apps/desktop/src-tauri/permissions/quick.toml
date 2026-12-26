@@ -22,6 +22,7 @@ permissions = [
   "allow-request-cancel",
   "allow-fetch-transcripts",
   "allow-transcript-get",
+  "allow-transcript-export-srt",
   "allow-transcript-search-local",
   "allow-ai-get-gate-status",
   "allow-ai-preview-request",

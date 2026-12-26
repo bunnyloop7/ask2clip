@@ -599,6 +599,7 @@ fn empty_edl() -> ClipEdl {
             cut: Cut::Fast,
             quality: Quality::Original,
             composite: None,
+            normalize_loudness: None,
         },
     }
 }

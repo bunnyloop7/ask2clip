@@ -1,9 +1,38 @@
-import type { Chapter, Cue, HeatmapPoint, Platform, SourceInfo } from './generated/contracts';
+import type {
+  Aspect,
+  Chapter,
+  Composite,
+  Cue,
+  Fps,
+  HeatmapPoint,
+  Platform,
+  SourceInfo,
+  StoryboardSprite,
+} from './generated/contracts';
+import { outputSize } from './geometry';
 
 export const MIN_CLIP_MS = 500;
 export const MAX_BOARD_CLIP_MS = 30 * 60 * 1000;
 export const L_PREVIEW_WINDOW_MS = 60_000;
+export const L_PREVIEW_LEAD_IN_MS = 15_000;
 export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
+export const SHORT_EDGE_PRESETS = [2160, 1440, 1080, 720, 480] as const;
+export const ASPECT_RATIOS: Record<Aspect, readonly [number, number]> = {
+  '16:9': [16, 9],
+  '9:16': [9, 16],
+  '1:1': [1, 1],
+  '4:5': [4, 5],
+};
+export const FPS_PRESETS: readonly { label: string; num: number; den: number }[] = [
+  { label: '23.976', num: 24000, den: 1001 },
+  { label: '24', num: 24, den: 1 },
+  { label: '25', num: 25, den: 1 },
+  { label: '29.97', num: 30000, den: 1001 },
+  { label: '30', num: 30, den: 1 },
+  { label: '50', num: 50, den: 1 },
+  { label: '59.94', num: 60000, den: 1001 },
+  { label: '60', num: 60, den: 1 },
+];
 
 export interface PreviewWindow {
   in_ms: number;
@@ -226,6 +255,7 @@ export function previewWindowForTarget(
   targetMs: number,
   durationMs: number,
   windowMs: number = L_PREVIEW_WINDOW_MS,
+  leadInMs: number = L_PREVIEW_LEAD_IN_MS,
 ): PreviewWindow | null {
   if (!Number.isFinite(targetMs) || !Number.isFinite(durationMs) || durationMs <= 0) {
     return null;
@@ -233,8 +263,9 @@ export function previewWindowForTarget(
   const total = Math.floor(durationMs);
   const clamped = Math.max(0, Math.min(total, Math.floor(targetMs)));
   const span = Math.max(1, Math.min(total, Math.floor(windowMs)));
+  const lead = Math.max(0, Math.min(span, Math.floor(leadInMs)));
   const maxStart = Math.max(0, total - span);
-  const inMs = Math.min(clamped, maxStart);
+  const inMs = Math.max(0, Math.min(clamped - lead, maxStart));
   const outMs = Math.min(total, inMs + span);
   if (outMs <= inMs) return null;
   return { in_ms: inMs, out_ms: outMs };
@@ -251,4 +282,158 @@ export function isTargetInPreviewWindow(
     return targetMs <= window.out_ms;
   }
   return targetMs < window.out_ms;
+}
+
+export function findActiveCueIndex(cues: readonly Cue[], currentMs: number): number {
+  if (cues.length === 0 || !Number.isFinite(currentMs)) return -1;
+  let lo = 0;
+  let hi = cues.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const cue = cues[mid];
+    if (!cue) break;
+    if (currentMs < cue.start_ms) {
+      hi = mid - 1;
+    } else if (currentMs >= cue.end_ms) {
+      lo = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return -1;
+}
+
+export function snapRangeToCues(
+  cues: readonly Cue[],
+  inMs: number,
+  outMs: number,
+  durationMs: number,
+  maxClipMs?: number | null,
+  maxSnapDistanceMs = 5_000,
+): ClampedRange | null {
+  if (cues.length === 0 || !Number.isFinite(inMs) || !Number.isFinite(outMs)) {
+    return clampClipRange(inMs, outMs, durationMs, maxClipMs);
+  }
+  let snappedIn = inMs;
+  let bestInDist = maxSnapDistanceMs + 1;
+  for (const cue of cues) {
+    if (cue.start_ms <= inMs && inMs < cue.end_ms) {
+      snappedIn = cue.start_ms;
+      bestInDist = 0;
+      break;
+    }
+    const dist = Math.abs(cue.start_ms - inMs);
+    if (dist < bestInDist) {
+      bestInDist = dist;
+      snappedIn = cue.start_ms;
+    }
+  }
+
+  let snappedOut = outMs;
+  let bestOutDist = maxSnapDistanceMs + 1;
+  for (const cue of cues) {
+    if (cue.start_ms < outMs && outMs <= cue.end_ms) {
+      snappedOut = cue.end_ms;
+      bestOutDist = 0;
+      break;
+    }
+    const dist = Math.abs(cue.end_ms - outMs);
+    if (dist < bestOutDist) {
+      bestOutDist = dist;
+      snappedOut = cue.end_ms;
+    }
+  }
+
+  if (snappedOut <= snappedIn + MIN_CLIP_MS) {
+    return clampClipRange(inMs, outMs, durationMs, maxClipMs);
+  }
+  return clampClipRange(snappedIn, snappedOut, durationMs, maxClipMs);
+}
+
+export function nudgeRangeEdge(
+  inMs: number,
+  outMs: number,
+  edge: 'in' | 'out',
+  deltaMs: number,
+  durationMs: number,
+  maxClipMs?: number | null,
+): { inMs: number; outMs: number } {
+  const total = Math.max(MIN_CLIP_MS, Math.floor(durationMs));
+  const maxLen =
+    maxClipMs !== undefined && maxClipMs !== null && Number.isFinite(maxClipMs)
+      ? Math.max(MIN_CLIP_MS, Math.floor(maxClipMs))
+      : total;
+  if (edge === 'in') {
+    const minIn = Math.max(0, outMs - maxLen);
+    const maxIn = Math.max(0, outMs - MIN_CLIP_MS);
+    const nextIn = Math.max(minIn, Math.min(maxIn, Math.round(inMs + deltaMs)));
+    return { inMs: nextIn, outMs };
+  }
+  const minOut = Math.min(total, inMs + MIN_CLIP_MS);
+  const maxOut = Math.min(total, inMs + maxLen);
+  const nextOut = Math.max(minOut, Math.min(maxOut, Math.round(outMs + deltaMs)));
+  return { inMs, outMs: nextOut };
+}
+
+export interface StoryboardTileMatch {
+  sprite: StoryboardSprite;
+  col: number;
+  row: number;
+  tileIndex: number;
+}
+
+export function storyboardTileAt(
+  sprites: readonly StoryboardSprite[],
+  targetMs: number,
+): StoryboardTileMatch | null {
+  if (sprites.length === 0 || !Number.isFinite(targetMs) || targetMs < 0) return null;
+  const clamped = Math.floor(targetMs);
+  let chosen = sprites[0];
+  for (const sprite of sprites) {
+    const endMs = sprite.start_ms + sprite.interval_ms * sprite.count;
+    if (clamped >= sprite.start_ms && clamped < endMs) {
+      chosen = sprite;
+      break;
+    }
+    if (clamped >= sprite.start_ms) {
+      chosen = sprite;
+    }
+  }
+  if (!chosen || chosen.cols <= 0 || chosen.rows <= 0 || chosen.interval_ms <= 0) return null;
+  const maxIdx = Math.max(0, Math.min(chosen.count, chosen.cols * chosen.rows) - 1);
+  const rawIdx = Math.floor(Math.max(0, clamped - chosen.start_ms) / chosen.interval_ms);
+  const tileIndex = Math.max(0, Math.min(maxIdx, rawIdx));
+  return {
+    sprite: chosen,
+    col: tileIndex % chosen.cols,
+    row: Math.floor(tileIndex / chosen.cols),
+    tileIndex,
+  };
+}
+
+export function buildFixedFrame(
+  aspect: Aspect,
+  shortEdge: 2160 | 1440 | 1080 | 720 | 480,
+): { kind: 'fixed'; aspect: Aspect; width: number; height: number } {
+  const dims = outputSize(ASPECT_RATIOS[aspect], shortEdge) ?? [1080, 1920];
+  return { kind: 'fixed', aspect, width: dims[0], height: dims[1] };
+}
+
+export function formatFpsLabel(fps: Fps): string {
+  if (fps.kind === 'match_first_clip') return 'auto';
+  const match = FPS_PRESETS.find((p) => p.num === fps.num && p.den === fps.den);
+  return match ? `${match.label}fps` : `${(fps.num / Math.max(1, fps.den)).toFixed(2)}fps`;
+}
+
+export function describeCompositeOutput(
+  composite: Composite,
+  firstSourceShortEdge?: number | null,
+): string {
+  const frameText =
+    composite.frame.kind === 'fixed'
+      ? `${composite.frame.width}×${composite.frame.height} (${composite.frame.aspect})`
+      : firstSourceShortEdge
+        ? `Match first (${composite.frame.short_edge}p, src ${firstSourceShortEdge}p)`
+        : `Match first (${composite.frame.short_edge}p)`;
+  return `${frameText} · ${formatFpsLabel(composite.fps)} · ${composite.fit}`;
 }

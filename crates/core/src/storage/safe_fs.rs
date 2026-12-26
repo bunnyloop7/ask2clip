@@ -1,4 +1,6 @@
-use std::fs::{self, File, Metadata, OpenOptions};
+#[cfg(not(target_os = "macos"))]
+use std::fs::OpenOptions;
+use std::fs::{self, File, Metadata};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -92,58 +94,186 @@ pub fn open_file_rw_no_follow(path: &Path) -> io::Result<File> {
 }
 
 fn open_existing_no_follow(path: &Path, write: bool) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(write);
     #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        const O_NOFOLLOW: i32 = 0x0000_0100;
-        options.custom_flags(O_NOFOLLOW);
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if is_symlink_or_reparse(path)? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "refusing symbolic link",
-            ));
+    let file = macos_open_no_follow(path, write)?;
+    #[cfg(not(target_os = "macos"))]
+    let file = {
+        let mut options = OpenOptions::new();
+        options.read(true).write(write);
+        #[cfg(unix)]
+        {
+            if is_symlink_or_reparse(path)? {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "refusing symbolic link",
+                ));
+            }
         }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::{
-            FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
-        };
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_OPEN_NO_RECALL.0);
-    }
-    let file = options.open(path)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+            };
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_OPEN_NO_RECALL.0);
+        }
+        options.open(path)?
+    };
     verify_open_regular_file(&file)?;
     Ok(file)
 }
 
 pub fn create_new_file_no_follow(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
     #[cfg(target_os = "macos")]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        const O_NOFOLLOW: i32 = 0x0000_0100;
-        options.custom_flags(O_NOFOLLOW).mode(0o600);
+        macos_create_new_no_follow(path)
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        }
+        options.open(path)
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
-    }
-    options.open(path)
 }
+
+#[cfg(target_os = "macos")]
+mod macos_openat {
+    use std::ffi::{CString, OsString, c_char, c_int, c_uint};
+    use std::fs::{self, File};
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path};
+
+    const O_RDONLY: c_int = 0x0000;
+    const O_WRONLY: c_int = 0x0001;
+    const O_RDWR: c_int = 0x0002;
+    const O_CREAT: c_int = 0x0200;
+    const O_EXCL: c_int = 0x0800;
+    const O_NOFOLLOW: c_int = 0x0100;
+    const O_DIRECTORY: c_int = 0x0010_0000;
+    const O_CLOEXEC: c_int = 0x0100_0000;
+
+    unsafe extern "C" {
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn openat(dirfd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
+    }
+
+    fn is_system_root_alias(name: &str) -> bool {
+        if !matches!(name, "var" | "tmp" | "etc") {
+            return false;
+        }
+        let Ok(target) = fs::read_link(Path::new("/").join(name)) else {
+            return false;
+        };
+        target == Path::new("private").join(name) || target == Path::new("/private").join(name)
+    }
+
+    fn open_parent_no_follow(path: &Path) -> io::Result<(OwnedFd, CString)> {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(path)
+        };
+        let mut parts: Vec<OsString> = Vec::new();
+        let mut saw_root = false;
+        for comp in abs.components() {
+            match comp {
+                Component::RootDir => saw_root = true,
+                Component::CurDir => {}
+                Component::ParentDir => parts.push(OsString::from("..")),
+                Component::Normal(name) => parts.push(name.to_os_string()),
+                Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "unsupported path prefix",
+                    ));
+                }
+            }
+        }
+        if !saw_root || parts.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path must name a file",
+            ));
+        }
+
+        if let Some(first) = parts.first().and_then(|s| s.to_str())
+            && is_system_root_alias(first)
+        {
+            parts.insert(0, OsString::from("private"));
+        }
+
+        let leaf_os = parts.pop().unwrap();
+        if leaf_os == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target path cannot end with parent directory",
+            ));
+        }
+        let leaf = CString::new(leaf_os.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interior nul byte"))?;
+
+        let root_fd = unsafe { open(c"/".as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+        if root_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut dirfd = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+        for part in parts {
+            let name = CString::new(part.as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interior nul byte"))?;
+            let next_fd = unsafe {
+                openat(
+                    dirfd.as_raw_fd(),
+                    name.as_ptr(),
+                    O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+                )
+            };
+            if next_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            dirfd = unsafe { OwnedFd::from_raw_fd(next_fd) };
+        }
+
+        Ok((dirfd, leaf))
+    }
+
+    pub(super) fn macos_open_no_follow(path: &Path, write: bool) -> io::Result<File> {
+        let (parent_fd, leaf) = open_parent_no_follow(path)?;
+        let flags = (if write { O_RDWR } else { O_RDONLY }) | O_NOFOLLOW | O_CLOEXEC;
+        let fd = unsafe { openat(parent_fd.as_raw_fd(), leaf.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    pub(super) fn macos_create_new_no_follow(path: &Path) -> io::Result<File> {
+        let (parent_fd, leaf) = open_parent_no_follow(path)?;
+        let flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
+        let mode: c_uint = 0o600;
+        let fd = unsafe { openat(parent_fd.as_raw_fd(), leaf.as_ptr(), flags, mode) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+}
+
+#[cfg(target_os = "macos")]
+use macos_openat::{macos_create_new_no_follow, macos_open_no_follow};
 
 fn verify_open_regular_file(file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
@@ -343,4 +473,46 @@ pub fn is_inside_or_same(path: &Path, dir: &Path) -> bool {
     let path = normalize_for_compare(path);
     let dir = normalize_for_compare(dir);
     path == dir || path.starts_with(&dir)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::io::Write;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    #[test]
+    fn macos_openat_rejects_leaf_and_ancestor_symlinks_and_enforces_mode() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("ask2clip-safefs-{nanos}"));
+        let real_dir = root.join("real");
+        let link_dir = root.join("link_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &link_dir).unwrap();
+
+        let target = real_dir.join("data.txt");
+        let mut created = create_new_file_no_follow(&target).unwrap();
+        created.write_all(b"hello").unwrap();
+        drop(created);
+
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        assert!(open_file_no_follow(&target).is_ok());
+        assert!(open_file_no_follow(&real_dir.join("..").join("real").join("data.txt")).is_ok());
+        assert!(open_file_no_follow(&link_dir.join("data.txt")).is_err());
+        assert!(open_file_no_follow(&link_dir.join("..").join("real").join("data.txt")).is_err());
+        assert!(create_new_file_no_follow(&link_dir.join("new.txt")).is_err());
+
+        let leaf_link = real_dir.join("leaf.txt");
+        symlink(&target, &leaf_link).unwrap();
+        assert!(open_file_no_follow(&leaf_link).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

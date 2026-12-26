@@ -162,7 +162,7 @@ export type ExportSettings = { mode: ExportMode, cut: Cut, quality: Quality,
 /**
  * Kept but unused while `mode` is `individual`.
  */
-composite: Composite | null, };
+composite: Composite | null, normalize_loudness?: boolean, };
 
 export type ExportMode = "individual" | "composite";
 

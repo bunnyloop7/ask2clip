@@ -191,10 +191,25 @@ pub fn fast_cut(source: &Path, from_us: u64, length_us: u64, output: &Path) -> A
 }
 
 pub fn precise_cut(source: &Source, cut: &PreciseCut, encoder: Encoder, output: &Path) -> Args {
+    precise_cut_with_audio(source, cut, encoder, None, output)
+}
+
+pub fn precise_cut_with_audio(
+    source: &Source,
+    cut: &PreciseCut,
+    encoder: Encoder,
+    audio_norm_filter: Option<&str>,
+    output: &Path,
+) -> Args {
     let length = seconds(cut.length_us);
-    let mut audio = format!(
-        "aresample=async=1:first_pts=0,apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}"
-    );
+    let mut audio = match audio_norm_filter {
+        Some(norm) => format!(
+            "aresample=async=1:first_pts=0,{norm},aresample=48000,apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}"
+        ),
+        None => format!(
+            "aresample=async=1:first_pts=0,apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}"
+        ),
+    };
     let mut video = format!(
         "{}scale={},pad=ceil(iw/2)*2:ceil(ih/2)*2,format=yuv420p,{BT709_TAGS}",
         source.color.first(),
@@ -252,6 +267,18 @@ pub fn composite_clip(
     encoder: Encoder,
     output: &Path,
 ) -> Option<Args> {
+    composite_clip_with_audio(source, cut, length, canvas, encoder, None, output)
+}
+
+pub fn composite_clip_with_audio(
+    source: &Source,
+    cut: &PreciseCut,
+    length: ClipLength,
+    canvas: &Canvas,
+    encoder: Encoder,
+    audio_norm_filter: Option<&str>,
+    output: &Path,
+) -> Option<Args> {
     let ClipLength { frames, samples } = length;
     let (skip_video, skip_audio) = match cut.held {
         None => Default::default(),
@@ -271,11 +298,18 @@ pub fn composite_clip(
     );
     let mut args = seek(source.file, cut);
     let audio = if source.has_audio {
-        format!(
-            "[0:a:0]{skip_audio}aresample=48000:async=1:first_pts=0,\
-             aformat=sample_fmts=s16:channel_layouts=stereo,\
-             apad=whole_len={samples},atrim=end_sample={samples}"
-        )
+        match audio_norm_filter {
+            Some(norm) => format!(
+                "[0:a:0]{skip_audio}aresample=48000:async=1:first_pts=0,{norm},aresample=48000,\
+                 aformat=sample_fmts=s16:channel_layouts=stereo,\
+                 apad=whole_len={samples},atrim=end_sample={samples}"
+            ),
+            None => format!(
+                "[0:a:0]{skip_audio}aresample=48000:async=1:first_pts=0,\
+                 aformat=sample_fmts=s16:channel_layouts=stereo,\
+                 apad=whole_len={samples},atrim=end_sample={samples}"
+            ),
+        }
     } else {
         let silence = "anullsrc=channel_layout=stereo:sample_rate=48000";
         args = args.with(["-f", "lavfi", "-i", silence]);

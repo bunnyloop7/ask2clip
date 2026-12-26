@@ -34,9 +34,49 @@ pub fn handle_media_request(
     }
 
     let token = request.uri().path().trim_start_matches('/');
-    let Some(entry) = store.lookup(token) else {
+    let Some(entry) = store.lookup(token).cloned() else {
         return empty_response(403);
     };
+
+    serve_resolved_media_entry(&entry, request)
+}
+
+pub fn validate_and_lookup_media(
+    store: &MediaTokenStore,
+    request: &Request<Vec<u8>>,
+) -> Result<ask2clip_core::preview::MediaEntry, Response<Vec<u8>>> {
+    let method = request.method().as_str();
+    let host = request.uri().host().or_else(|| {
+        request
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+    });
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok());
+
+    if let Err(status) = validate_media_request(method, host, origin, ALLOWED_ORIGINS) {
+        return Err(empty_response(status));
+    }
+
+    let token = request.uri().path().trim_start_matches('/');
+    store
+        .lookup(token)
+        .cloned()
+        .ok_or_else(|| empty_response(403))
+}
+
+pub fn serve_resolved_media_entry(
+    entry: &ask2clip_core::preview::MediaEntry,
+    request: &Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
+    let method = request.method().as_str();
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok());
 
     let Ok(mut file) = open_file_no_follow(&entry.path) else {
         return empty_response(404);

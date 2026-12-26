@@ -245,4 +245,33 @@ mod tests {
         assert!(!copied.exists());
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cookie_install_rejects_ancestor_symlink_directory() {
+        use std::os::unix::fs::symlink;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("ask2clip-cookies-sym-{nanos}"));
+        let real_dir = root.join("real");
+        let link_dir = root.join("linked");
+        fs::create_dir_all(&real_dir).unwrap();
+        symlink(&real_dir, &link_dir).unwrap();
+        let real_cookie = real_dir.join("cookies.txt");
+        fs::write(
+            &real_cookie,
+            "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1800000000\tSID\tval\n",
+        )
+        .unwrap();
+
+        let paths = StoragePaths::under_root(&root);
+        let err =
+            install_isolated_cookie_file(&paths, Platform::Youtube, &link_dir.join("cookies.txt"))
+                .unwrap_err();
+        assert_eq!(err.code, ErrorCode::CookieFileInvalid);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
