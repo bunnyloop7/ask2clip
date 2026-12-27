@@ -239,6 +239,10 @@ export const en = {
   noticesFilterPlaceholder: 'Filter packages or licenses…',
   duplicateClip: 'Duplicate',
   dragClipHandle: 'Drag to reorder',
+  previewOriginalFrame: 'Original',
+  previewCompositeFrame: 'Composite frame',
+  safeZoneToggle: 'Safe zone',
+  aspectMatchShort: 'Auto',
 } as const;
 
 export type MessageKey = keyof typeof en;

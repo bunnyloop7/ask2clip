@@ -191,6 +191,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [clipEndText, setClipEndText] = useState('');
   const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ clipId: string; after: boolean } | null>(null);
+  const [compositeFramePreview, setCompositeFramePreview] = useState(true);
+  const [showSafeZone, setShowSafeZone] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const selectedSourceRef = useRef<SourceInfo | null>(null);
@@ -1050,6 +1052,20 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     candidates.find((c) => c.source_key === sourceKey)?.thumb_token ??
     null;
 
+  const compositeSettings =
+    board?.edl.export.mode === 'composite' ? (board.edl.export.composite ?? null) : null;
+  const isCompositePreviewActive = compositeSettings !== null && compositeFramePreview;
+  const compositeAspectCss = useMemo(() => {
+    if (!compositeSettings) return '16 / 9';
+    if (compositeSettings.frame.kind === 'fixed') {
+      return `${compositeSettings.frame.width} / ${compositeSettings.frame.height}`;
+    }
+    return '16 / 9';
+  }, [compositeSettings]);
+  const isPortraitComposite =
+    compositeSettings?.frame.kind === 'fixed' &&
+    (compositeSettings.frame.aspect === '9:16' || compositeSettings.frame.aspect === '4:5');
+
   const hasRemainingCoverage = Boolean(aiResult?.coverage?.some((cov) => cov.cumulative_pct < 99));
   const filteredNotices = useMemo(() => {
     const q = noticesFilter.trim().toLowerCase();
@@ -1406,63 +1422,125 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
                 {previewLoading && <p className="muted">{t.previewLoading}</p>}
 
-                <video
-                  ref={videoRef}
-                  className="player"
-                  controls
-                  src={previewToken ? mediaUrlForToken(bootstrap.os, previewToken) : undefined}
-                  poster={
-                    selectedSource.thumb_token
-                      ? mediaUrlForToken(bootstrap.os, selectedSource.thumb_token)
-                      : undefined
-                  }
-                  onPlay={() => setPlaying(true)}
-                  onPause={() => setPlaying(false)}
-                  onLoadedMetadata={(event) => {
-                    const target = pendingSeekMsRef.current;
-                    if (target === null) return;
-                    if (
-                      selectedSource.preview_tier !== 'L' ||
-                      isTargetInPreviewWindow(target, previewWindow, selectedSource.duration_ms)
-                    ) {
-                      event.currentTarget.currentTime = Math.max(
-                        0,
-                        (target - mediaOriginMs) / 1000,
-                      );
-                      pendingSeekMsRef.current = null;
+                {compositeSettings && (
+                  <div className="header-row wrap">
+                    <fieldset className="segmented" aria-label={t.previewCompositeFrame}>
+                      <button
+                        type="button"
+                        className={`segmented-btn ${!compositeFramePreview ? 'segmented-active' : ''}`}
+                        onClick={() => setCompositeFramePreview(false)}
+                      >
+                        {t.previewOriginalFrame}
+                      </button>
+                      <button
+                        type="button"
+                        className={`segmented-btn ${compositeFramePreview ? 'segmented-active' : ''}`}
+                        onClick={() => setCompositeFramePreview(true)}
+                      >
+                        {t.previewCompositeFrame}
+                      </button>
+                    </fieldset>
+                    {isCompositePreviewActive && isPortraitComposite && (
+                      <button
+                        type="button"
+                        className={`pill-btn ${showSafeZone ? 'pill-active' : ''}`}
+                        onClick={() => setShowSafeZone((prev) => !prev)}
+                      >
+                        {t.safeZoneToggle}
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <div className={isCompositePreviewActive ? 'composite-stage' : undefined}>
+                  <div
+                    className={isCompositePreviewActive ? 'composite-frame' : undefined}
+                    style={
+                      isCompositePreviewActive ? { aspectRatio: compositeAspectCss } : undefined
                     }
-                  }}
-                  onError={() => {
-                    if (selectedSource && previewToken && previewPath !== 'proxy') {
-                      pendingSeekMsRef.current ??= currentMs;
-                      void requestPreview(
-                        selectedSource,
-                        selectedSource.preview_tier === 'L'
-                          ? (previewWindow ??
-                              previewWindowForTarget(mediaOriginMs, selectedSource.duration_ms))
-                          : null,
-                        true,
-                      );
-                    }
-                  }}
-                  onTimeUpdate={(event) => {
-                    if (pendingSeekMsRef.current !== null || isScrubbingRef.current) return;
-                    const ms = mediaOriginMs + Math.round(event.currentTarget.currentTime * 1000);
-                    setCurrentMs(ms);
-                    if (abLoop && activeClipRange) {
-                      const target = loopPositionMs(
-                        ms,
-                        activeClipRange.inMs,
-                        activeClipRange.outMs,
-                      );
-                      if (target !== null) {
-                        seekTo(target);
+                  >
+                    {isCompositePreviewActive &&
+                      compositeSettings?.fit === 'blur_pad' &&
+                      selectedSource.thumb_token && (
+                        <div
+                          className="composite-blur-bg"
+                          aria-hidden="true"
+                          style={{
+                            backgroundImage: `url(${mediaUrlForToken(bootstrap.os, selectedSource.thumb_token)})`,
+                          }}
+                        />
+                      )}
+                    <video
+                      ref={videoRef}
+                      className={
+                        isCompositePreviewActive
+                          ? `player-framed ${compositeSettings?.fit === 'crop_center' ? 'player-fit-cover' : 'player-fit-contain'}`
+                          : 'player'
                       }
-                    }
-                  }}
-                >
-                  <track kind="captions" />
-                </video>
+                      controls
+                      src={previewToken ? mediaUrlForToken(bootstrap.os, previewToken) : undefined}
+                      poster={
+                        selectedSource.thumb_token
+                          ? mediaUrlForToken(bootstrap.os, selectedSource.thumb_token)
+                          : undefined
+                      }
+                      onPlay={() => setPlaying(true)}
+                      onPause={() => setPlaying(false)}
+                      onLoadedMetadata={(event) => {
+                        const target = pendingSeekMsRef.current;
+                        if (target === null) return;
+                        if (
+                          selectedSource.preview_tier !== 'L' ||
+                          isTargetInPreviewWindow(target, previewWindow, selectedSource.duration_ms)
+                        ) {
+                          event.currentTarget.currentTime = Math.max(
+                            0,
+                            (target - mediaOriginMs) / 1000,
+                          );
+                          pendingSeekMsRef.current = null;
+                        }
+                      }}
+                      onError={() => {
+                        if (selectedSource && previewToken && previewPath !== 'proxy') {
+                          pendingSeekMsRef.current ??= currentMs;
+                          void requestPreview(
+                            selectedSource,
+                            selectedSource.preview_tier === 'L'
+                              ? (previewWindow ??
+                                  previewWindowForTarget(mediaOriginMs, selectedSource.duration_ms))
+                              : null,
+                            true,
+                          );
+                        }
+                      }}
+                      onTimeUpdate={(event) => {
+                        if (pendingSeekMsRef.current !== null || isScrubbingRef.current) return;
+                        const ms =
+                          mediaOriginMs + Math.round(event.currentTarget.currentTime * 1000);
+                        setCurrentMs(ms);
+                        if (abLoop && activeClipRange) {
+                          const target = loopPositionMs(
+                            ms,
+                            activeClipRange.inMs,
+                            activeClipRange.outMs,
+                          );
+                          if (target !== null) {
+                            seekTo(target);
+                          }
+                        }
+                      }}
+                    >
+                      <track kind="captions" />
+                    </video>
+                    {isCompositePreviewActive && isPortraitComposite && showSafeZone && (
+                      <div className="safe-zone-overlay" aria-hidden="true">
+                        <div className="safe-zone-top" />
+                        <div className="safe-zone-bottom" />
+                        <div className="safe-zone-right" />
+                      </div>
+                    )}
+                  </div>
+                </div>
 
                 <TrimTimeline
                   key={selectedSource.source_key}
@@ -2190,6 +2268,101 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   </fieldset>
                 </div>
 
+                {board.edl.export.mode === 'composite' && board.edl.export.composite && (
+                  <div className="tool-list">
+                    <div className="field-stack">
+                      <span className="field-label">{t.aspectRatio}</span>
+                      <fieldset className="segmented wrap" aria-label={t.aspectRatio}>
+                        {(
+                          [
+                            ['match_first_clip', t.aspectMatchShort],
+                            ['16:9', '16:9'],
+                            ['9:16', '9:16'],
+                            ['1:1', '1:1'],
+                            ['4:5', '4:5'],
+                          ] as const
+                        ).map(([val, label]) => {
+                          const comp = board.edl.export.composite;
+                          if (!comp) return null;
+                          const currentVal =
+                            comp.frame.kind === 'fixed' ? comp.frame.aspect : 'match_first_clip';
+                          return (
+                            <button
+                              key={val}
+                              type="button"
+                              className={`segmented-btn ${currentVal === val ? 'segmented-active' : ''}`}
+                              onClick={() => {
+                                const shortEdge = (
+                                  comp.frame.kind === 'fixed'
+                                    ? Math.min(comp.frame.width, comp.frame.height)
+                                    : comp.frame.short_edge
+                                ) as 2160 | 1440 | 1080 | 720 | 480;
+                                const validEdge = SHORT_EDGE_PRESETS.includes(shortEdge)
+                                  ? shortEdge
+                                  : 1080;
+                                const nextFrame =
+                                  val === 'match_first_clip'
+                                    ? ({
+                                        kind: 'match_first_clip',
+                                        short_edge: validEdge,
+                                      } as const)
+                                    : buildFixedFrame(val as Aspect, validEdge);
+                                void applyBoardOps([
+                                  {
+                                    op: 'set_export',
+                                    export: {
+                                      ...board.edl.export,
+                                      composite: { ...comp, frame: nextFrame },
+                                    },
+                                  },
+                                ]);
+                              }}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </fieldset>
+                    </div>
+
+                    <div className="field-stack">
+                      <span className="field-label">{t.fitMode}</span>
+                      <fieldset className="segmented wrap" aria-label={t.fitMode}>
+                        {(
+                          [
+                            ['blur_pad', t.fitBlurPad],
+                            ['letterbox', t.fitLetterbox],
+                            ['crop_center', t.fitCropCenter],
+                          ] as const
+                        ).map(([fitVal, label]) => {
+                          const comp = board.edl.export.composite;
+                          if (!comp) return null;
+                          return (
+                            <button
+                              key={fitVal}
+                              type="button"
+                              className={`segmented-btn ${comp.fit === fitVal ? 'segmented-active' : ''}`}
+                              onClick={() =>
+                                void applyBoardOps([
+                                  {
+                                    op: 'set_export',
+                                    export: {
+                                      ...board.edl.export,
+                                      composite: { ...comp, fit: fitVal as Fit },
+                                    },
+                                  },
+                                ])
+                              }
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </fieldset>
+                    </div>
+                  </div>
+                )}
+
                 <div className="inspector-grid">
                   {board.edl.export.mode === 'individual' && (
                     <label className="field-stack">
@@ -2241,49 +2414,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
                   {board.edl.export.mode === 'composite' && board.edl.export.composite && (
                     <>
-                      <label className="field-stack">
-                        <span className="field-label">{t.aspectRatio}</span>
-                        <select
-                          value={
-                            board.edl.export.composite.frame.kind === 'fixed'
-                              ? board.edl.export.composite.frame.aspect
-                              : 'match_first_clip'
-                          }
-                          onChange={(e) => {
-                            const comp = board.edl.export.composite;
-                            if (!comp) return;
-                            const shortEdge = (
-                              comp.frame.kind === 'fixed'
-                                ? Math.min(comp.frame.width, comp.frame.height)
-                                : comp.frame.short_edge
-                            ) as 2160 | 1440 | 1080 | 720 | 480;
-                            const validEdge = SHORT_EDGE_PRESETS.includes(shortEdge)
-                              ? shortEdge
-                              : 1080;
-                            const val = e.target.value;
-                            const nextFrame =
-                              val === 'match_first_clip'
-                                ? ({ kind: 'match_first_clip', short_edge: validEdge } as const)
-                                : buildFixedFrame(val as Aspect, validEdge);
-                            void applyBoardOps([
-                              {
-                                op: 'set_export',
-                                export: {
-                                  ...board.edl.export,
-                                  composite: { ...comp, frame: nextFrame },
-                                },
-                              },
-                            ]);
-                          }}
-                        >
-                          <option value="match_first_clip">{t.aspectMatchFirst}</option>
-                          <option value="16:9">16:9</option>
-                          <option value="9:16">9:16</option>
-                          <option value="1:1">1:1</option>
-                          <option value="4:5">4:5</option>
-                        </select>
-                      </label>
-
                       <label className="field-stack">
                         <span className="field-label">{t.resolutionShortEdge}</span>
                         <select
@@ -2360,30 +2490,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                               {preset.label} fps
                             </option>
                           ))}
-                        </select>
-                      </label>
-
-                      <label className="field-stack">
-                        <span className="field-label">{t.fitMode}</span>
-                        <select
-                          value={board.edl.export.composite.fit}
-                          onChange={(event) => {
-                            const fit = event.target.value as Fit;
-                            if (!board.edl.export.composite) return;
-                            void applyBoardOps([
-                              {
-                                op: 'set_export',
-                                export: {
-                                  ...board.edl.export,
-                                  composite: { ...board.edl.export.composite, fit },
-                                },
-                              },
-                            ]);
-                          }}
-                        >
-                          <option value="blur_pad">{t.fitBlurPad}</option>
-                          <option value="letterbox">{t.fitLetterbox}</option>
-                          <option value="crop_center">{t.fitCropCenter}</option>
                         </select>
                       </label>
                     </>

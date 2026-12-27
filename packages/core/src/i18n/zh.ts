@@ -240,4 +240,8 @@ export const zh: MessageCatalog = {
   noticesFilterPlaceholder: '筛选包名或协议…',
   duplicateClip: '复制',
   dragClipHandle: '拖动排序',
+  previewOriginalFrame: '原始画面',
+  previewCompositeFrame: '合成预览',
+  safeZoneToggle: '安全区域',
+  aspectMatchShort: '自动',
 };

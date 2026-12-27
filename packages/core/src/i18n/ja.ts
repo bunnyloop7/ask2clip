@@ -241,4 +241,8 @@ export const ja: MessageCatalog = {
   noticesFilterPlaceholder: 'パッケージやライセンスを検索…',
   duplicateClip: '複製',
   dragClipHandle: 'ドラッグで並び替え',
+  previewOriginalFrame: 'オリジナル',
+  previewCompositeFrame: '結合プレビュー',
+  safeZoneToggle: 'セーフゾーン',
+  aspectMatchShort: '自動',
 };

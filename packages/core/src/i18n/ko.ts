@@ -241,4 +241,8 @@ export const ko: MessageCatalog = {
   noticesFilterPlaceholder: '패키지 또는 라이선스 검색…',
   duplicateClip: '복제',
   dragClipHandle: '드래그해 순서 변경',
+  previewOriginalFrame: '원본 보기',
+  previewCompositeFrame: '합본 미리보기',
+  safeZoneToggle: '안전 영역',
+  aspectMatchShort: '자동',
 };
