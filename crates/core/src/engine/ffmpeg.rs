@@ -448,6 +448,16 @@ pub fn decode_check(file: &Path) -> Args {
         .with(["-map", "0:v:0", "-map", "0:a:0?", "-f", "null", "-"])
 }
 
+/// Extracts low-rate mono 16-bit PCM to stdout for lightweight timeline waveform display.
+pub fn waveform_pcm(source: &Path, sample_rate: u32, max_seconds: u32) -> Args {
+    Args::new(["-nostdin", "-hide_banner", "-v", "error"])
+        .option("-i", source)
+        .option("-t", max_seconds.to_string())
+        .with(["-vn", "-sn", "-dn", "-ac", "1"])
+        .option("-ar", sample_rate.to_string())
+        .with(["-f", "s16le", "pipe:1"])
+}
+
 /// A small copy for the player. `None` if the picture is too narrow.
 pub fn proxy(source: &Source, encoder: Encoder, output: &Path) -> Option<Args> {
     let short_edge = (source.short_edge / 2 * 2).clamp(PROXY_EDGE.0, PROXY_EDGE.1);

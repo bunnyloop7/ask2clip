@@ -31,6 +31,11 @@ use crate::time::{PreciseCut, SourceFrame, TimeBase, precise_cut};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const LOUDNESS_MEASURE_TIMEOUT: Duration = Duration::from_secs(60);
+const WAVEFORM_TIMEOUT: Duration = Duration::from_secs(8);
+const WAVEFORM_SAMPLE_RATE: u32 = 1_000;
+const WAVEFORM_MAX_SECS: u32 = 3_600;
+const WAVEFORM_BUCKETS: usize = 200;
+const WAVEFORM_SILENCE_FLOOR: u16 = 64;
 /// Also has to cover the start of a file and the last pass over it, which show no progress.
 const FFMPEG_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// About one minute of libx264 on a common desktop processor.
@@ -195,6 +200,89 @@ pub struct PreparedPreview {
     pub ready_path: PreviewReadyPath,
     pub media_origin_ms: u64,
     pub window: Option<(u64, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WaveformData {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub peaks: Vec<u16>,
+}
+
+/// Downsamples signed 16-bit little-endian mono PCM into normalized `0..=1000` peaks.
+pub fn bucket_pcm_s16le(pcm: &[u8], buckets: usize) -> Vec<u16> {
+    let sample_count = pcm.len() / 2;
+    if sample_count == 0 || buckets == 0 {
+        return Vec::new();
+    }
+    let count = buckets.min(sample_count);
+    let mut raw = Vec::with_capacity(count);
+    let mut max_peak = 0u16;
+    for i in 0..count {
+        let start = i * sample_count / count;
+        let end = ((i + 1) * sample_count / count).max(start + 1);
+        let mut bucket_peak = 0u16;
+        for idx in start..end {
+            let offset = idx * 2;
+            let sample = i16::from_le_bytes([pcm[offset], pcm[offset + 1]]);
+            let amp = sample.unsigned_abs();
+            if amp > bucket_peak {
+                bucket_peak = amp;
+            }
+        }
+        if bucket_peak > max_peak {
+            max_peak = bucket_peak;
+        }
+        raw.push(bucket_peak);
+    }
+    if max_peak < WAVEFORM_SILENCE_FLOOR {
+        return Vec::new();
+    }
+    raw.into_iter()
+        .map(|peak| ((u32::from(peak) * 1000) / u32::from(max_peak)).min(1000) as u16)
+        .collect()
+}
+
+/// Extracts normalized audio amplitude peaks from a prepared local preview file.
+/// Returns `None` cleanly on silent/video-only media, cancellation, or decode error.
+pub fn extract_preview_waveform(
+    ffmpeg_path: &Path,
+    media_path: &Path,
+    start_ms: u64,
+    workspace_dir: &Path,
+    cancel: &CancelToken,
+) -> Option<WaveformData> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let running = Running::start(
+        ffmpeg_path,
+        ffmpeg::waveform_pcm(media_path, WAVEFORM_SAMPLE_RATE, WAVEFORM_MAX_SECS),
+        workspace_dir,
+    )
+    .ok()?;
+    let finished = running
+        .wait_for_output(cancel, Some(WAVEFORM_TIMEOUT))
+        .ok()?;
+    if !finished.status.success() {
+        return None;
+    }
+    let sample_count = (finished.stdout.len() / 2) as u64;
+    if sample_count == 0 {
+        return None;
+    }
+    let peaks = bucket_pcm_s16le(&finished.stdout, WAVEFORM_BUCKETS);
+    if peaks.is_empty() {
+        return None;
+    }
+    let audio_ms = sample_count
+        .saturating_mul(1_000)
+        .div_ceil(u64::from(WAVEFORM_SAMPLE_RATE));
+    Some(WaveformData {
+        start_ms,
+        end_ms: start_ms.saturating_add(audio_ms),
+        peaks,
+    })
 }
 
 pub fn quality_format_key(pick: Pick) -> String {
@@ -2474,5 +2562,16 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bucket_pcm_s16le_normalizes_peaks_and_filters_silence() {
+        let silent = vec![0u8; 400];
+        assert!(bucket_pcm_s16le(&silent, 20).is_empty());
+
+        let samples: Vec<i16> = vec![0, 500, 0, -1000, 2000, 0, -4000, 0];
+        let pcm: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+        let peaks = bucket_pcm_s16le(&pcm, 4);
+        assert_eq!(peaks, vec![125, 250, 500, 1000]);
     }
 }

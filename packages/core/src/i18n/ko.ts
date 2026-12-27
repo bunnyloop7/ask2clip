@@ -265,4 +265,5 @@ export const ko: MessageCatalog = {
   shortcutMoveClip: '선택 클립 위로 / 아래로',
   shortcutRecord: '키 입력 녹음',
   shortcutRecording: '조합 키를 누르세요… (Esc 취소)',
+  waveformLabel: '오디오 파형',
 };

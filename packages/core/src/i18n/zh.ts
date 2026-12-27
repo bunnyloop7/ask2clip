@@ -264,4 +264,5 @@ export const zh: MessageCatalog = {
   shortcutMoveClip: '上移 / 下移选中片段',
   shortcutRecord: '录制按键',
   shortcutRecording: '请按下组合键…（Esc 取消）',
+  waveformLabel: '音频波形',
 };

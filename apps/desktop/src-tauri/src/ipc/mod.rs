@@ -20,7 +20,8 @@ use ask2clip_core::jobs::{
     composite_output_name,
 };
 use ask2clip_core::media_pipeline::{
-    PreviewParams, QuickExportParams, SourceDescriptor, run_prepare_preview, run_quick_export,
+    PreviewParams, QuickExportParams, SourceDescriptor, extract_preview_waveform,
+    run_prepare_preview, run_quick_export,
 };
 use ask2clip_core::net::fetch_pinned_image_blocking;
 use ask2clip_core::nle::{generate_board_fcpxml, generate_board_srt, generate_range_srt};
@@ -735,6 +736,21 @@ pub fn prepare_preview(
                         "media_origin_ms": prepared.media_origin_ms,
                     });
                     let _ = app.emit("preview://ready", payload);
+                }
+                if let Some(wf) = extract_preview_waveform(
+                    &params.tools.ffmpeg,
+                    &prepared.file_path,
+                    prepared.media_origin_ms,
+                    ctx.workspace_dir(),
+                    ctx.cancel_token(),
+                ) {
+                    let wf_payload = serde_json::json!({
+                        "source_key": params.source.source_key,
+                        "start_ms": wf.start_ms,
+                        "end_ms": wf.end_ms,
+                        "peaks": wf.peaks,
+                    });
+                    let _ = app.emit("preview://waveform", wf_payload);
                 }
                 Ok(ItemOutcome {
                     output_name: None,

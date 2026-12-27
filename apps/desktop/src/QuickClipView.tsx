@@ -50,6 +50,7 @@ import { TranscriptPanel } from './components/TranscriptPanel';
 import {
   mediaUrlForToken,
   type TimelineProposalMarker,
+  type TimelineWaveform,
   TrimTimeline,
 } from './components/TrimTimeline';
 
@@ -65,6 +66,13 @@ interface PreviewReadyEvent {
   path: 'native' | 'proxy';
   window?: { in_ms: number; out_ms: number } | null;
   media_origin_ms: number;
+}
+
+interface PreviewWaveformEvent {
+  source_key: string;
+  start_ms: number;
+  end_ms: number;
+  peaks: number[];
 }
 
 interface JobProgressEvent {
@@ -124,6 +132,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [previewWindow, setPreviewWindow] = useState<PreviewWindow | null>(null);
   const [mediaOriginMs, setMediaOriginMs] = useState(0);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [waveform, setWaveform] = useState<TimelineWaveform | null>(null);
   const [storyboards, setStoryboards] = useState<StoryboardSprite[]>([]);
   const storyboardRequestRef = useRef('');
   const [activeJob, setActiveJob] = useState<JobSummary | null>(null);
@@ -334,6 +343,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       setPreviewPath(null);
       setPreviewWindow(null);
       setMediaOriginMs(0);
+      setWaveform(null);
       setStoryboards([]);
       setCues([]);
       setTranscriptHits([]);
@@ -530,6 +540,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       setMediaOriginMs(event.payload.media_origin_ms);
       setPreviewLoading(false);
     });
+    const unlistenWaveform = listen<PreviewWaveformEvent>('preview://waveform', (event) => {
+      const current = sourceRef.current;
+      if (!current || event.payload.source_key !== current.source_key) return;
+      setWaveform({
+        start_ms: event.payload.start_ms,
+        end_ms: event.payload.end_ms,
+        peaks: event.payload.peaks,
+      });
+    });
     const unlistenJob = listen<JobSummary>('job://state', (event) => {
       if (event.payload.kind === 'quick_export') {
         activeJobIdRef.current = event.payload.job_id;
@@ -591,6 +610,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     return () => {
       void unlistenShown.then((fn) => fn());
       void unlistenPreview.then((fn) => fn());
+      void unlistenWaveform.then((fn) => fn());
       void unlistenJob.then((fn) => fn());
       void unlistenProg.then((fn) => fn());
       void unlistenAi.then((fn) => fn());
@@ -1056,6 +1076,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             outMs={outMs ?? source.duration_ms}
             activeHandle={activeHandle}
             heatmap={source.heatmap}
+            waveform={waveform}
             chapters={source.chapters}
             previewWindow={previewWindow}
             storyboards={storyboards}

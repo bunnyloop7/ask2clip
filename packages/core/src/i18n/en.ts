@@ -263,6 +263,7 @@ export const en = {
   shortcutMoveClip: 'Move selected clip up / down',
   shortcutRecord: 'Record keys',
   shortcutRecording: 'Press keys… (Esc to cancel)',
+  waveformLabel: 'Audio waveform',
 } as const;
 
 export type MessageKey = keyof typeof en;

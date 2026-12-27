@@ -265,4 +265,5 @@ export const ja: MessageCatalog = {
   shortcutMoveClip: '選択クリップを上下に移動',
   shortcutRecord: 'キーを記録',
   shortcutRecording: 'キーを押してください…（Escで取消）',
+  waveformLabel: '音声波形',
 };

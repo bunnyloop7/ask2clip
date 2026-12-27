@@ -26,6 +26,12 @@ export interface TimelineProposalMarker {
   label: string;
 }
 
+export interface TimelineWaveform {
+  start_ms: number;
+  end_ms: number;
+  peaks: readonly number[];
+}
+
 export interface TrimTimelineProps {
   os: Os;
   durationMs: number;
@@ -35,6 +41,7 @@ export interface TrimTimelineProps {
   activeHandle: 'in' | 'out';
   maxClipMs?: number | null;
   heatmap?: readonly HeatmapPoint[] | null;
+  waveform?: TimelineWaveform | null;
   chapters?: readonly Chapter[];
   previewWindow?: PreviewWindow | null;
   storyboards?: readonly StoryboardSprite[];
@@ -66,6 +73,7 @@ export function TrimTimeline({
   activeHandle,
   maxClipMs,
   heatmap,
+  waveform,
   chapters,
   previewWindow,
   storyboards,
@@ -418,6 +426,42 @@ export function TrimTimeline({
         onPointerMove={onTrackPointerMove}
         onPointerLeave={() => setHoverMs(null)}
       >
+        {waveform && waveform.peaks.length > 0 && waveform.end_ms > waveform.start_ms && (
+          <svg
+            viewBox="0 0 200 36"
+            preserveAspectRatio="none"
+            className="timeline-waveform"
+            role="img"
+            aria-label={t.waveformLabel}
+          >
+            {(() => {
+              const wfSpan = waveform.end_ms - waveform.start_ms;
+              const n = waveform.peaks.length;
+              const barStep = (wfSpan / n / viewSpan) * 200;
+              const barW = Math.max(0.5, barStep * 0.72);
+              const rects = [];
+              for (let i = 0; i < n; i += 1) {
+                const peak = waveform.peaks[i] ?? 0;
+                const midMs = waveform.start_ms + ((i + 0.5) / n) * wfSpan;
+                if (midMs < view.startMs || midMs > view.endMs) continue;
+                const x = ((midMs - view.startMs) / viewSpan) * 200 - barW / 2;
+                const h = Math.max(1.5, (Math.min(1000, peak) / 1000) * 28);
+                rects.push(
+                  <rect
+                    key={Math.round(midMs)}
+                    x={x.toFixed(2)}
+                    y={(18 - h / 2).toFixed(2)}
+                    width={barW.toFixed(2)}
+                    height={h.toFixed(2)}
+                    rx="0.4"
+                  />,
+                );
+              }
+              return rects;
+            })()}
+          </svg>
+        )}
+
         {heatmap && heatmap.length > 0 && (
           <svg
             viewBox="0 0 200 36"

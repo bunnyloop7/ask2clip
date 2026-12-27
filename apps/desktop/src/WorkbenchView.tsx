@@ -51,7 +51,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { type JobProgressView, JobStatusCard } from './components/JobStatusCard';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { TranscriptPanel } from './components/TranscriptPanel';
-import { mediaUrlForToken, TrimTimeline } from './components/TrimTimeline';
+import { mediaUrlForToken, type TimelineWaveform, TrimTimeline } from './components/TrimTimeline';
 import { THIRD_PARTY_NOTICES } from './notices.generated';
 
 type WorkbenchTab = 'board' | 'onboarding' | 'settings' | 'doctor' | 'about';
@@ -82,6 +82,13 @@ interface PreviewReadyEvent {
   path: 'native' | 'proxy';
   window?: { in_ms: number; out_ms: number } | null;
   media_origin_ms: number;
+}
+
+interface PreviewWaveformEvent {
+  source_key: string;
+  start_ms: number;
+  end_ms: number;
+  peaks: number[];
 }
 
 interface JobProgressEvent {
@@ -152,6 +159,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [previewWindow, setPreviewWindow] = useState<PreviewWindow | null>(null);
   const [mediaOriginMs, setMediaOriginMs] = useState(0);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [waveform, setWaveform] = useState<TimelineWaveform | null>(null);
   const [storyboards, setStoryboards] = useState<StoryboardSprite[]>([]);
   const [playbackRate, setPlaybackRate] = useState<PlaybackRate>(1);
   const [abLoop, setAbLoop] = useState(false);
@@ -432,6 +440,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       setPreviewPath(null);
       setPreviewWindow(null);
       setMediaOriginMs(0);
+      setWaveform(null);
       setStoryboards([]);
       setCues([]);
       setHits([]);
@@ -647,6 +656,15 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       setMediaOriginMs(event.payload.media_origin_ms);
       setPreviewLoading(false);
     });
+    const unlistenWaveform = listen<PreviewWaveformEvent>('preview://waveform', (event) => {
+      const current = selectedSourceRef.current;
+      if (!current || event.payload.source_key !== current.source_key) return;
+      setWaveform({
+        start_ms: event.payload.start_ms,
+        end_ms: event.payload.end_ms,
+        peaks: event.payload.peaks,
+      });
+    });
     const unlistenJob = listen<JobSummary>('job://state', (event) => {
       const summary = event.payload;
       if (summary.kind === 'board_individual' || summary.kind === 'board_composite') {
@@ -723,6 +741,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       void unlistenDoctor.then((fn) => fn());
       void unlistenEdl.then((fn) => fn());
       void unlistenPreview.then((fn) => fn());
+      void unlistenWaveform.then((fn) => fn());
       void unlistenJob.then((fn) => fn());
       void unlistenProg.then((fn) => fn());
       void unlistenAi.then((fn) => fn());
@@ -1570,6 +1589,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   activeHandle={activeHandle}
                   maxClipMs={MAX_BOARD_CLIP_MS}
                   heatmap={selectedSource.heatmap}
+                  waveform={waveform}
                   chapters={selectedSource.chapters}
                   previewWindow={previewWindow}
                   storyboards={storyboards}

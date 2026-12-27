@@ -612,6 +612,16 @@ kbd {
   touch-action: none;
 }
 
+.timeline-waveform {
+  position: absolute;
+  inset: 2px 0;
+  width: 100%;
+  height: calc(100% - 4px);
+  fill: var(--text-muted);
+  opacity: 0.32;
+  pointer-events: none;
+}
+
 .timeline-heatmap {
   position: absolute;
   inset: 2px 0;

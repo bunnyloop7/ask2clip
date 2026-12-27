@@ -14,6 +14,7 @@ use ask2clip_core::engine::ffmpeg::{self, Canvas, ClipLength, Color, Encoder, So
 use ask2clip_core::engine::ffprobe::{self, MediaInfo, StreamKind, VideoStream};
 use ask2clip_core::engine::progress::{EncodeProgress, Encoded};
 use ask2clip_core::geometry::display_ratio;
+use ask2clip_core::media_pipeline::extract_preview_waveform;
 use ask2clip_core::process::{CancelToken, Finished, Running};
 use ask2clip_core::time::{FrameRate, PreciseCut, precise_cut};
 
@@ -414,6 +415,27 @@ fn copied_sections_start_at_zero() {
         assert_eq!(copy.start_us(), 0, "{name}");
         assert_same_pictures(&copy.levels, &source.levels);
     }
+}
+
+#[test]
+fn waveform_extracts_peaks_and_handles_silent_media() {
+    let dir = job("waveform");
+    let ffmpeg = find("ffmpeg");
+    let cancel = CancelToken::default();
+
+    let with_audio = Media::test("cfr.mp4");
+    let wf = extract_preview_waveform(&ffmpeg, &with_audio.file, 1_500, &dir, &cancel)
+        .expect("audio file should yield waveform peaks");
+    assert_eq!(wf.start_ms, 1_500);
+    assert!(wf.end_ms > 2_000, "unexpected end_ms: {}", wf.end_ms);
+    assert!(!wf.peaks.is_empty());
+    assert!(wf.peaks.iter().any(|&p| p >= 900));
+
+    let silent = Media::test("silent.mp4");
+    assert!(
+        extract_preview_waveform(&ffmpeg, &silent.file, 0, &dir, &cancel).is_none(),
+        "video-only file must return None cleanly"
+    );
 }
 
 /// Joins parts of the files and checks the row "composite" of docs/02 §6.3.
