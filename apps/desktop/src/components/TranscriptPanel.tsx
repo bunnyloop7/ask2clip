@@ -150,7 +150,11 @@ export function TranscriptPanel({
           {subtitles.length > 0 && (
             <label className="row row-tight">
               <span className="field-label">{t.transcriptTrackLabel}</span>
-              <select value={selectedLang} onChange={(e) => onSelectTrack(e.target.value)}>
+              <select
+                className="select-sm"
+                value={selectedLang}
+                onChange={(e) => onSelectTrack(e.target.value)}
+              >
                 {subtitles.map((track) => (
                   <option key={`${track.lang}-${track.kind}`} value={track.lang}>
                     {track.lang} ({track.kind})

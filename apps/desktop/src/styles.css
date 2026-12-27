@@ -189,6 +189,10 @@ button:active:not(:disabled) {
   border-color: rgba(220, 38, 38, 0.25);
 }
 
+.btn-ghost.btn-danger {
+  border-color: transparent;
+}
+
 .btn-danger:hover:not(:disabled) {
   background: var(--danger-soft);
   border-color: var(--danger);
@@ -198,6 +202,12 @@ button:active:not(:disabled) {
   min-height: 25px;
   padding: 2px 8px;
   font-size: 0.78rem;
+}
+
+.select-sm {
+  min-height: 25px;
+  padding: 2px 7px;
+  font-size: 0.79rem;
 }
 
 input:not([type="checkbox"]):not([type="radio"]),
@@ -376,13 +386,23 @@ kbd {
   font-weight: 500;
 }
 
+.segmented-fill {
+  display: flex;
+  width: 100%;
+}
+
+.segmented-fill > .segmented-btn {
+  flex: 1 1 0;
+}
+
 .segmented-btn:hover:not(:disabled) {
   background: transparent;
   border-color: transparent;
   color: var(--text);
 }
 
-.segmented-active {
+.segmented-active,
+.segmented-active[aria-current="page"] {
   background: var(--surface);
   border-color: var(--border);
   color: var(--text);
@@ -390,7 +410,8 @@ kbd {
   box-shadow: var(--shadow-sm);
 }
 
-.segmented-active:hover:not(:disabled) {
+.segmented-active:hover:not(:disabled),
+.segmented-active[aria-current="page"]:hover:not(:disabled) {
   background: var(--surface);
   border-color: var(--border);
 }

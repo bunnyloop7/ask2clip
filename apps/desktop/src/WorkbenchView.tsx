@@ -1678,6 +1678,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   <label className="row row-tight">
                     <span className="field-label">{t.playbackRate}</span>
                     <select
+                      className="select-sm"
                       value={playbackRate}
                       onChange={(event) =>
                         setPlaybackRate(Number(event.target.value) as PlaybackRate)
@@ -2337,7 +2338,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   <div className="tool-list">
                     <div className="field-stack">
                       <span className="field-label">{t.aspectRatio}</span>
-                      <fieldset className="segmented wrap" aria-label={t.aspectRatio}>
+                      <fieldset className="segmented segmented-fill" aria-label={t.aspectRatio}>
                         {(
                           [
                             ['match_first_clip', t.aspectMatchShort],
@@ -2392,7 +2393,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
                     <div className="field-stack">
                       <span className="field-label">{t.fitMode}</span>
-                      <fieldset className="segmented wrap" aria-label={t.fitMode}>
+                      <fieldset className="segmented segmented-fill" aria-label={t.fitMode}>
                         {(
                           [
                             ['blur_pad', t.fitBlurPad],

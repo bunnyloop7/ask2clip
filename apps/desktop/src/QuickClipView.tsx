@@ -1114,6 +1114,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             <label className="row row-tight">
               <span className="field-label">{t.playbackRate}</span>
               <select
+                className="select-sm"
                 value={playbackRate}
                 onChange={(event) => setPlaybackRate(Number(event.target.value) as PlaybackRate)}
               >
