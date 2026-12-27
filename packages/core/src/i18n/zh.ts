@@ -216,4 +216,10 @@ export const zh: MessageCatalog = {
   playSelectionBtn: '播放片段',
   dragRangeHint: '拖动选区以平移',
   boardClipTooLong: '工作台片段不能超过 30 分钟。',
+  presetFastOriginal: '快速原画',
+  presetPrecise1080: '精确 MP4 1080p',
+  presetShare10Mb: '分享 10MB',
+  presetShare25Mb: '高清 25MB',
+  dropUrlOverlay: '拖放视频链接以加载',
+  probingSource: '正在加载视频信息…',
 };

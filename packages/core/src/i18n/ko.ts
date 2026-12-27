@@ -217,4 +217,10 @@ export const ko: MessageCatalog = {
   playSelectionBtn: '구간 재생',
   dragRangeHint: '선택 구간을 드래그해 이동',
   boardClipTooLong: '워크벤치 클립은 최대 30분까지 담을 수 있습니다.',
+  presetFastOriginal: '빠른 원본',
+  presetPrecise1080: '정밀 MP4 1080p',
+  presetShare10Mb: '공유용 10MB',
+  presetShare25Mb: '고화질 25MB',
+  dropUrlOverlay: '영상 링크를 여기에 놓아 불러오기',
+  probingSource: '영상 정보를 불러오는 중…',
 };

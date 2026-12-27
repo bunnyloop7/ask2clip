@@ -215,6 +215,12 @@ export const en = {
   playSelectionBtn: 'Play clip',
   dragRangeHint: 'Drag selected range to shift',
   boardClipTooLong: 'Workbench clips cannot exceed 30 minutes.',
+  presetFastOriginal: 'Fast original',
+  presetPrecise1080: 'MP4 1080p',
+  presetShare10Mb: 'Share 10 MB',
+  presetShare25Mb: 'Share 25 MB',
+  dropUrlOverlay: 'Drop video link to load',
+  probingSource: 'Loading video info…',
 } as const;
 
 export type MessageKey = keyof typeof en;

@@ -8,6 +8,7 @@ import {
   type Cut,
   chapterToRange,
   errorGuidance,
+  extractDroppedUrls,
   formatCitation,
   formatTime,
   type Hit,
@@ -15,6 +16,7 @@ import {
   type JobSummary,
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
+  matchQuickExportPreset,
   messagesFor,
   nextHeatmapPeak,
   nudgeRangeEdge,
@@ -23,7 +25,10 @@ import {
   type PreviewWindow,
   parseTime,
   previewWindowForTarget,
+  QUICK_EXPORT_PRESETS,
   type Quality,
+  type QuickExportPreset,
+  type QuickExportPresetId,
   resolveShortcut,
   SHORT_EDGE_PRESETS,
   type ShortcutTargetKind,
@@ -135,6 +140,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [notice, setNotice] = useState<string | null>(null);
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showChapters, setShowChapters] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
 
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -731,6 +737,23 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const qualityValue = quality === 'original' ? 'original' : String(quality.max_short_edge);
   const quickCoverage = aiResult?.coverage?.[0];
   const hasAdvancedActive = cut === 'precise' && (targetSize !== null || normalizeLoudness);
+  const activePresetId = matchQuickExportPreset(cut, quality, targetSize);
+  const presetLabel = (id: QuickExportPresetId): string => {
+    switch (id) {
+      case 'fast_original':
+        return t.presetFastOriginal;
+      case 'precise_1080':
+        return t.presetPrecise1080;
+      case 'share_10mb':
+        return t.presetShare10Mb;
+      case 'share_25mb':
+        return t.presetShare25Mb;
+    }
+  };
+  const applyPreset = (preset: QuickExportPreset) => {
+    persistPrefs(preset.cut, preset.quality);
+    setTargetSize(preset.targetSize);
+  };
   const detectLabel =
     detectVia === 'clipboard'
       ? t.detectViaClipboard
@@ -740,8 +763,42 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           ? t.detectViaManual
           : null;
 
+  const handleDropUrl = (event: React.DragEvent<HTMLElement>) => {
+    event.preventDefault();
+    setIsDragOver(false);
+    const raw =
+      event.dataTransfer.getData('text/uri-list') || event.dataTransfer.getData('text/plain');
+    const urls = extractDroppedUrls(raw, 1);
+    const dropped = urls[0];
+    if (!dropped) return;
+    if (sourceRef.current && sourceRef.current.url !== dropped.replace(/[?&]t=\d+$/i, '')) {
+      setPendingSwitchUrl(dropped);
+      return;
+    }
+    setUrlInput(dropped);
+    void loadSource(dropped);
+  };
+
   return (
-    <main className="shell" data-window="quick">
+    <main
+      className="shell drop-shell"
+      data-window="quick"
+      onDragOver={(event) => {
+        if (
+          event.dataTransfer.types.includes('text/uri-list') ||
+          event.dataTransfer.types.includes('text/plain')
+        ) {
+          event.preventDefault();
+          if (!isDragOver) setIsDragOver(true);
+        }
+      }}
+      onDragLeave={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        setIsDragOver(false);
+      }}
+      onDrop={handleDropUrl}
+    >
+      {isDragOver && <div className="drop-overlay">{t.dropUrlOverlay}</div>}
       <header className="header-row">
         <div className="row">
           <h1>{t.quickTitle}</h1>
@@ -807,6 +864,24 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           type="url"
           value={urlInput}
           onChange={(event) => setUrlInput(event.target.value)}
+          onPaste={(event) => {
+            const input = event.currentTarget;
+            const replacesAll =
+              input.value.trim() === '' ||
+              (input.selectionStart === 0 && input.selectionEnd === input.value.length);
+            if (!replacesAll) return;
+            const pasted = event.clipboardData.getData('text/plain');
+            const urls = extractDroppedUrls(pasted, 1);
+            const single = urls[0];
+            if (!single) return;
+            event.preventDefault();
+            setUrlInput(single);
+            if (sourceRef.current && sourceRef.current.url !== single.replace(/[?&]t=\d+$/i, '')) {
+              setPendingSwitchUrl(single);
+            } else {
+              void loadSource(single);
+            }
+          }}
           placeholder={t.urlPlaceholder}
           aria-label={t.urlPlaceholder}
         />
@@ -846,6 +921,24 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             ×
           </button>
         </div>
+      )}
+
+      {probingId && (
+        <section className="loading-card" aria-busy="true">
+          <div className="header-row">
+            <span className="muted">{t.probingSource}</span>
+            <button
+              type="button"
+              className="btn-sm btn-danger"
+              onClick={() => void invoke('request_cancel', { requestId: probingId })}
+            >
+              {t.cancel}
+            </button>
+          </div>
+          <div className="progress-bar-track">
+            <div className="progress-bar-fill progress-indeterminate" />
+          </div>
+        </section>
       )}
 
       {!source && !probingId && (
@@ -1033,6 +1126,19 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           </div>
 
           <div className="dock">
+            <div className="row wrap row-tight">
+              {QUICK_EXPORT_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={`pill-btn ${activePresetId === preset.id ? 'pill-active' : ''}`}
+                  onClick={() => applyPreset(preset)}
+                >
+                  {presetLabel(preset.id)}
+                </button>
+              ))}
+            </div>
+
             <div className="header-row wrap">
               <div className="row wrap">
                 <label className="row row-tight">

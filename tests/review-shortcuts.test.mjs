@@ -6,6 +6,7 @@ import {
   clampClipRange,
   cuesToRange,
   describeCompositeOutput,
+  extractDroppedUrls,
   findActiveCueIndex,
   findHeatmapPeaks,
   formatCitation,
@@ -14,10 +15,12 @@ import {
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
   MIN_CLIP_MS,
+  matchQuickExportPreset,
   nextHeatmapPeak,
   nudgeRangeEdge,
   PLAYBACK_RATES,
   previewWindowForTarget,
+  QUICK_EXPORT_PRESETS,
   resolveShortcut,
   sanitizeInlineText,
   snapRangeToCues,
@@ -386,5 +389,31 @@ describe('transcript sync, snap, handle nudging, storyboards, and composite pres
         container: 'mp4',
       }),
     ).toBe('1080×1350 (4:5) · 29.97fps · blur_pad');
+  });
+});
+
+describe('quick export presets and dropped URL parsing', () => {
+  test('matches every built-in preset and returns null for custom settings', () => {
+    for (const preset of QUICK_EXPORT_PRESETS) {
+      expect(matchQuickExportPreset(preset.cut, preset.quality, preset.targetSize)).toBe(preset.id);
+    }
+    expect(matchQuickExportPreset('precise', { max_short_edge: 720 }, null)).toBeNull();
+    expect(matchQuickExportPreset('fast', 'original', 'mb10')).toBe('fast_original');
+  });
+
+  test('extracts clean standalone https URLs and rejects prose, http, and oversized text', () => {
+    const raw = [
+      '# comment from uri-list',
+      'https://www.youtube.com/watch?v=EXAMPLE0001',
+      'http://insecure.example.com/v',
+      'check out https://www.youtube.com/watch?v=PROSE000001 in text',
+      'https://www.youtube.com/watch?v=EXAMPLE0001',
+      'https://x.com/i/status/1234567890',
+    ].join('\n');
+    expect(extractDroppedUrls(raw)).toEqual([
+      'https://www.youtube.com/watch?v=EXAMPLE0001',
+      'https://x.com/i/status/1234567890',
+    ]);
+    expect(extractDroppedUrls(`https://www.youtube.com/${'a'.repeat(9000)}`)).toEqual([]);
   });
 });

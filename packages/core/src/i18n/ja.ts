@@ -217,4 +217,10 @@ export const ja: MessageCatalog = {
   playSelectionBtn: '区間再生',
   dragRangeHint: '選択範囲をドラッグして移動',
   boardClipTooLong: 'ワークベンチのクリップは30分以内にしてください。',
+  presetFastOriginal: '高速オリジナル',
+  presetPrecise1080: '精密 MP4 1080p',
+  presetShare10Mb: '共有用 10MB',
+  presetShare25Mb: '高画質 25MB',
+  dropUrlOverlay: '動画リンクをドロップして読み込み',
+  probingSource: '動画情報を読み込み中…',
 };

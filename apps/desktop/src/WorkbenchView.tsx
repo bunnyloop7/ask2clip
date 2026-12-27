@@ -11,6 +11,7 @@ import {
   type Cut,
   describeCompositeOutput,
   errorGuidance,
+  extractDroppedUrls,
   type Fit,
   FPS_PRESETS,
   type Fps,
@@ -181,6 +182,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const defaultOutputDisplay = bootstrap.os === 'macos' ? 'Movies/ask2clip' : 'Videos/ask2clip';
   const [outputDisplay, setOutputDisplay] = useState(defaultOutputDisplay);
   const [errorCode, setErrorCode] = useState<string | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const selectedSourceRef = useRef<SourceInfo | null>(null);
@@ -898,11 +900,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     }
   };
 
-  const loadPastedUrls = async () => {
-    const lines = pasteUrlsText
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter(Boolean);
+  const loadUrlList = async (lines: string[]) => {
     if (lines.length === 0) return;
     let firstOpened = false;
     for (const rawUrl of lines.slice(0, 10)) {
@@ -944,6 +942,15 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         setErrorCode(parseErrorCode(err));
       }
     }
+  };
+
+  const loadPastedUrls = async () => {
+    const lines = pasteUrlsText
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length === 0) return;
+    await loadUrlList(lines);
     setPasteUrlsText('');
   };
 
@@ -996,7 +1003,34 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const hasRemainingCoverage = Boolean(aiResult?.coverage?.some((cov) => cov.cumulative_pct < 99));
 
   return (
-    <main className="shell" data-window="workbench">
+    <main
+      className="shell drop-shell"
+      data-window="workbench"
+      onDragOver={(event) => {
+        if (
+          tab === 'board' &&
+          (event.dataTransfer.types.includes('text/uri-list') ||
+            event.dataTransfer.types.includes('text/plain'))
+        ) {
+          event.preventDefault();
+          if (!isDragOver) setIsDragOver(true);
+        }
+      }}
+      onDragLeave={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        setIsDragOver(false);
+      }}
+      onDrop={(event) => {
+        if (tab !== 'board') return;
+        event.preventDefault();
+        setIsDragOver(false);
+        const raw =
+          event.dataTransfer.getData('text/uri-list') || event.dataTransfer.getData('text/plain');
+        const urls = extractDroppedUrls(raw, 10);
+        if (urls.length > 0) void loadUrlList(urls);
+      }}
+    >
+      {isDragOver && <div className="drop-overlay">{t.dropUrlOverlay}</div>}
       <header className="header-row">
         <h1>{t.workbenchTitle}</h1>
         <nav className="row" aria-label="Workbench navigation">

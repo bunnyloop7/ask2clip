@@ -3,9 +3,11 @@ import type {
   Chapter,
   Composite,
   Cue,
+  Cut,
   Fps,
   HeatmapPoint,
   Platform,
+  Quality,
   SourceInfo,
   StoryboardSprite,
   TargetSize,
@@ -449,4 +451,61 @@ export function describeCompositeOutput(
         ? `Match first (${composite.frame.short_edge}p, src ${firstSourceShortEdge}p)`
         : `Match first (${composite.frame.short_edge}p)`;
   return `${frameText} · ${formatFpsLabel(composite.fps)} · ${composite.fit}`;
+}
+
+export type QuickExportPresetId = 'fast_original' | 'precise_1080' | 'share_10mb' | 'share_25mb';
+
+export interface QuickExportPreset {
+  id: QuickExportPresetId;
+  cut: Cut;
+  quality: Quality;
+  targetSize: TargetSize | null;
+}
+
+export const QUICK_EXPORT_PRESETS: readonly QuickExportPreset[] = [
+  { id: 'fast_original', cut: 'fast', quality: 'original', targetSize: null },
+  { id: 'precise_1080', cut: 'precise', quality: { max_short_edge: 1080 }, targetSize: null },
+  { id: 'share_10mb', cut: 'precise', quality: { max_short_edge: 1080 }, targetSize: 'mb10' },
+  { id: 'share_25mb', cut: 'precise', quality: { max_short_edge: 1080 }, targetSize: 'mb25' },
+];
+
+function qualityEquals(a: Quality, b: Quality): boolean {
+  if (a === 'original' || b === 'original') return a === b;
+  return a.max_short_edge === b.max_short_edge;
+}
+
+export function matchQuickExportPreset(
+  cut: Cut,
+  quality: Quality,
+  targetSize: TargetSize | null,
+): QuickExportPresetId | null {
+  const effectiveTarget = cut === 'precise' ? targetSize : null;
+  const hit = QUICK_EXPORT_PRESETS.find(
+    (preset) =>
+      preset.cut === cut &&
+      qualityEquals(preset.quality, quality) &&
+      preset.targetSize === effectiveTarget,
+  );
+  return hit?.id ?? null;
+}
+
+const MAX_DROPPED_TEXT_LEN = 8192;
+const STANDALONE_HTTPS_URL = /^https:\/\/[^\s<>"{}|\\^`[\]]+$/i;
+
+/** Extracts clean standalone https URLs from drag-and-drop or clipboard text (max 10). */
+export function extractDroppedUrls(raw: string, maxUrls = 10): string[] {
+  if (!raw || raw.length > MAX_DROPPED_TEXT_LEN || maxUrls <= 0) return [];
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!STANDALONE_HTTPS_URL.test(trimmed)) continue;
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      urls.push(trimmed);
+      if (urls.length >= maxUrls) break;
+    }
+  }
+  return urls;
 }

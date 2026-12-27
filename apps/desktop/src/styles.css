@@ -267,6 +267,36 @@ kbd {
   gap: 8px;
 }
 
+.drop-shell {
+  position: relative;
+}
+
+.drop-overlay {
+  position: fixed;
+  inset: 10px;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-lg);
+  border: 2px dashed var(--accent);
+  background: var(--surface);
+  opacity: 0.94;
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 0.96rem;
+  pointer-events: none;
+  box-shadow: var(--shadow-popover);
+}
+
+.loading-card {
+  display: grid;
+  gap: 8px;
+  padding: 14px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
 .shell,
 .card,
 .dock,
