@@ -909,3 +909,70 @@ kbd {
   white-space: pre-wrap;
   margin: 0;
 }
+
+.wb-grid {
+  display: grid;
+  gap: 12px;
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.wb-stage,
+.wb-rail {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (min-width: 920px) {
+  .wb-grid {
+    grid-template-columns: minmax(0, 1.45fr) minmax(330px, 0.95fr);
+  }
+
+  .wb-rail {
+    position: sticky;
+    top: 10px;
+  }
+}
+
+.wb-scroll-list {
+  display: grid;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding-right: 2px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.wb-notices-scroll {
+  max-height: 360px;
+}
+
+.inspector-grid {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(auto-fit, minmax(136px, 1fr));
+}
+
+.field-stack {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+}
+
+.field-stack > :not(.field-label) {
+  width: 100%;
+  min-width: 0;
+}
+
+.settings-grid {
+  display: grid;
+  gap: 10px;
+  max-width: 840px;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.btn-block {
+  width: 100%;
+}

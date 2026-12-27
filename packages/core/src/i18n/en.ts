@@ -221,6 +221,22 @@ export const en = {
   presetShare25Mb: 'Share 25 MB',
   dropUrlOverlay: 'Drop video link to load',
   probingSource: 'Loading video info…',
+  boardRestoreBackup: 'Restore backup',
+  boardStartFresh: 'Start fresh',
+  fitBlurPad: 'Blur pad',
+  fitLetterbox: 'Letterbox',
+  fitCropCenter: 'Crop center',
+  sourceModeSearch: 'Search',
+  sourceModeUrls: 'Paste URLs',
+  stageTabTranscript: 'Transcript',
+  stageTabAi: 'AI Proposals',
+  boardClipsHeading: 'Clips',
+  boardClipsEmpty: 'No clips on the board yet. Load a video or drop links here to start.',
+  boardExportHeading: 'Export',
+  settingsGeneralSection: 'General',
+  settingsToolsSection: 'Tools & Runtime',
+  settingsStorageSection: 'Storage & Diagnostics',
+  noticesFilterPlaceholder: 'Filter packages or licenses…',
 } as const;
 
 export type MessageKey = keyof typeof en;

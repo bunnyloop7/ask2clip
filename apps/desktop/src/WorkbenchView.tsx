@@ -183,6 +183,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [outputDisplay, setOutputDisplay] = useState(defaultOutputDisplay);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [sourceInputMode, setSourceInputMode] = useState<'search' | 'urls'>('search');
+  const [stageSubTab, setStageSubTab] = useState<'transcript' | 'ai'>('transcript');
+  const [noticesFilter, setNoticesFilter] = useState('');
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const selectedSourceRef = useRef<SourceInfo | null>(null);
@@ -1001,6 +1004,16 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     clipDraftRange ??
     (selectedClip ? { inMs: selectedClip.in_ms, outMs: selectedClip.out_ms } : null);
   const hasRemainingCoverage = Boolean(aiResult?.coverage?.some((cov) => cov.cumulative_pct < 99));
+  const filteredNotices = useMemo(() => {
+    const q = noticesFilter.trim().toLowerCase();
+    if (!q) return THIRD_PARTY_NOTICES;
+    return THIRD_PARTY_NOTICES.filter(
+      (item) =>
+        item.name.toLowerCase().includes(q) ||
+        item.license.toLowerCase().includes(q) ||
+        item.ecosystem.toLowerCase().includes(q),
+    );
+  }, [noticesFilter]);
 
   return (
     <main
@@ -1031,44 +1044,28 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       }}
     >
       {isDragOver && <div className="drop-overlay">{t.dropUrlOverlay}</div>}
-      <header className="header-row">
+      <header className="header-row wrap">
         <h1>{t.workbenchTitle}</h1>
-        <nav className="row" aria-label="Workbench navigation">
-          <button
-            type="button"
-            aria-current={tab === 'board' ? 'page' : undefined}
-            onClick={() => setTab('board')}
-          >
-            {t.navBoard}
-          </button>
-          <button
-            type="button"
-            aria-current={tab === 'onboarding' ? 'page' : undefined}
-            onClick={() => setTab('onboarding')}
-          >
-            {t.navOnboarding}
-          </button>
-          <button
-            type="button"
-            aria-current={tab === 'settings' ? 'page' : undefined}
-            onClick={() => setTab('settings')}
-          >
-            {t.navSettings}
-          </button>
-          <button
-            type="button"
-            aria-current={tab === 'doctor' ? 'page' : undefined}
-            onClick={() => setTab('doctor')}
-          >
-            {t.navDoctor}
-          </button>
-          <button
-            type="button"
-            aria-current={tab === 'about' ? 'page' : undefined}
-            onClick={() => setTab('about')}
-          >
-            {t.navAbout}
-          </button>
+        <nav className="segmented" aria-label="Workbench navigation">
+          {(
+            [
+              ['board', t.navBoard],
+              ['onboarding', t.navOnboarding],
+              ['settings', t.navSettings],
+              ['doctor', t.navDoctor],
+              ['about', t.navAbout],
+            ] as const
+          ).map(([id, label]) => (
+            <button
+              key={id}
+              type="button"
+              className={`segmented-btn ${tab === id ? 'segmented-active' : ''}`}
+              aria-current={tab === id ? 'page' : undefined}
+              onClick={() => setTab(id)}
+            >
+              {label}
+            </button>
+          ))}
         </nav>
       </header>
 
@@ -1080,913 +1077,1136 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       )}
 
       {tab === 'board' && (
-        <section className="card">
-          {boardCorrupted && (
-            <div className="row wrap">
-              <button
-                type="button"
-                onClick={async () => {
-                  await invoke('edl_recover_board', { action: 'restore_backup' });
-                  await loadBoard();
-                }}
-              >
-                Restore backup
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  await invoke('edl_recover_board', { action: 'start_fresh' });
-                  await loadBoard();
-                }}
-              >
-                Start fresh
-              </button>
-            </div>
-          )}
-
-          <form
-            className="row wrap"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void runSearchQueries([searchQuery]);
-            }}
-          >
-            <input
-              className="grow"
-              value={searchQuery}
-              onChange={(event) => setSearchQuery(event.target.value)}
-              placeholder={t.searchPlaceholder}
-              aria-label={t.searchPlaceholder}
-            />
-            <button type="submit">{t.searchBtn}</button>
-            {bootstrap.ai_destination !== null && (
-              <button
-                type="button"
-                disabled={!searchQuery.trim()}
-                onClick={async () => {
-                  try {
-                    const prev = await invoke<AiPreview>('ai_preview_request', {
-                      kind: 'search_plan',
-                      intent: searchQuery.trim(),
-                      scope: null,
-                      excludeInspected: false,
-                    });
-                    setAiPreview(prev);
-                    setErrorCode(null);
-                  } catch (err: unknown) {
-                    setErrorCode(parseErrorCode(err));
-                  }
-                }}
-              >
-                {t.aiSearchPlanBtn}
-              </button>
+        <div className="wb-grid">
+          <div className="wb-stage">
+            {boardCorrupted && (
+              <section className="card">
+                <div className="row wrap">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    onClick={async () => {
+                      await invoke('edl_recover_board', { action: 'restore_backup' });
+                      await loadBoard();
+                    }}
+                  >
+                    {t.boardRestoreBackup}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    onClick={async () => {
+                      await invoke('edl_recover_board', { action: 'start_fresh' });
+                      await loadBoard();
+                    }}
+                  >
+                    {t.boardStartFresh}
+                  </button>
+                </div>
+              </section>
             )}
-          </form>
 
-          <div className="row wrap">
-            <textarea
-              className="url-textarea grow"
-              value={pasteUrlsText}
-              onChange={(e) => setPasteUrlsText(e.target.value)}
-              placeholder={t.boardPasteUrlsPlaceholder}
-              aria-label={t.boardPasteUrlsPlaceholder}
-            />
-            <button
-              type="button"
-              disabled={!pasteUrlsText.trim()}
-              onClick={() => void loadPastedUrls()}
-            >
-              {t.boardAddUrls}
-            </button>
-          </div>
-
-          {candidates.length > 0 && (
-            <div className="tool-list">
-              <div className="header-row">
-                <span className="muted">
-                  {t.aiSelectedSources}: {aiSelectedKeys.length}
-                </span>
-                <button type="button" onClick={() => void probeTopCandidates()}>
-                  {t.boardProbeAll}
-                </button>
-              </div>
-              {candidates.map((cand) => {
-                const isProbing = Boolean(probingKeys[cand.source_key]);
-                const statusLabel = isProbing
-                  ? t.candidateStatusProbing
-                  : cand.detail === 'ready'
-                    ? t.candidateStatusReady
-                    : cand.detail === 'failed'
-                      ? t.candidateStatusFailed
-                      : t.candidateStatusNone;
-                return (
-                  <div key={cand.source_key} className="clip-row">
-                    {cand.detail === 'ready' && (
-                      <input
-                        type="checkbox"
-                        checked={aiSelectedKeys.includes(cand.source_key)}
-                        aria-label={cand.title}
-                        onChange={(e) => {
-                          setAiSelectedKeys((prev) =>
-                            e.target.checked
-                              ? [...prev, cand.source_key].slice(0, 10)
-                              : prev.filter((k) => k !== cand.source_key),
-                          );
-                        }}
-                      />
-                    )}
-                    {cand.thumb_token && (
-                      <img
-                        className="thumb-sm"
-                        src={mediaUrlForToken(bootstrap.os, cand.thumb_token)}
-                        alt=""
-                      />
-                    )}
-                    <strong className="ellipsis grow">{cand.title}</strong>
+            <section className="card">
+              <div className="header-row wrap">
+                <fieldset className="segmented" aria-label={t.searchBtn}>
+                  <button
+                    type="button"
+                    className={`segmented-btn ${sourceInputMode === 'search' ? 'segmented-active' : ''}`}
+                    onClick={() => setSourceInputMode('search')}
+                  >
+                    {t.sourceModeSearch}
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-btn ${sourceInputMode === 'urls' ? 'segmented-active' : ''}`}
+                    onClick={() => setSourceInputMode('urls')}
+                  >
+                    {t.sourceModeUrls}
+                  </button>
+                </fieldset>
+                {candidates.length > 0 && (
+                  <div className="row row-tight">
                     <span className="muted mono">
-                      {cand.duration_ms ? formatTime(cand.duration_ms) : '-'}
+                      {t.aiSelectedSources}: {aiSelectedKeys.length}
                     </span>
-                    <span className="badge">{statusLabel}</span>
                     <button
                       type="button"
-                      disabled={isProbing}
-                      onClick={() => {
-                        const existing = probedMap[cand.source_key];
-                        if (existing) {
-                          setSelectedClipId(null);
-                          setClipDraftRange(null);
-                          void activateSource(existing, 0);
-                        } else {
-                          void probeCandidate(cand, true);
+                      className="btn-sm"
+                      onClick={() => void probeTopCandidates()}
+                    >
+                      {t.boardProbeAll}
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {sourceInputMode === 'search' ? (
+                <form
+                  className="row wrap"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void runSearchQueries([searchQuery]);
+                  }}
+                >
+                  <input
+                    className="grow"
+                    value={searchQuery}
+                    onChange={(event) => setSearchQuery(event.target.value)}
+                    placeholder={t.searchPlaceholder}
+                    aria-label={t.searchPlaceholder}
+                  />
+                  <button type="submit" className="btn-primary" disabled={!searchQuery.trim()}>
+                    {t.searchBtn}
+                  </button>
+                  {bootstrap.ai_destination !== null && (
+                    <button
+                      type="button"
+                      disabled={!searchQuery.trim()}
+                      onClick={async () => {
+                        try {
+                          const prev = await invoke<AiPreview>('ai_preview_request', {
+                            kind: 'search_plan',
+                            intent: searchQuery.trim(),
+                            scope: null,
+                            excludeInspected: false,
+                          });
+                          setAiPreview(prev);
+                          setErrorCode(null);
+                        } catch (err: unknown) {
+                          setErrorCode(parseErrorCode(err));
                         }
                       }}
                     >
-                      {t.probeSource}
+                      {t.aiSearchPlanBtn}
                     </button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-
-          {aiPreview && (
-            <div className="job-card">
-              <div className="row wrap">
-                <span className="badge">
-                  {aiPreview.destination.provider}/{aiPreview.destination.model}
-                </span>
-                <span className="muted mono">~{aiPreview.est_tokens} tok</span>
-                {aiPreview.redaction_count > 0 && (
-                  <span className="badge">redacted: {aiPreview.redaction_count}</span>
-                )}
-                {aiPreview.coverage.map((cov) => (
-                  <span key={cov.source_key} className="muted mono">
-                    {cov.source_key}: {Math.round(cov.cumulative_pct)}%
-                  </span>
-                ))}
-              </div>
-              <pre className="preview-payload mono">{aiPreview.payload_preview.slice(0, 600)}</pre>
-              <div className="row">
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      const reqId = await invoke<string>('ai_submit', {
-                        previewId: aiPreview.preview_id,
-                      });
-                      setAiRequestId(reqId);
-                      setAiPreview(null);
-                      setErrorCode(null);
-                    } catch (err: unknown) {
-                      setErrorCode(parseErrorCode(err));
-                    }
-                  }}
-                >
-                  {t.aiSubmitBtn}
-                </button>
-                <button type="button" onClick={() => setAiPreview(null)}>
-                  {t.cancel}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {aiResult?.plan && (
-            <div className="job-card">
-              <div className="header-row wrap">
-                <strong>{aiResult.plan.queries.map((q) => q.q).join(' · ')}</strong>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const queries = aiResult.plan?.queries.map((q) => q.q) ?? [];
-                    const terms = aiResult.plan?.terms.map((item) => item.t).join(' ') ?? '';
-                    if (terms) setLocalTerm(terms);
-                    void runSearchQueries(queries);
-                  }}
-                >
-                  {t.aiSearchPlanRun}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {selectedSource && (
-            <div className="card">
-              <div className="header-row wrap">
-                <strong className="ellipsis">
-                  {selectedClip
-                    ? `${t.boardPreviewTitle}: ${selectedSource.title}`
-                    : selectedSource.title}
-                </strong>
-                <span className="mono">{formatTime(selectedSource.duration_ms)}</span>
-              </div>
-
-              {previewLoading && <p className="muted">{t.previewLoading}</p>}
-              {previewPath === 'proxy' && <span className="badge">{t.previewProxyActive}</span>}
-
-              <video
-                ref={videoRef}
-                className="player"
-                controls
-                src={previewToken ? mediaUrlForToken(bootstrap.os, previewToken) : undefined}
-                poster={
-                  selectedSource.thumb_token
-                    ? mediaUrlForToken(bootstrap.os, selectedSource.thumb_token)
-                    : undefined
-                }
-                onPlay={() => setPlaying(true)}
-                onPause={() => setPlaying(false)}
-                onLoadedMetadata={(event) => {
-                  const target = pendingSeekMsRef.current;
-                  if (target === null) return;
-                  if (
-                    selectedSource.preview_tier !== 'L' ||
-                    isTargetInPreviewWindow(target, previewWindow, selectedSource.duration_ms)
-                  ) {
-                    event.currentTarget.currentTime = Math.max(0, (target - mediaOriginMs) / 1000);
-                    pendingSeekMsRef.current = null;
-                  }
-                }}
-                onError={() => {
-                  if (selectedSource && previewToken && previewPath !== 'proxy') {
-                    pendingSeekMsRef.current ??= currentMs;
-                    void requestPreview(
-                      selectedSource,
-                      selectedSource.preview_tier === 'L'
-                        ? (previewWindow ??
-                            previewWindowForTarget(mediaOriginMs, selectedSource.duration_ms))
-                        : null,
-                      true,
-                    );
-                  }
-                }}
-                onTimeUpdate={(event) => {
-                  if (pendingSeekMsRef.current !== null || isScrubbingRef.current) return;
-                  const ms = mediaOriginMs + Math.round(event.currentTarget.currentTime * 1000);
-                  setCurrentMs(ms);
-                  if (abLoop && activeClipRange) {
-                    const target = loopPositionMs(ms, activeClipRange.inMs, activeClipRange.outMs);
-                    if (target !== null) {
-                      seekTo(target);
-                    }
-                  }
-                }}
-              >
-                <track kind="captions" />
-              </video>
-
-              <TrimTimeline
-                key={selectedSource.source_key}
-                os={bootstrap.os}
-                durationMs={selectedSource.duration_ms}
-                currentMs={currentMs}
-                inMs={activeClipRange?.inMs ?? 0}
-                outMs={activeClipRange?.outMs ?? Math.min(selectedSource.duration_ms, 30_000)}
-                activeHandle={activeHandle}
-                maxClipMs={MAX_BOARD_CLIP_MS}
-                heatmap={selectedSource.heatmap}
-                chapters={selectedSource.chapters}
-                previewWindow={previewWindow}
-                storyboards={storyboards}
-                t={t}
-                onActiveHandleChange={setActiveHandle}
-                onSeek={seekTo}
-                onScrub={scrubTo}
-                onRangeChange={(nextIn, nextOut) =>
-                  setClipDraftRange({ inMs: nextIn, outMs: nextOut })
-                }
-                onRangeCommit={(nextIn, nextOut) => {
-                  if (selectedClip) {
-                    commitClipRange(selectedClip.clip_id, nextIn, nextOut);
-                  }
-                }}
-                onSetIn={() => {
-                  if (!selectedSource) return;
-                  const base = activeClipRange ?? {
-                    inMs: 0,
-                    outMs: Math.min(selectedSource.duration_ms, 30_000),
-                  };
-                  const nextIn = Math.round(currentMs);
-                  if (base.outMs - nextIn >= 500 && base.outMs - nextIn <= MAX_BOARD_CLIP_MS) {
-                    setActiveHandle('in');
-                    setClipDraftRange({ inMs: nextIn, outMs: base.outMs });
-                    if (selectedClip) commitClipRange(selectedClip.clip_id, nextIn, base.outMs);
-                  }
-                }}
-                onSetOut={() => {
-                  if (!selectedSource) return;
-                  const base = activeClipRange ?? {
-                    inMs: 0,
-                    outMs: Math.min(selectedSource.duration_ms, 30_000),
-                  };
-                  const nextOut = Math.round(currentMs);
-                  if (nextOut - base.inMs >= 500 && nextOut - base.inMs <= MAX_BOARD_CLIP_MS) {
-                    setActiveHandle('out');
-                    setClipDraftRange({ inMs: base.inMs, outMs: nextOut });
-                    if (selectedClip) commitClipRange(selectedClip.clip_id, base.inMs, nextOut);
-                  }
-                }}
-                onStepFrame={stepFrame}
-                onPlaySelection={() => {
-                  const start = activeClipRange?.inMs ?? 0;
-                  seekTo(start);
-                  void videoRef.current?.play();
-                }}
-              />
-
-              <div className="row wrap">
-                <label className="row">
-                  <span>{t.playbackRate}</span>
-                  <select
-                    value={playbackRate}
-                    onChange={(event) =>
-                      setPlaybackRate(Number(event.target.value) as PlaybackRate)
-                    }
-                  >
-                    {PLAYBACK_RATES.map((rate) => (
-                      <option key={rate} value={rate}>
-                        {rate}x
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <button type="button" onClick={() => setAbLoop((prev) => !prev)}>
-                  {abLoop ? t.abLoopOn : t.abLoopOff}
-                </button>
-                {selectedClip ? (
-                  <label className="row grow">
-                    <span>{t.boardClipLabel}</span>
-                    <input
-                      className="grow"
-                      value={clipLabelDraft}
-                      onChange={(e) => setClipLabelDraft(e.target.value)}
-                      onBlur={() => {
-                        if (clipLabelDraft !== selectedClip.label) {
-                          void applyBoardOps([
-                            {
-                              op: 'set_clip_label',
-                              clip_id: selectedClip.clip_id,
-                              label: clipLabelDraft,
-                            },
-                          ]);
-                        }
-                      }}
-                    />
-                  </label>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const range = activeClipRange ?? {
-                        inMs: 0,
-                        outMs: Math.min(selectedSource.duration_ms, 30_000),
-                      };
-                      void applyBoardOps([
-                        {
-                          op: 'add_clip',
-                          source: { source_key: selectedSource.source_key },
-                          in_ms: range.inMs,
-                          out_ms: range.outMs,
-                          label: null,
-                          before_clip_id: null,
-                        },
-                      ]);
-                    }}
-                  >
-                    {t.sendToWorkbench}
-                  </button>
-                )}
-              </div>
-
-              <div className="row wrap">
-                <input
-                  className="grow"
-                  value={aiIntent}
-                  onChange={(event) => setAiIntent(event.target.value)}
-                  placeholder={t.aiQuickPlaceholder}
-                />
-                {aiRequestId ? (
-                  <button
-                    type="button"
-                    onClick={() => void invoke('ai_cancel', { requestId: aiRequestId })}
-                  >
-                    {t.aiCancelBtn}
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={!aiIntent.trim()}
-                    onClick={() => void requestSegmentAiPreview(false)}
-                  >
-                    {t.aiPreviewBtn}
-                  </button>
-                )}
-              </div>
-
-              {aiResult && aiResult.kind === 'segment_proposal' && (
-                <div className="tool-list">
-                  <div className="row wrap muted mono">
-                    {aiResult.actual_usage && (
-                      <span>
-                        {t.aiActualUsage}: {aiResult.actual_usage.input}/
-                        {aiResult.actual_usage.output}
-                      </span>
-                    )}
-                    {aiResult.dropped_count > 0 && (
-                      <span>
-                        {t.aiDroppedCount}: {aiResult.dropped_count}
-                      </span>
-                    )}
-                    {hasRemainingCoverage && (
-                      <button type="button" onClick={() => void requestSegmentAiPreview(true)}>
-                        {t.aiCheckMoreTranscript}
-                      </button>
-                    )}
-                  </div>
-                  {!aiResult.proposals || aiResult.proposals.length === 0 ? (
-                    <p className="muted">{t.aiNoProposals}</p>
-                  ) : (
-                    aiResult.proposals.map((prop) => {
-                      const edit = proposalEdits[prop.proposal_id] ?? {
-                        start: formatTime(prop.in_ms),
-                        end: formatTime(prop.out_ms),
-                      };
-                      return (
-                        <div key={prop.proposal_id} className="job-card">
-                          <div className="header-row wrap">
-                            <strong>{prop.label}</strong>
-                            <div className="row wrap">
-                              <span className="badge mono">
-                                {t.aiConfidenceLabel}: {Math.round(prop.confidence * 100)}%
-                              </span>
-                              {prop.weak_evidence && (
-                                <span className="warn">{t.aiWeakEvidence}</span>
-                              )}
-                            </div>
-                          </div>
-                          <p className="muted">{prop.reason}</p>
-                          <div className="row wrap">
-                            {prop.evidence.map((ev) => (
-                              <button
-                                key={`${prop.proposal_id}-${ev.at_ms}`}
-                                type="button"
-                                className="pill-btn mono"
-                                title={ev.text}
-                                onClick={() => void jumpToSourceAt(prop.source_key, ev.at_ms)}
-                              >
-                                {formatTime(ev.at_ms)}
-                              </button>
-                            ))}
-                          </div>
-                          <div className="row wrap">
-                            <input
-                              className="mono"
-                              value={edit.start}
-                              aria-label={t.startTime}
-                              onChange={(e) =>
-                                setProposalEdits((prev) => ({
-                                  ...prev,
-                                  [prop.proposal_id]: { ...edit, start: e.target.value },
-                                }))
-                              }
-                            />
-                            <input
-                              className="mono"
-                              value={edit.end}
-                              aria-label={t.endTime}
-                              onChange={(e) =>
-                                setProposalEdits((prev) => ({
-                                  ...prev,
-                                  [prop.proposal_id]: { ...edit, end: e.target.value },
-                                }))
-                              }
-                            />
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const parsedIn = parseTime(edit.start);
-                                const parsedOut = parseTime(edit.end);
-                                const changed =
-                                  parsedIn !== null &&
-                                  parsedOut !== null &&
-                                  (parsedIn !== prop.in_ms || parsedOut !== prop.out_ms);
-                                void applyBoardOps([
-                                  {
-                                    op: 'accept_proposal',
-                                    request_id: aiResult.request_id,
-                                    items: [
-                                      {
-                                        proposal_id: prop.proposal_id,
-                                        user_range: changed
-                                          ? { in_ms: parsedIn, out_ms: parsedOut }
-                                          : null,
-                                      },
-                                    ],
-                                  },
-                                ]);
-                              }}
-                            >
-                              {t.aiAcceptProposal}
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })
                   )}
+                </form>
+              ) : (
+                <div className="row wrap">
+                  <textarea
+                    className="url-textarea grow"
+                    value={pasteUrlsText}
+                    onChange={(e) => setPasteUrlsText(e.target.value)}
+                    placeholder={t.boardPasteUrlsPlaceholder}
+                    aria-label={t.boardPasteUrlsPlaceholder}
+                  />
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!pasteUrlsText.trim()}
+                    onClick={() => void loadPastedUrls()}
+                  >
+                    {t.boardAddUrls}
+                  </button>
                 </div>
               )}
 
-              <TranscriptPanel
-                cues={cues}
-                subtitles={selectedSource.subtitles}
-                selectedLang={transcriptLang}
-                currentMs={currentMs}
-                playing={playing}
-                durationMs={selectedSource.duration_ms}
-                searchQuery={localTerm}
-                hits={hits}
-                t={t}
-                onSearchQueryChange={setLocalTerm}
-                onRunLocalSearch={async () => {
-                  const foundHits = await invoke<Hit[]>('transcript_search_local', {
-                    sourceKey: selectedSource.source_key,
-                    terms: localTerm
-                      .split(/\s+/)
-                      .map((s) => s.trim())
-                      .filter(Boolean),
-                  });
-                  setHits(foundHits);
-                }}
-                onSelectTrack={(lang) => void loadTranscript(selectedSource, lang)}
-                onSeek={seekTo}
-                onSelectRange={(nextIn, nextOut) => {
-                  if (selectedClip) {
-                    setClipDraftRange({ inMs: nextIn, outMs: nextOut });
-                    commitClipRange(selectedClip.clip_id, nextIn, nextOut);
-                  } else {
-                    void applyBoardOps([
-                      {
-                        op: 'add_clip',
-                        source: { source_key: selectedSource.source_key },
-                        in_ms: nextIn,
-                        out_ms: nextOut,
-                        label: null,
-                        before_clip_id: null,
-                      },
-                    ]);
-                  }
-                }}
-                onSnapCurrentRange={
-                  selectedClip
-                    ? () => {
-                        const base = activeClipRange ?? {
-                          inMs: selectedClip.in_ms,
-                          outMs: selectedClip.out_ms,
-                        };
-                        const snapped = snapRangeToCues(
-                          cues,
-                          base.inMs,
-                          base.outMs,
-                          selectedSource.duration_ms,
-                          MAX_BOARD_CLIP_MS,
-                        );
-                        if (!snapped) return;
-                        setClipDraftRange({ inMs: snapped.inMs, outMs: snapped.outMs });
-                        commitClipRange(selectedClip.clip_id, snapped.inMs, snapped.outMs);
-                      }
-                    : undefined
-                }
-                onExportSrt={() =>
-                  void invoke('transcript_export_srt', {
-                    sourceKey: selectedSource.source_key,
-                    lang: transcriptLang || null,
-                    range: activeClipRange
-                      ? { in_ms: activeClipRange.inMs, out_ms: activeClipRange.outMs }
-                      : null,
-                  }).catch((err: unknown) => setErrorCode(parseErrorCode(err)))
-                }
-              />
-            </div>
-          )}
-
-          <div className="row wrap">
-            <button
-              type="button"
-              onClick={() => {
-                cancelPendingNudge();
-                setClipDraftRange(null);
-                void invoke('edl_undo');
-              }}
-            >
-              {t.boardUndo}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                cancelPendingNudge();
-                setClipDraftRange(null);
-                void invoke('edl_redo');
-              }}
-            >
-              {t.boardRedo}
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                void invoke('edl_export_file').catch((err: unknown) =>
-                  setErrorCode(parseErrorCode(err)),
-                )
-              }
-            >
-              {t.boardExport}
-            </button>
-            <button
-              type="button"
-              onClick={() =>
-                void invoke('edl_import_file').catch((err: unknown) =>
-                  setErrorCode(parseErrorCode(err)),
-                )
-              }
-            >
-              {t.boardImport}
-            </button>
-            <button
-              type="button"
-              disabled={!board || board.edl.sequence.length === 0}
-              onClick={() =>
-                void invoke('edl_export_nle', { format: 'fcpxml' }).catch((err: unknown) =>
-                  setErrorCode(parseErrorCode(err)),
-                )
-              }
-            >
-              {t.boardExportFcpxml}
-            </button>
-            <button
-              type="button"
-              disabled={!board || board.edl.sequence.length === 0}
-              onClick={() =>
-                void invoke('edl_export_nle', { format: 'srt' }).catch((err: unknown) =>
-                  setErrorCode(parseErrorCode(err)),
-                )
-              }
-            >
-              {t.boardExportSrt}
-            </button>
-            <span className="muted mono">
-              {t.boardTotalDuration}: {formatTime(totalBoardDurationMs)}
-            </span>
-          </div>
-
-          {board && (
-            <>
-              <div className="row wrap">
-                <label className="row">
-                  <span>{t.exportMode}</span>
-                  <select
-                    value={board.edl.export.mode}
-                    onChange={(event) => {
-                      const mode = event.target.value as 'individual' | 'composite';
-                      const nextExport =
-                        mode === 'composite'
-                          ? {
-                              ...board.edl.export,
-                              mode,
-                              cut: 'precise',
-                              composite: board.edl.export.composite ?? {
-                                frame: { kind: 'match_first_clip', short_edge: 1080 },
-                                fps: { kind: 'match_first_clip' },
-                                fit: 'blur_pad',
-                                video_codec: 'h264',
-                                audio_codec: 'aac',
-                                container: 'mp4',
-                              },
+              {candidates.length > 0 && (
+                <div className="wb-scroll-list">
+                  {candidates.map((cand) => {
+                    const isProbing = Boolean(probingKeys[cand.source_key]);
+                    const statusLabel = isProbing
+                      ? t.candidateStatusProbing
+                      : cand.detail === 'ready'
+                        ? t.candidateStatusReady
+                        : cand.detail === 'failed'
+                          ? t.candidateStatusFailed
+                          : t.candidateStatusNone;
+                    const statusTone =
+                      cand.detail === 'ready'
+                        ? 'badge-success'
+                        : cand.detail === 'failed'
+                          ? 'badge-danger'
+                          : isProbing
+                            ? 'badge-accent'
+                            : '';
+                    return (
+                      <div key={cand.source_key} className="clip-row">
+                        {cand.detail === 'ready' && (
+                          <input
+                            type="checkbox"
+                            checked={aiSelectedKeys.includes(cand.source_key)}
+                            aria-label={cand.title}
+                            onChange={(e) => {
+                              setAiSelectedKeys((prev) =>
+                                e.target.checked
+                                  ? [...prev, cand.source_key].slice(0, 10)
+                                  : prev.filter((k) => k !== cand.source_key),
+                              );
+                            }}
+                          />
+                        )}
+                        {cand.thumb_token && (
+                          <img
+                            className="thumb-sm"
+                            src={mediaUrlForToken(bootstrap.os, cand.thumb_token)}
+                            alt=""
+                          />
+                        )}
+                        <strong className="ellipsis grow" title={cand.title}>
+                          {cand.title}
+                        </strong>
+                        <span className="muted mono">
+                          {cand.duration_ms ? formatTime(cand.duration_ms) : '-'}
+                        </span>
+                        <span className={`badge ${statusTone}`}>{statusLabel}</span>
+                        <button
+                          type="button"
+                          className="btn-sm"
+                          disabled={isProbing}
+                          onClick={() => {
+                            const existing = probedMap[cand.source_key];
+                            if (existing) {
+                              setSelectedClipId(null);
+                              setClipDraftRange(null);
+                              void activateSource(existing, 0);
+                            } else {
+                              void probeCandidate(cand, true);
                             }
-                          : { ...board.edl.export, mode };
-                      void applyBoardOps([{ op: 'set_export', export: nextExport }]);
+                          }}
+                        >
+                          {t.probeSource}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            {aiPreview && (
+              <section className="job-card">
+                <div className="row wrap">
+                  <span className="badge badge-accent">
+                    {aiPreview.destination.provider}/{aiPreview.destination.model}
+                  </span>
+                  <span className="muted mono">~{aiPreview.est_tokens} tok</span>
+                  {aiPreview.redaction_count > 0 && (
+                    <span className="badge">redacted: {aiPreview.redaction_count}</span>
+                  )}
+                  {aiPreview.coverage.map((cov) => (
+                    <span key={cov.source_key} className="muted mono">
+                      {cov.source_key}: {Math.round(cov.cumulative_pct)}%
+                    </span>
+                  ))}
+                </div>
+                <pre className="preview-payload mono">
+                  {aiPreview.payload_preview.slice(0, 600)}
+                </pre>
+                <div className="row">
+                  <button
+                    type="button"
+                    className="btn-primary btn-sm"
+                    onClick={async () => {
+                      try {
+                        const reqId = await invoke<string>('ai_submit', {
+                          previewId: aiPreview.preview_id,
+                        });
+                        setAiRequestId(reqId);
+                        setAiPreview(null);
+                        setErrorCode(null);
+                      } catch (err: unknown) {
+                        setErrorCode(parseErrorCode(err));
+                      }
                     }}
                   >
-                    <option value="individual">{t.modeIndividual}</option>
-                    <option value="composite">{t.modeComposite}</option>
-                  </select>
-                </label>
+                    {t.aiSubmitBtn}
+                  </button>
+                  <button type="button" className="btn-sm" onClick={() => setAiPreview(null)}>
+                    {t.cancel}
+                  </button>
+                </div>
+              </section>
+            )}
 
-                {board.edl.export.mode === 'individual' && (
-                  <label className="row">
-                    <span>{t.cutMode}</span>
+            {aiResult?.plan && (
+              <section className="job-card">
+                <div className="header-row wrap">
+                  <strong>{aiResult.plan.queries.map((q) => q.q).join(' · ')}</strong>
+                  <button
+                    type="button"
+                    className="btn-primary btn-sm"
+                    onClick={() => {
+                      const queries = aiResult.plan?.queries.map((q) => q.q) ?? [];
+                      const terms = aiResult.plan?.terms.map((item) => item.t).join(' ') ?? '';
+                      if (terms) setLocalTerm(terms);
+                      void runSearchQueries(queries);
+                    }}
+                  >
+                    {t.aiSearchPlanRun}
+                  </button>
+                </div>
+              </section>
+            )}
+
+            {selectedSource ? (
+              <section className="card">
+                <div className="header-row wrap">
+                  <strong className="ellipsis grow" title={selectedSource.title}>
+                    {selectedClip
+                      ? `${t.boardPreviewTitle}: ${selectedSource.title}`
+                      : selectedSource.title}
+                  </strong>
+                  <div className="row row-tight">
+                    {previewPath === 'proxy' && (
+                      <span className="badge">{t.previewProxyActive}</span>
+                    )}
+                    <span className="badge mono">{formatTime(selectedSource.duration_ms)}</span>
+                  </div>
+                </div>
+
+                {previewLoading && <p className="muted">{t.previewLoading}</p>}
+
+                <video
+                  ref={videoRef}
+                  className="player"
+                  controls
+                  src={previewToken ? mediaUrlForToken(bootstrap.os, previewToken) : undefined}
+                  poster={
+                    selectedSource.thumb_token
+                      ? mediaUrlForToken(bootstrap.os, selectedSource.thumb_token)
+                      : undefined
+                  }
+                  onPlay={() => setPlaying(true)}
+                  onPause={() => setPlaying(false)}
+                  onLoadedMetadata={(event) => {
+                    const target = pendingSeekMsRef.current;
+                    if (target === null) return;
+                    if (
+                      selectedSource.preview_tier !== 'L' ||
+                      isTargetInPreviewWindow(target, previewWindow, selectedSource.duration_ms)
+                    ) {
+                      event.currentTarget.currentTime = Math.max(
+                        0,
+                        (target - mediaOriginMs) / 1000,
+                      );
+                      pendingSeekMsRef.current = null;
+                    }
+                  }}
+                  onError={() => {
+                    if (selectedSource && previewToken && previewPath !== 'proxy') {
+                      pendingSeekMsRef.current ??= currentMs;
+                      void requestPreview(
+                        selectedSource,
+                        selectedSource.preview_tier === 'L'
+                          ? (previewWindow ??
+                              previewWindowForTarget(mediaOriginMs, selectedSource.duration_ms))
+                          : null,
+                        true,
+                      );
+                    }
+                  }}
+                  onTimeUpdate={(event) => {
+                    if (pendingSeekMsRef.current !== null || isScrubbingRef.current) return;
+                    const ms = mediaOriginMs + Math.round(event.currentTarget.currentTime * 1000);
+                    setCurrentMs(ms);
+                    if (abLoop && activeClipRange) {
+                      const target = loopPositionMs(
+                        ms,
+                        activeClipRange.inMs,
+                        activeClipRange.outMs,
+                      );
+                      if (target !== null) {
+                        seekTo(target);
+                      }
+                    }
+                  }}
+                >
+                  <track kind="captions" />
+                </video>
+
+                <TrimTimeline
+                  key={selectedSource.source_key}
+                  os={bootstrap.os}
+                  durationMs={selectedSource.duration_ms}
+                  currentMs={currentMs}
+                  inMs={activeClipRange?.inMs ?? 0}
+                  outMs={activeClipRange?.outMs ?? Math.min(selectedSource.duration_ms, 30_000)}
+                  activeHandle={activeHandle}
+                  maxClipMs={MAX_BOARD_CLIP_MS}
+                  heatmap={selectedSource.heatmap}
+                  chapters={selectedSource.chapters}
+                  previewWindow={previewWindow}
+                  storyboards={storyboards}
+                  t={t}
+                  onActiveHandleChange={setActiveHandle}
+                  onSeek={seekTo}
+                  onScrub={scrubTo}
+                  onRangeChange={(nextIn, nextOut) =>
+                    setClipDraftRange({ inMs: nextIn, outMs: nextOut })
+                  }
+                  onRangeCommit={(nextIn, nextOut) => {
+                    if (selectedClip) {
+                      commitClipRange(selectedClip.clip_id, nextIn, nextOut);
+                    }
+                  }}
+                  onSetIn={() => {
+                    if (!selectedSource) return;
+                    const base = activeClipRange ?? {
+                      inMs: 0,
+                      outMs: Math.min(selectedSource.duration_ms, 30_000),
+                    };
+                    const nextIn = Math.round(currentMs);
+                    if (base.outMs - nextIn >= 500 && base.outMs - nextIn <= MAX_BOARD_CLIP_MS) {
+                      setActiveHandle('in');
+                      setClipDraftRange({ inMs: nextIn, outMs: base.outMs });
+                      if (selectedClip) commitClipRange(selectedClip.clip_id, nextIn, base.outMs);
+                    }
+                  }}
+                  onSetOut={() => {
+                    if (!selectedSource) return;
+                    const base = activeClipRange ?? {
+                      inMs: 0,
+                      outMs: Math.min(selectedSource.duration_ms, 30_000),
+                    };
+                    const nextOut = Math.round(currentMs);
+                    if (nextOut - base.inMs >= 500 && nextOut - base.inMs <= MAX_BOARD_CLIP_MS) {
+                      setActiveHandle('out');
+                      setClipDraftRange({ inMs: base.inMs, outMs: nextOut });
+                      if (selectedClip) commitClipRange(selectedClip.clip_id, base.inMs, nextOut);
+                    }
+                  }}
+                  onStepFrame={stepFrame}
+                  onPlaySelection={() => {
+                    const start = activeClipRange?.inMs ?? 0;
+                    seekTo(start);
+                    void videoRef.current?.play();
+                  }}
+                />
+
+                <div className="row wrap">
+                  <label className="row row-tight">
+                    <span className="field-label">{t.playbackRate}</span>
                     <select
-                      value={board.edl.export.cut}
-                      onChange={(e) =>
+                      value={playbackRate}
+                      onChange={(event) =>
+                        setPlaybackRate(Number(event.target.value) as PlaybackRate)
+                      }
+                    >
+                      {PLAYBACK_RATES.map((rate) => (
+                        <option key={rate} value={rate}>
+                          {rate}x
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <button
+                    type="button"
+                    className={`pill-btn ${abLoop ? 'pill-active' : ''}`}
+                    onClick={() => setAbLoop((prev) => !prev)}
+                  >
+                    {abLoop ? t.abLoopOn : t.abLoopOff}
+                  </button>
+                  {selectedClip ? (
+                    <label className="row grow">
+                      <span className="field-label">{t.boardClipLabel}</span>
+                      <input
+                        className="grow"
+                        value={clipLabelDraft}
+                        onChange={(e) => setClipLabelDraft(e.target.value)}
+                        onBlur={() => {
+                          if (clipLabelDraft !== selectedClip.label) {
+                            void applyBoardOps([
+                              {
+                                op: 'set_clip_label',
+                                clip_id: selectedClip.clip_id,
+                                label: clipLabelDraft,
+                              },
+                            ]);
+                          }
+                        }}
+                      />
+                    </label>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn-primary"
+                      onClick={() => {
+                        const range = activeClipRange ?? {
+                          inMs: 0,
+                          outMs: Math.min(selectedSource.duration_ms, 30_000),
+                        };
+                        void applyBoardOps([
+                          {
+                            op: 'add_clip',
+                            source: { source_key: selectedSource.source_key },
+                            in_ms: range.inMs,
+                            out_ms: range.outMs,
+                            label: null,
+                            before_clip_id: null,
+                          },
+                        ]);
+                      }}
+                    >
+                      {t.sendToWorkbench}
+                    </button>
+                  )}
+                </div>
+
+                {(bootstrap.ai_destination !== null || aiResult?.kind === 'segment_proposal') && (
+                  <fieldset className="segmented" aria-label={t.transcriptSection}>
+                    <button
+                      type="button"
+                      className={`segmented-btn ${stageSubTab === 'transcript' ? 'segmented-active' : ''}`}
+                      onClick={() => setStageSubTab('transcript')}
+                    >
+                      {t.stageTabTranscript} ({cues.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`segmented-btn ${stageSubTab === 'ai' ? 'segmented-active' : ''}`}
+                      onClick={() => setStageSubTab('ai')}
+                    >
+                      {t.stageTabAi}
+                    </button>
+                  </fieldset>
+                )}
+
+                {stageSubTab === 'ai' &&
+                  (bootstrap.ai_destination !== null || aiResult?.kind === 'segment_proposal') && (
+                    <div className="tool-list">
+                      <div className="row wrap">
+                        <input
+                          className="grow"
+                          value={aiIntent}
+                          onChange={(event) => setAiIntent(event.target.value)}
+                          placeholder={t.aiQuickPlaceholder}
+                        />
+                        {aiRequestId ? (
+                          <button
+                            type="button"
+                            className="btn-danger"
+                            onClick={() => void invoke('ai_cancel', { requestId: aiRequestId })}
+                          >
+                            {t.aiCancelBtn}
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn-primary"
+                            disabled={!aiIntent.trim()}
+                            onClick={() => void requestSegmentAiPreview(false)}
+                          >
+                            {t.aiPreviewBtn}
+                          </button>
+                        )}
+                      </div>
+
+                      {aiResult && aiResult.kind === 'segment_proposal' && (
+                        <div className="tool-list">
+                          <div className="row wrap muted mono">
+                            {aiResult.actual_usage && (
+                              <span>
+                                {t.aiActualUsage}: {aiResult.actual_usage.input}/
+                                {aiResult.actual_usage.output}
+                              </span>
+                            )}
+                            {aiResult.dropped_count > 0 && (
+                              <span>
+                                {t.aiDroppedCount}: {aiResult.dropped_count}
+                              </span>
+                            )}
+                            {hasRemainingCoverage && (
+                              <button
+                                type="button"
+                                className="btn-sm"
+                                onClick={() => void requestSegmentAiPreview(true)}
+                              >
+                                {t.aiCheckMoreTranscript}
+                              </button>
+                            )}
+                          </div>
+                          {!aiResult.proposals || aiResult.proposals.length === 0 ? (
+                            <p className="muted">{t.aiNoProposals}</p>
+                          ) : (
+                            aiResult.proposals.map((prop) => {
+                              const edit = proposalEdits[prop.proposal_id] ?? {
+                                start: formatTime(prop.in_ms),
+                                end: formatTime(prop.out_ms),
+                              };
+                              return (
+                                <div key={prop.proposal_id} className="job-card">
+                                  <div className="header-row wrap">
+                                    <strong>{prop.label}</strong>
+                                    <div className="row wrap">
+                                      <span className="badge mono">
+                                        {t.aiConfidenceLabel}: {Math.round(prop.confidence * 100)}%
+                                      </span>
+                                      {prop.weak_evidence && (
+                                        <span className="warn">{t.aiWeakEvidence}</span>
+                                      )}
+                                    </div>
+                                  </div>
+                                  <p className="muted">{prop.reason}</p>
+                                  <div className="row wrap">
+                                    {prop.evidence.map((ev) => (
+                                      <button
+                                        key={`${prop.proposal_id}-${ev.at_ms}`}
+                                        type="button"
+                                        className="pill-btn mono"
+                                        title={ev.text}
+                                        onClick={() =>
+                                          void jumpToSourceAt(prop.source_key, ev.at_ms)
+                                        }
+                                      >
+                                        {formatTime(ev.at_ms)}
+                                      </button>
+                                    ))}
+                                  </div>
+                                  <div className="row wrap">
+                                    <input
+                                      className="mono time-input"
+                                      value={edit.start}
+                                      aria-label={t.startTime}
+                                      onChange={(e) =>
+                                        setProposalEdits((prev) => ({
+                                          ...prev,
+                                          [prop.proposal_id]: { ...edit, start: e.target.value },
+                                        }))
+                                      }
+                                    />
+                                    <input
+                                      className="mono time-input"
+                                      value={edit.end}
+                                      aria-label={t.endTime}
+                                      onChange={(e) =>
+                                        setProposalEdits((prev) => ({
+                                          ...prev,
+                                          [prop.proposal_id]: { ...edit, end: e.target.value },
+                                        }))
+                                      }
+                                    />
+                                    <button
+                                      type="button"
+                                      className="btn-primary btn-sm"
+                                      onClick={() => {
+                                        const parsedIn = parseTime(edit.start);
+                                        const parsedOut = parseTime(edit.end);
+                                        const changed =
+                                          parsedIn !== null &&
+                                          parsedOut !== null &&
+                                          (parsedIn !== prop.in_ms || parsedOut !== prop.out_ms);
+                                        void applyBoardOps([
+                                          {
+                                            op: 'accept_proposal',
+                                            request_id: aiResult.request_id,
+                                            items: [
+                                              {
+                                                proposal_id: prop.proposal_id,
+                                                user_range: changed
+                                                  ? { in_ms: parsedIn, out_ms: parsedOut }
+                                                  : null,
+                                              },
+                                            ],
+                                          },
+                                        ]);
+                                      }}
+                                    >
+                                      {t.aiAcceptProposal}
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                {(stageSubTab === 'transcript' ||
+                  (bootstrap.ai_destination === null && aiResult?.kind !== 'segment_proposal')) && (
+                  <TranscriptPanel
+                    cues={cues}
+                    subtitles={selectedSource.subtitles}
+                    selectedLang={transcriptLang}
+                    currentMs={currentMs}
+                    playing={playing}
+                    durationMs={selectedSource.duration_ms}
+                    searchQuery={localTerm}
+                    hits={hits}
+                    t={t}
+                    onSearchQueryChange={setLocalTerm}
+                    onRunLocalSearch={async () => {
+                      const foundHits = await invoke<Hit[]>('transcript_search_local', {
+                        sourceKey: selectedSource.source_key,
+                        terms: localTerm
+                          .split(/\s+/)
+                          .map((s) => s.trim())
+                          .filter(Boolean),
+                      });
+                      setHits(foundHits);
+                    }}
+                    onSelectTrack={(lang) => void loadTranscript(selectedSource, lang)}
+                    onSeek={seekTo}
+                    onSelectRange={(nextIn, nextOut) => {
+                      if (selectedClip) {
+                        setClipDraftRange({ inMs: nextIn, outMs: nextOut });
+                        commitClipRange(selectedClip.clip_id, nextIn, nextOut);
+                      } else {
+                        void applyBoardOps([
+                          {
+                            op: 'add_clip',
+                            source: { source_key: selectedSource.source_key },
+                            in_ms: nextIn,
+                            out_ms: nextOut,
+                            label: null,
+                            before_clip_id: null,
+                          },
+                        ]);
+                      }
+                    }}
+                    onSnapCurrentRange={
+                      selectedClip
+                        ? () => {
+                            const base = activeClipRange ?? {
+                              inMs: selectedClip.in_ms,
+                              outMs: selectedClip.out_ms,
+                            };
+                            const snapped = snapRangeToCues(
+                              cues,
+                              base.inMs,
+                              base.outMs,
+                              selectedSource.duration_ms,
+                              MAX_BOARD_CLIP_MS,
+                            );
+                            if (!snapped) return;
+                            setClipDraftRange({ inMs: snapped.inMs, outMs: snapped.outMs });
+                            commitClipRange(selectedClip.clip_id, snapped.inMs, snapped.outMs);
+                          }
+                        : undefined
+                    }
+                    onExportSrt={() =>
+                      void invoke('transcript_export_srt', {
+                        sourceKey: selectedSource.source_key,
+                        lang: transcriptLang || null,
+                        range: activeClipRange
+                          ? { in_ms: activeClipRange.inMs, out_ms: activeClipRange.outMs }
+                          : null,
+                      }).catch((err: unknown) => setErrorCode(parseErrorCode(err)))
+                    }
+                  />
+                )}
+              </section>
+            ) : (
+              <section className="empty-state">
+                <h2>{t.boardPreviewTitle}</h2>
+                <p className="muted">
+                  {board && board.edl.sequence.length > 0
+                    ? t.boardSelectClipHint
+                    : t.boardClipsEmpty}
+                </p>
+              </section>
+            )}
+          </div>
+
+          <aside className="wb-rail">
+            <section className="card">
+              <div className="header-row wrap">
+                <div className="row row-tight">
+                  <h2>
+                    {t.boardClipsHeading} ({board?.edl.sequence.length ?? 0})
+                  </h2>
+                  <span className="badge mono">
+                    {t.boardTotalDuration}: {formatTime(totalBoardDurationMs)}
+                  </span>
+                </div>
+                <div className="row row-tight">
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    onClick={() => {
+                      cancelPendingNudge();
+                      setClipDraftRange(null);
+                      void invoke('edl_undo');
+                    }}
+                  >
+                    {t.boardUndo}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    onClick={() => {
+                      cancelPendingNudge();
+                      setClipDraftRange(null);
+                      void invoke('edl_redo');
+                    }}
+                  >
+                    {t.boardRedo}
+                  </button>
+                </div>
+              </div>
+
+              {board && board.edl.sequence.length > 0 ? (
+                <div className="wb-scroll-list">
+                  {board.edl.sequence.map((clipId, index) => {
+                    const clip = board.edl.clips.find((c) => c.clip_id === clipId);
+                    if (!clip) return null;
+                    const src = board.edl.sources.find((s) => s.source_id === clip.source_id);
+                    const isSelected = selectedClipId === clip.clip_id;
+                    return (
+                      <div
+                        key={clip.clip_id}
+                        className={`clip-row ${isSelected ? 'clip-row-selected' : ''}`}
+                      >
+                        <strong className="mono muted">#{index + 1}</strong>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-sm ellipsis grow"
+                          style={{ justifyContent: 'flex-start' }}
+                          onClick={() => void selectClipForEdit(clip.clip_id)}
+                        >
+                          {clip.label || src?.title || clip.clip_id}
+                        </button>
+                        <span className="badge mono">
+                          {formatTime(clip.in_ms)}–{formatTime(clip.out_ms)}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn-sm"
+                          disabled={index === 0}
+                          onClick={() =>
+                            void applyBoardOps([
+                              {
+                                op: 'move_clip',
+                                clip_id: clip.clip_id,
+                                before_clip_id: board.edl.sequence[index - 1] ?? null,
+                              },
+                            ])
+                          }
+                        >
+                          {t.moveUp}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-sm"
+                          disabled={index === board.edl.sequence.length - 1}
+                          onClick={() =>
+                            void applyBoardOps([
+                              {
+                                op: 'move_clip',
+                                clip_id: clip.clip_id,
+                                before_clip_id: board.edl.sequence[index + 2] ?? null,
+                              },
+                            ])
+                          }
+                        >
+                          {t.moveDown}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-sm btn-danger"
+                          onClick={() => {
+                            if (selectedClipId === clip.clip_id) {
+                              setSelectedClipId(null);
+                              setClipDraftRange(null);
+                            }
+                            void applyBoardOps([{ op: 'remove_clip', clip_id: clip.clip_id }]);
+                          }}
+                        >
+                          {t.removeClip}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <p className="muted">{t.boardClipsEmpty}</p>
+              )}
+
+              <div className="row wrap row-tight">
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={() =>
+                    void invoke('edl_export_file').catch((err: unknown) =>
+                      setErrorCode(parseErrorCode(err)),
+                    )
+                  }
+                >
+                  {t.boardExport}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={() =>
+                    void invoke('edl_import_file').catch((err: unknown) =>
+                      setErrorCode(parseErrorCode(err)),
+                    )
+                  }
+                >
+                  {t.boardImport}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  disabled={!board || board.edl.sequence.length === 0}
+                  onClick={() =>
+                    void invoke('edl_export_nle', { format: 'fcpxml' }).catch((err: unknown) =>
+                      setErrorCode(parseErrorCode(err)),
+                    )
+                  }
+                >
+                  {t.boardExportFcpxml}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  disabled={!board || board.edl.sequence.length === 0}
+                  onClick={() =>
+                    void invoke('edl_export_nle', { format: 'srt' }).catch((err: unknown) =>
+                      setErrorCode(parseErrorCode(err)),
+                    )
+                  }
+                >
+                  {t.boardExportSrt}
+                </button>
+              </div>
+            </section>
+
+            {board && (
+              <section className="card">
+                <div className="header-row wrap">
+                  <h2>{t.boardExportHeading}</h2>
+                  <fieldset className="segmented" aria-label={t.exportMode}>
+                    <button
+                      type="button"
+                      className={`segmented-btn ${board.edl.export.mode === 'individual' ? 'segmented-active' : ''}`}
+                      onClick={() =>
                         void applyBoardOps([
                           {
                             op: 'set_export',
-                            export: { ...board.edl.export, cut: e.target.value as Cut },
+                            export: { ...board.edl.export, mode: 'individual' },
                           },
                         ])
                       }
                     >
-                      <option value="fast">{t.cutFast}</option>
-                      <option value="precise">{t.cutPrecise}</option>
+                      {t.modeIndividual}
+                    </button>
+                    <button
+                      type="button"
+                      className={`segmented-btn ${board.edl.export.mode === 'composite' ? 'segmented-active' : ''}`}
+                      onClick={() => {
+                        const nextExport = {
+                          ...board.edl.export,
+                          mode: 'composite' as const,
+                          cut: 'precise' as const,
+                          composite: board.edl.export.composite ?? {
+                            frame: { kind: 'match_first_clip' as const, short_edge: 1080 as const },
+                            fps: { kind: 'match_first_clip' as const },
+                            fit: 'blur_pad' as const,
+                            video_codec: 'h264' as const,
+                            audio_codec: 'aac' as const,
+                            container: 'mp4' as const,
+                          },
+                        };
+                        void applyBoardOps([{ op: 'set_export', export: nextExport }]);
+                      }}
+                    >
+                      {t.modeComposite}
+                    </button>
+                  </fieldset>
+                </div>
+
+                <div className="inspector-grid">
+                  {board.edl.export.mode === 'individual' && (
+                    <label className="field-stack">
+                      <span className="field-label">{t.cutMode}</span>
+                      <select
+                        value={board.edl.export.cut}
+                        onChange={(e) =>
+                          void applyBoardOps([
+                            {
+                              op: 'set_export',
+                              export: { ...board.edl.export, cut: e.target.value as Cut },
+                            },
+                          ])
+                        }
+                      >
+                        <option value="fast">{t.cutFast}</option>
+                        <option value="precise">{t.cutPrecise}</option>
+                      </select>
+                    </label>
+                  )}
+
+                  <label className="field-stack">
+                    <span className="field-label">{t.quality}</span>
+                    <select
+                      value={
+                        board.edl.export.quality === 'original'
+                          ? 'original'
+                          : String(board.edl.export.quality.max_short_edge)
+                      }
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        const quality: Quality =
+                          raw === 'original'
+                            ? 'original'
+                            : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
+                        void applyBoardOps([
+                          { op: 'set_export', export: { ...board.edl.export, quality } },
+                        ]);
+                      }}
+                    >
+                      <option value="original">{t.qualityOriginal}</option>
+                      {SHORT_EDGE_PRESETS.map((edge) => (
+                        <option key={edge} value={String(edge)}>
+                          {edge}p
+                        </option>
+                      ))}
                     </select>
                   </label>
-                )}
 
-                <label className="row">
-                  <span>{t.quality}</span>
-                  <select
-                    value={
-                      board.edl.export.quality === 'original'
-                        ? 'original'
-                        : String(board.edl.export.quality.max_short_edge)
-                    }
-                    onChange={(e) => {
-                      const raw = e.target.value;
-                      const quality: Quality =
-                        raw === 'original'
-                          ? 'original'
-                          : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
-                      void applyBoardOps([
-                        { op: 'set_export', export: { ...board.edl.export, quality } },
-                      ]);
-                    }}
-                  >
-                    <option value="original">{t.qualityOriginal}</option>
-                    {SHORT_EDGE_PRESETS.map((edge) => (
-                      <option key={edge} value={String(edge)}>
-                        {edge}p
-                      </option>
-                    ))}
-                  </select>
-                </label>
-
-                {board.edl.export.mode === 'composite' && board.edl.export.composite && (
-                  <>
-                    <label className="row">
-                      <span>{t.aspectRatio}</span>
-                      <select
-                        value={
-                          board.edl.export.composite.frame.kind === 'fixed'
-                            ? board.edl.export.composite.frame.aspect
-                            : 'match_first_clip'
-                        }
-                        onChange={(e) => {
-                          const comp = board.edl.export.composite;
-                          if (!comp) return;
-                          const shortEdge = (
-                            comp.frame.kind === 'fixed'
-                              ? Math.min(comp.frame.width, comp.frame.height)
-                              : comp.frame.short_edge
-                          ) as 2160 | 1440 | 1080 | 720 | 480;
-                          const validEdge = SHORT_EDGE_PRESETS.includes(shortEdge)
-                            ? shortEdge
-                            : 1080;
-                          const val = e.target.value;
-                          const nextFrame =
-                            val === 'match_first_clip'
-                              ? ({ kind: 'match_first_clip', short_edge: validEdge } as const)
-                              : buildFixedFrame(val as Aspect, validEdge);
-                          void applyBoardOps([
-                            {
-                              op: 'set_export',
-                              export: {
-                                ...board.edl.export,
-                                composite: { ...comp, frame: nextFrame },
-                              },
-                            },
-                          ]);
-                        }}
-                      >
-                        <option value="match_first_clip">{t.aspectMatchFirst}</option>
-                        <option value="16:9">16:9</option>
-                        <option value="9:16">9:16</option>
-                        <option value="1:1">1:1</option>
-                        <option value="4:5">4:5</option>
-                      </select>
-                    </label>
-
-                    <label className="row">
-                      <span>{t.resolutionShortEdge}</span>
-                      <select
-                        value={String(
-                          board.edl.export.composite.frame.kind === 'fixed'
-                            ? Math.min(
-                                board.edl.export.composite.frame.width,
-                                board.edl.export.composite.frame.height,
-                              )
-                            : board.edl.export.composite.frame.short_edge,
-                        )}
-                        onChange={(e) => {
-                          const comp = board.edl.export.composite;
-                          if (!comp) return;
-                          const edge = Number(e.target.value) as 2160 | 1440 | 1080 | 720 | 480;
-                          const nextFrame =
-                            comp.frame.kind === 'fixed'
-                              ? buildFixedFrame(comp.frame.aspect, edge)
-                              : ({ kind: 'match_first_clip', short_edge: edge } as const);
-                          void applyBoardOps([
-                            {
-                              op: 'set_export',
-                              export: {
-                                ...board.edl.export,
-                                composite: { ...comp, frame: nextFrame },
-                              },
-                            },
-                          ]);
-                        }}
-                      >
-                        {SHORT_EDGE_PRESETS.map((edge) => (
-                          <option key={edge} value={String(edge)}>
-                            {edge}p
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-
-                    <label className="row">
-                      <span>{t.frameRateLabel}</span>
-                      <select
-                        value={
-                          board.edl.export.composite.fps.kind === 'match_first_clip'
-                            ? 'match_first_clip'
-                            : `${board.edl.export.composite.fps.num}/${board.edl.export.composite.fps.den}`
-                        }
-                        onChange={(e) => {
-                          const comp = board.edl.export.composite;
-                          if (!comp) return;
-                          const val = e.target.value;
-                          let nextFps: Fps = { kind: 'match_first_clip' };
-                          if (val !== 'match_first_clip') {
-                            const [numStr, denStr] = val.split('/');
-                            nextFps = {
-                              kind: 'fixed',
-                              num: Number(numStr),
-                              den: Number(denStr),
-                            };
+                  {board.edl.export.mode === 'composite' && board.edl.export.composite && (
+                    <>
+                      <label className="field-stack">
+                        <span className="field-label">{t.aspectRatio}</span>
+                        <select
+                          value={
+                            board.edl.export.composite.frame.kind === 'fixed'
+                              ? board.edl.export.composite.frame.aspect
+                              : 'match_first_clip'
                           }
-                          void applyBoardOps([
-                            {
-                              op: 'set_export',
-                              export: {
-                                ...board.edl.export,
-                                composite: { ...comp, fps: nextFps },
+                          onChange={(e) => {
+                            const comp = board.edl.export.composite;
+                            if (!comp) return;
+                            const shortEdge = (
+                              comp.frame.kind === 'fixed'
+                                ? Math.min(comp.frame.width, comp.frame.height)
+                                : comp.frame.short_edge
+                            ) as 2160 | 1440 | 1080 | 720 | 480;
+                            const validEdge = SHORT_EDGE_PRESETS.includes(shortEdge)
+                              ? shortEdge
+                              : 1080;
+                            const val = e.target.value;
+                            const nextFrame =
+                              val === 'match_first_clip'
+                                ? ({ kind: 'match_first_clip', short_edge: validEdge } as const)
+                                : buildFixedFrame(val as Aspect, validEdge);
+                            void applyBoardOps([
+                              {
+                                op: 'set_export',
+                                export: {
+                                  ...board.edl.export,
+                                  composite: { ...comp, frame: nextFrame },
+                                },
                               },
-                            },
-                          ]);
-                        }}
-                      >
-                        <option value="match_first_clip">{t.fpsMatchFirst}</option>
-                        {FPS_PRESETS.map((preset) => (
-                          <option key={preset.label} value={`${preset.num}/${preset.den}`}>
-                            {preset.label} fps
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                            ]);
+                          }}
+                        >
+                          <option value="match_first_clip">{t.aspectMatchFirst}</option>
+                          <option value="16:9">16:9</option>
+                          <option value="9:16">9:16</option>
+                          <option value="1:1">1:1</option>
+                          <option value="4:5">4:5</option>
+                        </select>
+                      </label>
 
-                    <label className="row">
-                      <span>{t.fitMode}</span>
-                      <select
-                        value={board.edl.export.composite.fit}
-                        onChange={(event) => {
-                          const fit = event.target.value as Fit;
-                          if (!board.edl.export.composite) return;
-                          void applyBoardOps([
-                            {
-                              op: 'set_export',
-                              export: {
-                                ...board.edl.export,
-                                composite: { ...board.edl.export.composite, fit },
+                      <label className="field-stack">
+                        <span className="field-label">{t.resolutionShortEdge}</span>
+                        <select
+                          value={String(
+                            board.edl.export.composite.frame.kind === 'fixed'
+                              ? Math.min(
+                                  board.edl.export.composite.frame.width,
+                                  board.edl.export.composite.frame.height,
+                                )
+                              : board.edl.export.composite.frame.short_edge,
+                          )}
+                          onChange={(e) => {
+                            const comp = board.edl.export.composite;
+                            if (!comp) return;
+                            const edge = Number(e.target.value) as 2160 | 1440 | 1080 | 720 | 480;
+                            const nextFrame =
+                              comp.frame.kind === 'fixed'
+                                ? buildFixedFrame(comp.frame.aspect, edge)
+                                : ({ kind: 'match_first_clip', short_edge: edge } as const);
+                            void applyBoardOps([
+                              {
+                                op: 'set_export',
+                                export: {
+                                  ...board.edl.export,
+                                  composite: { ...comp, frame: nextFrame },
+                                },
                               },
-                            },
-                          ]);
-                        }}
-                      >
-                        <option value="blur_pad">Blur Pad</option>
-                        <option value="letterbox">Letterbox</option>
-                        <option value="crop_center">Crop Center</option>
-                      </select>
-                    </label>
-                  </>
-                )}
+                            ]);
+                          }}
+                        >
+                          {SHORT_EDGE_PRESETS.map((edge) => (
+                            <option key={edge} value={String(edge)}>
+                              {edge}p
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="field-stack">
+                        <span className="field-label">{t.frameRateLabel}</span>
+                        <select
+                          value={
+                            board.edl.export.composite.fps.kind === 'match_first_clip'
+                              ? 'match_first_clip'
+                              : `${board.edl.export.composite.fps.num}/${board.edl.export.composite.fps.den}`
+                          }
+                          onChange={(e) => {
+                            const comp = board.edl.export.composite;
+                            if (!comp) return;
+                            const val = e.target.value;
+                            let nextFps: Fps = { kind: 'match_first_clip' };
+                            if (val !== 'match_first_clip') {
+                              const [numStr, denStr] = val.split('/');
+                              nextFps = {
+                                kind: 'fixed',
+                                num: Number(numStr),
+                                den: Number(denStr),
+                              };
+                            }
+                            void applyBoardOps([
+                              {
+                                op: 'set_export',
+                                export: {
+                                  ...board.edl.export,
+                                  composite: { ...comp, fps: nextFps },
+                                },
+                              },
+                            ]);
+                          }}
+                        >
+                          <option value="match_first_clip">{t.fpsMatchFirst}</option>
+                          {FPS_PRESETS.map((preset) => (
+                            <option key={preset.label} value={`${preset.num}/${preset.den}`}>
+                              {preset.label} fps
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+
+                      <label className="field-stack">
+                        <span className="field-label">{t.fitMode}</span>
+                        <select
+                          value={board.edl.export.composite.fit}
+                          onChange={(event) => {
+                            const fit = event.target.value as Fit;
+                            if (!board.edl.export.composite) return;
+                            void applyBoardOps([
+                              {
+                                op: 'set_export',
+                                export: {
+                                  ...board.edl.export,
+                                  composite: { ...board.edl.export.composite, fit },
+                                },
+                              },
+                            ]);
+                          }}
+                        >
+                          <option value="blur_pad">{t.fitBlurPad}</option>
+                          <option value="letterbox">{t.fitLetterbox}</option>
+                          <option value="crop_center">{t.fitCropCenter}</option>
+                        </select>
+                      </label>
+                    </>
+                  )}
+                </div>
 
                 {(board.edl.export.mode === 'composite' || board.edl.export.cut === 'precise') && (
                   <label className="row" title={t.normalizeLoudnessHint}>
@@ -2009,8 +2229,16 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   </label>
                 )}
 
+                {board.edl.export.mode === 'composite' && board.edl.export.composite && (
+                  <p className="muted mono">
+                    {t.outputSpecPreview}:{' '}
+                    {describeCompositeOutput(board.edl.export.composite, firstClipSourceEdge)}
+                  </p>
+                )}
+
                 <button
                   type="button"
+                  className="btn-primary btn-block"
                   disabled={board.edl.sequence.length === 0}
                   onClick={async () => {
                     try {
@@ -2026,119 +2254,39 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 >
                   {t.exportClip}
                 </button>
-              </div>
+              </section>
+            )}
 
-              {board.edl.export.mode === 'composite' && board.edl.export.composite && (
-                <p className="muted mono">
-                  {t.outputSpecPreview}:{' '}
-                  {describeCompositeOutput(board.edl.export.composite, firstClipSourceEdge)}
-                </p>
-              )}
-
-              {latestBoardJob && (
-                <JobStatusCard
-                  job={latestBoardJob}
-                  progress={jobProgressById[latestBoardJob.job_id] ?? null}
-                  t={t}
-                  onCancel={(jobId) => void invoke('job_cancel', { jobId })}
-                  onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
-                  onCopy={(jobId) =>
-                    invoke('job_copy_output', { jobId }).then(
-                      () => true,
-                      (err: unknown) => {
-                        setErrorCode(parseErrorCode(err));
-                        return false;
-                      },
-                    )
-                  }
-                  onRetryFailed={(jobId) =>
-                    void invoke('job_retry_failed', {
-                      idempotencyKey: `retry_${jobId}_${Date.now()}`,
-                      jobId,
-                    }).catch((err: unknown) => setErrorCode(parseErrorCode(err)))
-                  }
-                />
-              )}
-
-              {board.edl.sequence.length > 0 && !selectedClip && (
-                <p className="muted">{t.boardSelectClipHint}</p>
-              )}
-
-              <div className="tool-list">
-                {board.edl.sequence.map((clipId, index) => {
-                  const clip = board.edl.clips.find((c) => c.clip_id === clipId);
-                  if (!clip) return null;
-                  const src = board.edl.sources.find((s) => s.source_id === clip.source_id);
-                  const isSelected = selectedClipId === clip.clip_id;
-                  return (
-                    <div
-                      key={clip.clip_id}
-                      className={`clip-row ${isSelected ? 'clip-row-selected' : ''}`}
-                    >
-                      <strong className="mono">#{index + 1}</strong>
-                      <button
-                        type="button"
-                        className="pill-btn ellipsis grow"
-                        onClick={() => void selectClipForEdit(clip.clip_id)}
-                      >
-                        {clip.label || src?.title || clip.clip_id}
-                      </button>
-                      <span className="badge mono">
-                        {formatTime(clip.in_ms)} – {formatTime(clip.out_ms)}
-                      </span>
-                      <button
-                        type="button"
-                        disabled={index === 0}
-                        onClick={() =>
-                          void applyBoardOps([
-                            {
-                              op: 'move_clip',
-                              clip_id: clip.clip_id,
-                              before_clip_id: board.edl.sequence[index - 1] ?? null,
-                            },
-                          ])
-                        }
-                      >
-                        {t.moveUp}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={index === board.edl.sequence.length - 1}
-                        onClick={() =>
-                          void applyBoardOps([
-                            {
-                              op: 'move_clip',
-                              clip_id: clip.clip_id,
-                              before_clip_id: board.edl.sequence[index + 2] ?? null,
-                            },
-                          ])
-                        }
-                      >
-                        {t.moveDown}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (selectedClipId === clip.clip_id) {
-                            setSelectedClipId(null);
-                            setClipDraftRange(null);
-                          }
-                          void applyBoardOps([{ op: 'remove_clip', clip_id: clip.clip_id }]);
-                        }}
-                      >
-                        {t.removeClip}
-                      </button>
-                    </div>
-                  );
-                })}
-              </div>
-            </>
-          )}
-        </section>
+            {latestBoardJob && (
+              <JobStatusCard
+                job={latestBoardJob}
+                progress={jobProgressById[latestBoardJob.job_id] ?? null}
+                t={t}
+                onCancel={(jobId) => void invoke('job_cancel', { jobId })}
+                onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
+                onCopy={(jobId) =>
+                  invoke('job_copy_output', { jobId }).then(
+                    () => true,
+                    (err: unknown) => {
+                      setErrorCode(parseErrorCode(err));
+                      return false;
+                    },
+                  )
+                }
+                onRetryFailed={(jobId) =>
+                  void invoke('job_retry_failed', {
+                    idempotencyKey: `retry_${jobId}_${Date.now()}`,
+                    jobId,
+                  }).catch((err: unknown) => setErrorCode(parseErrorCode(err)))
+                }
+              />
+            )}
+          </aside>
+        </div>
       )}
 
       {tab === 'onboarding' && (
-        <section className="card">
+        <section className="card settings-grid">
           <h2>{t.onboardingHeading}</h2>
           <p>{t.responsibleUseText}</p>
           <label className="row">
@@ -2159,6 +2307,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           </label>
           <button
             type="button"
+            className="btn-primary"
             disabled={!acceptedUse}
             onClick={async () => {
               try {
@@ -2180,123 +2329,130 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       )}
 
       {tab === 'settings' && (
-        <section className="card">
-          <label className="row">
-            <span>{t.languageLabel}</span>
-            <select
-              value={settings?.locale ?? bootstrap.locale}
-              onChange={(event) => void updateSettings({ locale: event.target.value as Locale })}
-            >
-              <option value="en">English</option>
-              <option value="zh">简体中文</option>
-              <option value="ja">日本語</option>
-              <option value="ko">한국어</option>
-            </select>
-          </label>
-
-          <label className="row">
-            <input
-              type="checkbox"
-              checked={settings?.autostart ?? false}
-              onChange={(event) => void updateSettings({ autostart: event.target.checked })}
-            />
-            <span>{t.autostartLabel}</span>
-          </label>
-
-          <div className="row">
-            <label className="row grow">
-              <span>{t.shortcutLabel}</span>
-              <input
-                value={shortcutDraft}
-                onChange={(event) => setShortcutDraft(event.target.value)}
-              />
+        <div className="settings-grid">
+          <section className="card">
+            <h3>{t.settingsGeneralSection}</h3>
+            <label className="row wrap">
+              <span className="field-label">{t.languageLabel}</span>
+              <select
+                value={settings?.locale ?? bootstrap.locale}
+                onChange={(event) => void updateSettings({ locale: event.target.value as Locale })}
+              >
+                <option value="en">English</option>
+                <option value="zh">简体中文</option>
+                <option value="ja">日本語</option>
+                <option value="ko">한국어</option>
+              </select>
             </label>
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  await invoke('shortcut_set', { accelerator: shortcutDraft });
-                  setErrorCode(null);
-                } catch (err: unknown) {
-                  setErrorCode(parseErrorCode(err));
-                }
-              }}
-            >
-              {t.saveShortcut}
-            </button>
-          </div>
 
-          <div className="row wrap">
-            <span>
-              {t.outputDirLabel}: {outputDisplay}
-            </span>
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  const next = await invoke<string | null>('settings_pick_output_dir');
-                  if (next) setOutputDisplay(next);
-                } catch (err: unknown) {
-                  setErrorCode(parseErrorCode(err));
-                }
-              }}
-            >
-              {t.pickFolder}
-            </button>
-            <button
-              type="button"
-              onClick={async () => {
-                const next = await invoke<string>('settings_reset_output_dir');
-                setOutputDisplay(next);
-              }}
-            >
-              {t.resetFolder}
-            </button>
-          </div>
-
-          {bootstrap.os !== 'macos' && (
             <label className="row">
               <input
                 type="checkbox"
-                checked={settings?.detect.address_bar ?? true}
+                checked={settings?.autostart ?? false}
+                onChange={(event) => void updateSettings({ autostart: event.target.checked })}
+              />
+              <span>{t.autostartLabel}</span>
+            </label>
+
+            <div className="row wrap">
+              <label className="row grow">
+                <span className="field-label">{t.shortcutLabel}</span>
+                <input
+                  className="grow"
+                  value={shortcutDraft}
+                  onChange={(event) => setShortcutDraft(event.target.value)}
+                />
+              </label>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await invoke('shortcut_set', { accelerator: shortcutDraft });
+                    setErrorCode(null);
+                  } catch (err: unknown) {
+                    setErrorCode(parseErrorCode(err));
+                  }
+                }}
+              >
+                {t.saveShortcut}
+              </button>
+            </div>
+
+            <div className="row wrap">
+              <span className="muted grow ellipsis">
+                {t.outputDirLabel}: {outputDisplay}
+              </span>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    const next = await invoke<string | null>('settings_pick_output_dir');
+                    if (next) setOutputDisplay(next);
+                  } catch (err: unknown) {
+                    setErrorCode(parseErrorCode(err));
+                  }
+                }}
+              >
+                {t.pickFolder}
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const next = await invoke<string>('settings_reset_output_dir');
+                  setOutputDisplay(next);
+                }}
+              >
+                {t.resetFolder}
+              </button>
+            </div>
+
+            {bootstrap.os !== 'macos' && (
+              <label className="row">
+                <input
+                  type="checkbox"
+                  checked={settings?.detect.address_bar ?? true}
+                  onChange={(event) =>
+                    void updateSettings({ detect: { address_bar: event.target.checked } })
+                  }
+                />
+                <span>{t.addressBarLabel}</span>
+              </label>
+            )}
+          </section>
+
+          <section className="card">
+            <h3>{t.settingsToolsSection}</h3>
+            <label className="row wrap">
+              <span className="field-label">{t.jsRuntimeLabel}</span>
+              <select
+                value={settings?.tools.js_runtime ?? 'deno'}
                 onChange={(event) =>
-                  void updateSettings({ detect: { address_bar: event.target.checked } })
+                  void updateSettings({
+                    tools: { js_runtime: event.target.value as JsRuntime },
+                  })
+                }
+              >
+                <option value="deno">Deno</option>
+                <option value="node">Node.js</option>
+              </select>
+            </label>
+
+            <label className="row">
+              <input
+                type="checkbox"
+                checked={settings?.tools.allow_remote_components ?? false}
+                onChange={(event) =>
+                  void updateSettings({
+                    tools: { allow_remote_components: event.target.checked },
+                  })
                 }
               />
-              <span>{t.addressBarLabel}</span>
+              <span>{t.remoteComponentsLabel}</span>
             </label>
-          )}
+          </section>
 
-          <label className="row">
-            <span>{t.jsRuntimeLabel}</span>
-            <select
-              value={settings?.tools.js_runtime ?? 'deno'}
-              onChange={(event) =>
-                void updateSettings({
-                  tools: { js_runtime: event.target.value as JsRuntime },
-                })
-              }
-            >
-              <option value="deno">Deno</option>
-              <option value="node">Node.js</option>
-            </select>
-          </label>
-
-          <label className="row">
-            <input
-              type="checkbox"
-              checked={settings?.tools.allow_remote_components ?? false}
-              onChange={(event) =>
-                void updateSettings({
-                  tools: { allow_remote_components: event.target.checked },
-                })
-              }
-            />
-            <span>{t.remoteComponentsLabel}</span>
-          </label>
-
-          <div className="card">
-            <strong>{t.aiSection}</strong>
+          <section className="card">
+            <h3>{t.aiSection}</h3>
             <div className="row wrap">
               <select
                 value={settings?.ai.mode ?? 'off'}
@@ -2310,8 +2466,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 <option value="off">{t.aiModeOff}</option>
                 <option value="api">{t.aiModeApi}</option>
               </select>
-              <label className="row">
-                <span>{t.aiProviderLabel}</span>
+              <label className="row row-tight">
+                <span className="field-label">{t.aiProviderLabel}</span>
                 <select
                   value={settings?.ai.provider ?? 'anthropic'}
                   onChange={(event) => {
@@ -2328,8 +2484,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   <option value="openai_compatible">OpenAI-compatible</option>
                 </select>
               </label>
-              <label className="row">
-                <span>{t.aiModelLabel}</span>
+              <label className="row row-tight">
+                <span className="field-label">{t.aiModelLabel}</span>
                 <input
                   value={aiModelDraft}
                   onChange={(event) => setAiModelDraft(event.target.value)}
@@ -2346,7 +2502,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               {(settings?.ai.provider === 'openai_compatible' ||
                 settings?.ai.provider === 'ollama') && (
                 <label className="row grow">
-                  <span>{t.aiBaseUrlLabel}</span>
+                  <span className="field-label">{t.aiBaseUrlLabel}</span>
                   <input
                     className="grow"
                     value={aiBaseUrlDraft}
@@ -2360,8 +2516,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   />
                 </label>
               )}
-              <label className="row">
-                <span>{t.aiTokenBudgetLabel}</span>
+              <label className="row row-tight">
+                <span className="field-label">{t.aiTokenBudgetLabel}</span>
                 <input
                   type="number"
                   min={512}
@@ -2389,6 +2545,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               />
               <button
                 type="button"
+                className="btn-primary"
                 disabled={!aiKeyDraft.trim()}
                 onClick={async () => {
                   try {
@@ -2431,14 +2588,14 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 {t.aiConsentLabel}
               </button>
             </div>
-          </div>
+          </section>
 
-          <div className="card">
-            <strong>{t.cookiesSection}</strong>
+          <section className="card">
+            <h3>{t.cookiesSection}</h3>
             {(['youtube', 'tiktok', 'x'] as Platform[]).map((plat) => (
               <div key={plat} className="row wrap">
-                <span>{plat}</span>
-                <span className="muted">
+                <strong style={{ minWidth: 72 }}>{plat}</strong>
+                <span className="muted grow ellipsis">
                   {plat === 'youtube'
                     ? (settings?.cookies.youtube ?? '-')
                     : plat === 'tiktok'
@@ -2447,6 +2604,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 </span>
                 <button
                   type="button"
+                  className="btn-sm"
                   onClick={async () => {
                     try {
                       const updated = await invoke<Settings | null>('cookies_set_file', {
@@ -2462,6 +2620,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 </button>
                 <button
                   type="button"
+                  className="btn-sm"
                   onClick={async () => {
                     const updated = await invoke<Settings>('cookies_clear', { platform: plat });
                     setSettings(updated);
@@ -2471,118 +2630,134 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 </button>
               </div>
             ))}
-          </div>
+          </section>
 
-          <div className="row wrap">
-            <span>
-              {t.cacheSection}: {cacheUsage ? formatBytes(cacheUsage.total_bytes) : '-'}
-            </span>
-            <button
-              type="button"
-              onClick={async () => {
-                const next = await invoke<CacheUsageView>('cache_clear', { kind: null });
-                setCacheUsage(next);
-              }}
-            >
-              {t.cacheClear}
-            </button>
-            <button type="button" onClick={() => void invoke('diagnostics_export')}>
-              {t.diagnosticsExport}
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={async () => {
-              const reset = await invoke<Settings>('settings_reset');
-              setSettings(reset);
-              setOutputDisplay(reset.output_dir ?? defaultOutputDisplay);
-              setErrorCode(null);
-            }}
-          >
-            {t.resetSettings}
-          </button>
-        </section>
+          <section className="card">
+            <h3>{t.settingsStorageSection}</h3>
+            <div className="row wrap">
+              <span className="muted grow mono">
+                {t.cacheSection}: {cacheUsage ? formatBytes(cacheUsage.total_bytes) : '-'}
+              </span>
+              <button
+                type="button"
+                onClick={async () => {
+                  const next = await invoke<CacheUsageView>('cache_clear', { kind: null });
+                  setCacheUsage(next);
+                }}
+              >
+                {t.cacheClear}
+              </button>
+              <button type="button" onClick={() => void invoke('diagnostics_export')}>
+                {t.diagnosticsExport}
+              </button>
+              <button
+                type="button"
+                className="btn-danger"
+                onClick={async () => {
+                  const reset = await invoke<Settings>('settings_reset');
+                  setSettings(reset);
+                  setOutputDisplay(reset.output_dir ?? defaultOutputDisplay);
+                  setErrorCode(null);
+                }}
+              >
+                {t.resetSettings}
+              </button>
+            </div>
+          </section>
+        </div>
       )}
 
       {tab === 'doctor' && (
         <section className="card">
           <div className="header-row">
             <h2>{t.navDoctor}</h2>
-            <button type="button" onClick={() => void runDoctor()}>
+            <button type="button" className="btn-primary" onClick={() => void runDoctor()}>
               {t.doctorScan}
             </button>
           </div>
           <div className="tool-list">
-            {tools.map((report) => (
-              <div key={report.tool} className="tool-row">
-                <strong>{report.tool}</strong>
-                <span className="badge">{report.status}</span>
-                <span>{report.version ?? '-'}</span>
-                <span className="muted">{report.license}</span>
-                <div className="row wrap">
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        const action = report.status === 'missing' ? 'install' : 'update';
-                        const plan = await invoke<DoctorPlanPreview>('doctor_plan', {
-                          action,
-                          tool: report.tool,
-                          target: null,
-                        });
-                        setPlanPreview(plan);
-                        setErrorCode(null);
-                      } catch (err: unknown) {
-                        setErrorCode(parseErrorCode(err));
-                      }
-                    }}
-                  >
-                    {report.status === 'missing' ? t.doctorInstall : t.doctorUpdate}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        await invoke('doctor_pick_tool', { tool: report.tool });
-                        setErrorCode(null);
-                      } catch (err: unknown) {
-                        setErrorCode(parseErrorCode(err));
-                      }
-                    }}
-                  >
-                    {t.doctorPickTool}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        await invoke('doctor_reset_tool', { tool: report.tool });
-                        setErrorCode(null);
-                      } catch (err: unknown) {
-                        setErrorCode(parseErrorCode(err));
-                      }
-                    }}
-                  >
-                    {t.doctorResetTool}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void invoke('app_open_link', { linkId: report.homepage })}
-                  >
-                    {t.doctorHomepage}
-                  </button>
+            {tools.map((report) => {
+              const tone =
+                report.status === 'ready'
+                  ? 'badge-success'
+                  : report.status === 'degraded'
+                    ? 'badge-warn'
+                    : 'badge-danger';
+              return (
+                <div key={report.tool} className="tool-row">
+                  <strong>{report.tool}</strong>
+                  <span className={`badge ${tone}`}>{report.status}</span>
+                  <span className="mono">{report.version ?? '-'}</span>
+                  <span className="muted">{report.license}</span>
+                  <div className="row wrap">
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      onClick={async () => {
+                        try {
+                          const action = report.status === 'missing' ? 'install' : 'update';
+                          const plan = await invoke<DoctorPlanPreview>('doctor_plan', {
+                            action,
+                            tool: report.tool,
+                            target: null,
+                          });
+                          setPlanPreview(plan);
+                          setErrorCode(null);
+                        } catch (err: unknown) {
+                          setErrorCode(parseErrorCode(err));
+                        }
+                      }}
+                    >
+                      {report.status === 'missing' ? t.doctorInstall : t.doctorUpdate}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      onClick={async () => {
+                        try {
+                          await invoke('doctor_pick_tool', { tool: report.tool });
+                          setErrorCode(null);
+                        } catch (err: unknown) {
+                          setErrorCode(parseErrorCode(err));
+                        }
+                      }}
+                    >
+                      {t.doctorPickTool}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-sm"
+                      onClick={async () => {
+                        try {
+                          await invoke('doctor_reset_tool', { tool: report.tool });
+                          setErrorCode(null);
+                        } catch (err: unknown) {
+                          setErrorCode(parseErrorCode(err));
+                        }
+                      }}
+                    >
+                      {t.doctorResetTool}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-sm"
+                      onClick={() => void invoke('app_open_link', { linkId: report.homepage })}
+                    >
+                      {t.doctorHomepage}
+                    </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
           {planPreview && (
-            <div className="card">
-              <code>{planPreview.command_preview}</code>
+            <div className="dock">
+              <code className="mono">{planPreview.command_preview}</code>
               {planPreview.rollback_hint && <p className="muted">{planPreview.rollback_hint}</p>}
               <div className="row">
                 <button
                   type="button"
+                  className="btn-primary btn-sm"
                   onClick={async () => {
                     try {
                       await invoke<string>('doctor_run_plan', { planId: planPreview.plan_id });
@@ -2597,6 +2772,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 </button>
                 <button
                   type="button"
+                  className="btn-sm"
                   onClick={() => void navigator.clipboard.writeText(planPreview.command_preview)}
                 >
                   {t.doctorCopyCmd}
@@ -2608,7 +2784,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       )}
       {tab === 'about' && (
         <section className="card">
-          <div className="header-row">
+          <div className="header-row wrap">
             <h2>
               {t.appName} v{bootstrap.app_version}
             </h2>
@@ -2621,14 +2797,22 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           </div>
           <p>{t.aboutLicense}</p>
           <p className="muted">{t.aboutUnsignedNotice}</p>
-          <h3>
-            {t.aboutNotices} ({THIRD_PARTY_NOTICES.length})
-          </h3>
-          <div className="tool-list">
-            {THIRD_PARTY_NOTICES.map((item) => (
+          <div className="header-row wrap">
+            <h3>
+              {t.aboutNotices} ({filteredNotices.length}/{THIRD_PARTY_NOTICES.length})
+            </h3>
+            <input
+              value={noticesFilter}
+              onChange={(e) => setNoticesFilter(e.target.value)}
+              placeholder={t.noticesFilterPlaceholder}
+              aria-label={t.noticesFilterPlaceholder}
+            />
+          </div>
+          <div className="wb-scroll-list wb-notices-scroll">
+            {filteredNotices.map((item) => (
               <div key={`${item.ecosystem}-${item.name}-${item.version}`} className="tool-row">
                 <strong>{item.name}</strong>
-                <span>{item.version}</span>
+                <span className="mono">{item.version}</span>
                 <span className="badge">{item.license}</span>
                 <span className="muted">{item.ecosystem}</span>
               </div>
