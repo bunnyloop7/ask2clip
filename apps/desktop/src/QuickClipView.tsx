@@ -132,6 +132,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [aiResult, setAiResult] = useState<AiResult | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showChapters, setShowChapters] = useState(false);
 
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -715,18 +717,52 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     [aiResult, source],
   );
 
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 3500);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
   const guidance = errorCode ? errorGuidance(errorCode, bootstrap.locale) : null;
   const showMkvWarning = cut === 'fast' && source?.original_container === 'mkv';
   const qualityValue = quality === 'original' ? 'original' : String(quality.max_short_edge);
   const quickCoverage = aiResult?.coverage?.[0];
+  const hasAdvancedActive = cut === 'precise' && (targetSize !== null || normalizeLoudness);
+  const detectLabel =
+    detectVia === 'clipboard'
+      ? t.detectViaClipboard
+      : detectVia === 'accessibility'
+        ? t.detectViaAddressBar
+        : detectVia === 'none'
+          ? t.detectViaManual
+          : null;
 
   return (
     <main className="shell" data-window="quick">
       <header className="header-row">
-        <h1>{t.quickTitle}</h1>
         <div className="row">
-          <span className="badge">{bootstrap.ai_destination ?? t.aiOff}</span>
-          {detectVia && <span className="badge">{detectVia}</span>}
+          <h1>{t.quickTitle}</h1>
+          {detectLabel && <span className="badge">{detectLabel}</span>}
+        </div>
+        <div className="row row-tight">
+          <button
+            type="button"
+            className={`badge badge-btn ${bootstrap.ai_destination ? 'badge-accent' : ''}`}
+            onClick={() => void invoke('window_open_workbench', { route: 'settings' })}
+            title={t.aiOpenSettings}
+          >
+            {bootstrap.ai_destination ?? t.aiOff}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            onClick={() => void invoke('window_open_workbench', { route: 'settings' })}
+          >
+            {t.openSettings}
+          </button>
+          <button type="button" className="btn-ghost btn-sm" onClick={hideQuick}>
+            {t.close}
+          </button>
         </div>
       </header>
 
@@ -738,6 +774,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           <div className="row">
             <button
               type="button"
+              className="btn-primary btn-sm"
               onClick={() => {
                 const nextUrl = pendingSwitchUrl;
                 setPendingSwitchUrl(null);
@@ -747,7 +784,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             >
               {t.replaceSourceAction}
             </button>
-            <button type="button" onClick={() => setPendingSwitchUrl(null)}>
+            <button type="button" className="btn-sm" onClick={() => setPendingSwitchUrl(null)}>
               {t.dismissBanner}
             </button>
           </div>
@@ -776,12 +813,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         {probingId ? (
           <button
             type="button"
+            className="btn-danger"
             onClick={() => void invoke('request_cancel', { requestId: probingId })}
           >
             {t.cancel}
           </button>
         ) : (
-          <button type="submit">{t.probeSource}</button>
+          <button type="submit" className="btn-primary" disabled={!urlInput.trim()}>
+            {t.probeSource}
+          </button>
         )}
       </form>
 
@@ -791,20 +831,53 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           <span>{guidance.nextAction}</span>
         </section>
       )}
-      {notice && <p className="notice">{notice}</p>}
+      {notice && (
+        <div className="toast-bar" role="status">
+          <span>{notice}</span>
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            aria-label={t.dismissNotice}
+            onClick={() => setNotice(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {!source && !probingId && (
+        <section className="empty-state">
+          <h2>{t.quickEmptyTitle}</h2>
+          <p className="muted">{t.quickEmptyHint}</p>
+          <div className="row wrap">
+            <kbd>{bootstrap.shortcut_global}</kbd>
+            <button
+              type="button"
+              className="btn-sm"
+              onClick={() => void invoke('window_open_workbench', { route: 'board' })}
+            >
+              {t.quickOpenWorkbench}
+            </button>
+          </div>
+        </section>
+      )}
 
       {source && (
         <section className="card">
           <div className="header-row">
-            <strong className="ellipsis" title={source.title}>
-              {source.title}
-            </strong>
-            <span className="mono">{formatTime(source.duration_ms)}</span>
+            <div className="grow" style={{ minWidth: 0 }}>
+              <div className="ellipsis" style={{ fontWeight: 600 }} title={source.title}>
+                {source.title}
+              </div>
+              {source.channel && <p className="muted ellipsis">{source.channel}</p>}
+            </div>
+            <div className="row row-tight">
+              {previewPath === 'proxy' && <span className="badge">{t.previewProxyActive}</span>}
+              <span className="badge mono">{formatTime(source.duration_ms)}</span>
+            </div>
           </div>
-          {source.channel && <p className="muted ellipsis">{source.channel}</p>}
 
           {previewLoading && <p className="muted">{t.previewLoading}</p>}
-          {previewPath === 'proxy' && <span className="badge">{t.previewProxyActive}</span>}
 
           <video
             ref={videoRef}
@@ -883,18 +956,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           />
 
           <div className="row wrap">
-            {source.heatmap && source.heatmap.length > 0 && (
-              <>
-                <button type="button" onClick={() => jumpPeak(-1)}>
-                  {t.prevPeak}
-                </button>
-                <button type="button" onClick={() => jumpPeak(1)}>
-                  {t.nextPeak}
-                </button>
-              </>
-            )}
-            <label className="row">
-              <span>{t.playbackRate}</span>
+            <label className="row row-tight">
+              <span className="field-label">{t.playbackRate}</span>
               <select
                 value={playbackRate}
                 onChange={(event) => setPlaybackRate(Number(event.target.value) as PlaybackRate)}
@@ -906,15 +969,36 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 ))}
               </select>
             </label>
-            <button type="button" onClick={() => setAbLoop((prev) => !prev)}>
+            <button
+              type="button"
+              className={`pill-btn ${abLoop ? 'pill-active' : ''}`}
+              onClick={() => setAbLoop((prev) => !prev)}
+            >
               {abLoop ? t.abLoopOn : t.abLoopOff}
             </button>
-            <button type="button" onClick={() => void copyCitation()}>
-              {t.copyCitation}
-            </button>
+            {source.heatmap && source.heatmap.length > 0 && (
+              <>
+                <button type="button" className="pill-btn" onClick={() => jumpPeak(-1)}>
+                  {t.prevPeak}
+                </button>
+                <button type="button" className="pill-btn" onClick={() => jumpPeak(1)}>
+                  {t.nextPeak}
+                </button>
+              </>
+            )}
+            {source.chapters.length > 0 && (
+              <button
+                type="button"
+                className={`pill-btn ${showChapters ? 'pill-active' : ''}`}
+                onClick={() => setShowChapters((prev) => !prev)}
+              >
+                {t.chapters} ({source.chapters.length})
+              </button>
+            )}
             {source.subtitles.length > 0 && (
               <button
                 type="button"
+                className={`pill-btn ${showTranscript ? 'pill-active' : ''}`}
                 onClick={() => {
                   const nextOpen = !showTranscript;
                   setShowTranscript(nextOpen);
@@ -926,17 +1010,164 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 {t.transcriptSection}
               </button>
             )}
+            <button type="button" className="pill-btn" onClick={() => void copyCitation()}>
+              {t.copyCitation}
+            </button>
           </div>
 
-          {source.chapters.length > 0 && (
-            <div className="chapters">
-              <span className="muted">{t.chapters}</span>
+          <div className="dock">
+            <div className="header-row wrap">
+              <div className="row wrap">
+                <label className="row row-tight">
+                  <span className="field-label">{t.startTime}</span>
+                  <input
+                    className="mono time-input"
+                    value={startText}
+                    onFocus={() => setActiveHandle('in')}
+                    onChange={(e) => setStartText(e.target.value)}
+                  />
+                </label>
+                <span className="muted">–</span>
+                <label className="row row-tight">
+                  <span className="field-label">{t.endTime}</span>
+                  <input
+                    className="mono time-input"
+                    value={endText}
+                    onFocus={() => setActiveHandle('out')}
+                    onChange={(e) => setEndText(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div className="row row-tight">
+                <span className={`badge mono ${showMkvWarning ? 'badge-warn' : ''}`}>
+                  {cut === 'precise' || source.original_container !== 'mkv' ? 'MP4' : 'MKV'}
+                </span>
+                <button
+                  type="button"
+                  className={`pill-btn ${showAdvanced ? 'pill-active' : ''}`}
+                  onClick={() => setShowAdvanced((prev) => !prev)}
+                >
+                  {t.quickOptionsToggle}
+                  {hasAdvancedActive && <span className="dot-indicator" />}
+                </button>
+              </div>
+            </div>
+
+            {!rangeValid && <p className="warn">{t.invalidRange}</p>}
+
+            <div className="header-row wrap">
+              <div className="row wrap">
+                <fieldset className="segmented" aria-label={t.cutMode}>
+                  <button
+                    type="button"
+                    className={`segmented-btn ${cut === 'fast' ? 'segmented-active' : ''}`}
+                    onClick={() => persistPrefs('fast', quality)}
+                  >
+                    {t.cutFast}
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmented-btn ${cut === 'precise' ? 'segmented-active' : ''}`}
+                    onClick={() => persistPrefs('precise', quality)}
+                  >
+                    {t.cutPrecise}
+                  </button>
+                </fieldset>
+                <select
+                  aria-label={t.quality}
+                  value={qualityValue}
+                  onChange={(event) => {
+                    const raw = event.target.value;
+                    const next: Quality =
+                      raw === 'original'
+                        ? 'original'
+                        : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
+                    persistPrefs(cut, next);
+                  }}
+                >
+                  <option value="original">{t.qualityOriginal}</option>
+                  {SHORT_EDGE_PRESETS.map((edge) => (
+                    <option key={edge} value={String(edge)}>
+                      {edge}p
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="row wrap">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={!canExportClip}
+                  onClick={() => void startExport(false)}
+                >
+                  {t.exportClip}
+                </button>
+                <button type="button" disabled={!rangeValid} onClick={() => void sendToWorkbench()}>
+                  {t.sendToWorkbench}
+                </button>
+                <button type="button" className="btn-ghost" onClick={() => void startExport(true)}>
+                  {t.exportFull}
+                </button>
+              </div>
+            </div>
+
+            {isTooLongForTarget && activeTargetSize && (
+              <p className="warn">
+                {t.targetSizeTooLong} {formatTime(targetSizeMaxMs(activeTargetSize))}
+              </p>
+            )}
+            {showMkvWarning && <p className="warn">{t.mkvWarning}</p>}
+
+            {showAdvanced && (
+              <div className="disclosure-body">
+                {cut === 'fast' ? (
+                  <p className="muted">{t.cutFastHint}</p>
+                ) : (
+                  <div className="row wrap">
+                    <div className="row row-tight" title={t.targetSizeHint}>
+                      <span className="field-label">{t.targetSize}</span>
+                      <button
+                        type="button"
+                        className={`pill-btn ${targetSize === null ? 'pill-active' : ''}`}
+                        onClick={() => setTargetSize(null)}
+                      >
+                        {t.targetSizeNone}
+                      </button>
+                      {TARGET_SIZES.map((size) => (
+                        <button
+                          key={size.value}
+                          type="button"
+                          className={`pill-btn mono ${targetSize === size.value ? 'pill-active' : ''}`}
+                          onClick={() => setTargetSize(size.value)}
+                        >
+                          {size.megabytes} MB
+                        </button>
+                      ))}
+                    </div>
+                    <label className="row" title={t.normalizeLoudnessHint}>
+                      <input
+                        type="checkbox"
+                        checked={normalizeLoudness}
+                        onChange={(e) => setNormalizeLoudness(e.target.checked)}
+                      />
+                      <span>{t.normalizeLoudnessLabel}</span>
+                    </label>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {showChapters && source.chapters.length > 0 && (
+            <div className="chapters disclosure-body">
               <div className="row wrap">
                 {source.chapters.map((chapter) => (
                   <button
                     key={`${chapter.start_ms}-${chapter.end_ms}`}
                     type="button"
-                    className="chip"
+                    className="pill-btn chip"
+                    title={chapter.title || formatTime(chapter.start_ms)}
                     onClick={() => {
                       const clamped = chapterToRange(chapter, source.duration_ms);
                       if (!clamped) return;
@@ -951,110 +1182,6 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               </div>
             </div>
           )}
-
-          <div className="row wrap">
-            <label className="row">
-              <span>{t.startTime}</span>
-              <input
-                className="mono"
-                value={startText}
-                onFocus={() => setActiveHandle('in')}
-                onChange={(e) => setStartText(e.target.value)}
-              />
-            </label>
-            <label className="row">
-              <span>{t.endTime}</span>
-              <input
-                className="mono"
-                value={endText}
-                onFocus={() => setActiveHandle('out')}
-                onChange={(e) => setEndText(e.target.value)}
-              />
-            </label>
-          </div>
-          {!rangeValid && <p className="muted">{t.invalidRange}</p>}
-
-          <div className="row wrap">
-            <label className="row">
-              <span>{t.cutMode}</span>
-              <select
-                value={cut}
-                onChange={(event) => persistPrefs(event.target.value as Cut, quality)}
-              >
-                <option value="fast">{t.cutFast}</option>
-                <option value="precise">{t.cutPrecise}</option>
-              </select>
-            </label>
-            <label className="row">
-              <span>{t.quality}</span>
-              <select
-                value={qualityValue}
-                onChange={(event) => {
-                  const raw = event.target.value;
-                  const next: Quality =
-                    raw === 'original'
-                      ? 'original'
-                      : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
-                  persistPrefs(cut, next);
-                }}
-              >
-                <option value="original">{t.qualityOriginal}</option>
-                {SHORT_EDGE_PRESETS.map((edge) => (
-                  <option key={edge} value={String(edge)}>
-                    {edge}p
-                  </option>
-                ))}
-              </select>
-            </label>
-            {cut === 'precise' && (
-              <label className="row" title={t.targetSizeHint}>
-                <span>{t.targetSize}</span>
-                <select
-                  value={targetSize ?? 'none'}
-                  onChange={(event) => {
-                    const raw = event.target.value;
-                    setTargetSize(raw === 'none' ? null : (raw as TargetSize));
-                  }}
-                >
-                  <option value="none">{t.targetSizeNone}</option>
-                  {TARGET_SIZES.map((size) => (
-                    <option key={size.value} value={size.value}>
-                      {size.megabytes} MB
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            {cut === 'precise' && (
-              <label className="row" title={t.normalizeLoudnessHint}>
-                <input
-                  type="checkbox"
-                  checked={normalizeLoudness}
-                  onChange={(e) => setNormalizeLoudness(e.target.checked)}
-                />
-                <span>{t.normalizeLoudnessLabel}</span>
-              </label>
-            )}
-          </div>
-          {cut === 'fast' && <p className="muted">{t.cutFastHint}</p>}
-          {isTooLongForTarget && activeTargetSize && (
-            <p className="warn">
-              {t.targetSizeTooLong} {formatTime(targetSizeMaxMs(activeTargetSize))}
-            </p>
-          )}
-          {showMkvWarning && <p className="warn">{t.mkvWarning}</p>}
-
-          <div className="row wrap">
-            <button type="button" disabled={!canExportClip} onClick={() => void startExport(false)}>
-              {t.exportClip}
-            </button>
-            <button type="button" onClick={() => void startExport(true)}>
-              {t.exportFull}
-            </button>
-            <button type="button" disabled={!rangeValid} onClick={() => void sendToWorkbench()}>
-              {t.sendToWorkbench}
-            </button>
-          </div>
 
           {showTranscript && (
             <TranscriptPanel
@@ -1108,140 +1235,134 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             />
           )}
 
-          <div className="transcript-panel">
-            {bootstrap.ai_destination === null ? (
-              <div className="row">
-                <span className="muted">{t.aiOff}</span>
-                <button
-                  type="button"
-                  onClick={() => void invoke('window_open_workbench', { route: 'settings' })}
-                >
-                  {t.aiOpenSettings}
-                </button>
-              </div>
-            ) : (
-              <>
-                <form
-                  className="row"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void requestQuickAiPreview(false);
-                  }}
-                >
-                  <input
-                    className="grow"
-                    value={aiIntent}
-                    onChange={(e) => setAiIntent(e.target.value)}
-                    placeholder={t.aiQuickPlaceholder}
-                    aria-label={t.aiQuickPlaceholder}
-                  />
-                  {aiRequestId ? (
-                    <button
-                      type="button"
-                      onClick={() => void invoke('ai_cancel', { requestId: aiRequestId })}
-                    >
-                      {t.aiCancelBtn}
-                    </button>
-                  ) : (
-                    <button type="submit" disabled={!aiIntent.trim()}>
-                      {t.aiPreviewBtn}
-                    </button>
-                  )}
-                </form>
-
-                {aiPreview && (
-                  <div className="job-card">
-                    <div className="row wrap">
-                      <span className="badge">
-                        {aiPreview.destination.provider}/{aiPreview.destination.model}
-                      </span>
-                      <span className="muted mono">~{aiPreview.est_tokens} tok</span>
-                      {aiPreview.redaction_count > 0 && (
-                        <span className="badge">redacted: {aiPreview.redaction_count}</span>
-                      )}
-                      {aiPreview.coverage[0] && (
-                        <span className="muted mono">
-                          {t.aiCoverageLabel}: {Math.round(aiPreview.coverage[0].cumulative_pct)}%
-                        </span>
-                      )}
-                    </div>
-                    <pre className="preview-payload mono">
-                      {aiPreview.payload_preview.slice(0, 500)}
-                    </pre>
-                    <div className="row">
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            const reqId = await invoke<string>('ai_submit', {
-                              previewId: aiPreview.preview_id,
-                            });
-                            setAiRequestId(reqId);
-                            setAiPreview(null);
-                            setErrorCode(null);
-                          } catch (err: unknown) {
-                            setErrorCode(parseAppError(err));
-                          }
-                        }}
-                      >
-                        {t.aiSubmitBtn}
-                      </button>
-                      <button type="button" onClick={() => setAiPreview(null)}>
-                        {t.cancel}
-                      </button>
-                    </div>
-                  </div>
+          {bootstrap.ai_destination !== null && (
+            <div className="transcript-panel">
+              <form
+                className="row"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void requestQuickAiPreview(false);
+                }}
+              >
+                <input
+                  className="grow"
+                  value={aiIntent}
+                  onChange={(e) => setAiIntent(e.target.value)}
+                  placeholder={t.aiQuickPlaceholder}
+                  aria-label={t.aiQuickPlaceholder}
+                />
+                {aiRequestId ? (
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    onClick={() => void invoke('ai_cancel', { requestId: aiRequestId })}
+                  >
+                    {t.aiCancelBtn}
+                  </button>
+                ) : (
+                  <button type="submit" disabled={!aiIntent.trim()}>
+                    {t.aiPreviewBtn}
+                  </button>
                 )}
+              </form>
 
-                {aiResult && (
-                  <div className="tool-list">
-                    <div className="row wrap muted mono">
-                      {quickCoverage && (
-                        <span>
-                          {t.aiCoverageLabel}: {Math.round(quickCoverage.cumulative_pct)}%
-                        </span>
-                      )}
-                      {aiResult.actual_usage && (
-                        <span>
-                          {t.aiActualUsage}: {aiResult.actual_usage.input}/
-                          {aiResult.actual_usage.output}
-                        </span>
-                      )}
-                      {quickCoverage && quickCoverage.cumulative_pct < 99 && (
-                        <button type="button" onClick={() => void requestQuickAiPreview(true)}>
-                          {t.aiCheckMoreTranscript}
-                        </button>
-                      )}
-                    </div>
-                    {!aiResult.proposals || aiResult.proposals.length === 0 ? (
-                      <p className="muted">{t.aiNoProposals}</p>
-                    ) : (
-                      aiResult.proposals.map((prop) => (
-                        <div key={prop.proposal_id} className="hit-row wrap">
-                          <button
-                            type="button"
-                            className="pill-btn mono"
-                            onClick={() => {
-                              setStartText(formatTime(prop.in_ms));
-                              setEndText(formatTime(prop.out_ms));
-                              seekTo(prop.in_ms);
-                            }}
-                          >
-                            {formatTime(prop.in_ms)} – {formatTime(prop.out_ms)}
-                          </button>
-                          <strong className="ellipsis">{prop.label}</strong>
-                          <span className="muted">
-                            {t.aiConfidenceLabel}: {Math.round(prop.confidence * 100)}%
-                          </span>
-                          {prop.weak_evidence && <span className="warn">{t.aiWeakEvidence}</span>}
-                        </div>
-                      ))
+              {aiPreview && (
+                <div className="job-card">
+                  <div className="row wrap">
+                    <span className="badge badge-accent">
+                      {aiPreview.destination.provider}/{aiPreview.destination.model}
+                    </span>
+                    <span className="muted mono">~{aiPreview.est_tokens} tok</span>
+                    {aiPreview.redaction_count > 0 && (
+                      <span className="badge">redacted: {aiPreview.redaction_count}</span>
+                    )}
+                    {aiPreview.coverage[0] && (
+                      <span className="muted mono">
+                        {t.aiCoverageLabel}: {Math.round(aiPreview.coverage[0].cumulative_pct)}%
+                      </span>
                     )}
                   </div>
-                )}
-              </>
-            )}
-          </div>
+                  <pre className="preview-payload mono">
+                    {aiPreview.payload_preview.slice(0, 500)}
+                  </pre>
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      onClick={async () => {
+                        try {
+                          const reqId = await invoke<string>('ai_submit', {
+                            previewId: aiPreview.preview_id,
+                          });
+                          setAiRequestId(reqId);
+                          setAiPreview(null);
+                          setErrorCode(null);
+                        } catch (err: unknown) {
+                          setErrorCode(parseAppError(err));
+                        }
+                      }}
+                    >
+                      {t.aiSubmitBtn}
+                    </button>
+                    <button type="button" className="btn-sm" onClick={() => setAiPreview(null)}>
+                      {t.cancel}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {aiResult && (
+                <div className="tool-list">
+                  <div className="row wrap muted mono">
+                    {quickCoverage && (
+                      <span>
+                        {t.aiCoverageLabel}: {Math.round(quickCoverage.cumulative_pct)}%
+                      </span>
+                    )}
+                    {aiResult.actual_usage && (
+                      <span>
+                        {t.aiActualUsage}: {aiResult.actual_usage.input}/
+                        {aiResult.actual_usage.output}
+                      </span>
+                    )}
+                    {quickCoverage && quickCoverage.cumulative_pct < 99 && (
+                      <button
+                        type="button"
+                        className="btn-sm"
+                        onClick={() => void requestQuickAiPreview(true)}
+                      >
+                        {t.aiCheckMoreTranscript}
+                      </button>
+                    )}
+                  </div>
+                  {!aiResult.proposals || aiResult.proposals.length === 0 ? (
+                    <p className="muted">{t.aiNoProposals}</p>
+                  ) : (
+                    aiResult.proposals.map((prop) => (
+                      <div key={prop.proposal_id} className="hit-row wrap">
+                        <button
+                          type="button"
+                          className="pill-btn mono"
+                          onClick={() => {
+                            setStartText(formatTime(prop.in_ms));
+                            setEndText(formatTime(prop.out_ms));
+                            seekTo(prop.in_ms);
+                          }}
+                        >
+                          {formatTime(prop.in_ms)} – {formatTime(prop.out_ms)}
+                        </button>
+                        <strong className="ellipsis">{prop.label}</strong>
+                        <span className="muted">
+                          {t.aiConfidenceLabel}: {Math.round(prop.confidence * 100)}%
+                        </span>
+                        {prop.weak_evidence && <span className="warn">{t.aiWeakEvidence}</span>}
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </section>
       )}
 
@@ -1264,22 +1385,13 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         />
       )}
 
-      <footer className="header-row">
-        <span className="muted">
-          {t.activeJobs}: {status?.active_jobs ?? 0}
-        </span>
-        <div className="row">
-          <button
-            type="button"
-            onClick={() => void invoke('window_open_workbench', { route: 'settings' })}
-          >
-            {t.openSettings}
-          </button>
-          <button type="button" onClick={hideQuick}>
-            {t.close}
-          </button>
-        </div>
-      </footer>
+      {(status?.active_jobs ?? 0) > 0 && (
+        <footer className="header-row">
+          <span className="muted mono">
+            {t.activeJobs}: {status?.active_jobs ?? 0}
+          </span>
+        </footer>
+      )}
     </main>
   );
 }
