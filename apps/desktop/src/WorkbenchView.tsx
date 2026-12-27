@@ -32,6 +32,7 @@ import {
   parseTime,
   previewWindowForTarget,
   type Quality,
+  recordAcceleratorFromKey,
   reorderBeforeClipId,
   resolveShortcut,
   type Settings,
@@ -48,6 +49,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { type JobProgressView, JobStatusCard } from './components/JobStatusCard';
+import { ShortcutsModal } from './components/ShortcutsModal';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import { mediaUrlForToken, TrimTimeline } from './components/TrimTimeline';
 import { THIRD_PARTY_NOTICES } from './notices.generated';
@@ -193,6 +195,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [dropTarget, setDropTarget] = useState<{ clipId: string; after: boolean } | null>(null);
   const [compositeFramePreview, setCompositeFramePreview] = useState(true);
   const [showSafeZone, setShowSafeZone] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [recordingShortcut, setRecordingShortcut] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const selectedSourceRef = useRef<SourceInfo | null>(null);
@@ -761,6 +765,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           setClipDraftRange(null);
           void invoke('edl_redo');
           break;
+        case 'toggle_shortcuts_help':
+          setShowShortcuts((prev) => !prev);
+          break;
         case 'toggle_ab_loop':
           setAbLoop((prev) => !prev);
           break;
@@ -1111,27 +1118,38 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       {isDragOver && <div className="drop-overlay">{t.dropUrlOverlay}</div>}
       <header className="header-row wrap">
         <h1>{t.workbenchTitle}</h1>
-        <nav className="segmented" aria-label="Workbench navigation">
-          {(
-            [
-              ['board', t.navBoard],
-              ['onboarding', t.navOnboarding],
-              ['settings', t.navSettings],
-              ['doctor', t.navDoctor],
-              ['about', t.navAbout],
-            ] as const
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              className={`segmented-btn ${tab === id ? 'segmented-active' : ''}`}
-              aria-current={tab === id ? 'page' : undefined}
-              onClick={() => setTab(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </nav>
+        <div className="row wrap row-tight">
+          <nav className="segmented" aria-label="Workbench navigation">
+            {(
+              [
+                ['board', t.navBoard],
+                ['onboarding', t.navOnboarding],
+                ['settings', t.navSettings],
+                ['doctor', t.navDoctor],
+                ['about', t.navAbout],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                className={`segmented-btn ${tab === id ? 'segmented-active' : ''}`}
+                aria-current={tab === id ? 'page' : undefined}
+                onClick={() => setTab(id)}
+              >
+                {label}
+              </button>
+            ))}
+          </nav>
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            title={`${t.shortcutsTitle} (?)`}
+            aria-label={t.shortcutsTitle}
+            onClick={() => setShowShortcuts(true)}
+          >
+            ?
+          </button>
+        </div>
       </header>
 
       {guidance && (
@@ -1655,6 +1673,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   <button
                     type="button"
                     className={`pill-btn ${abLoop ? 'pill-active' : ''}`}
+                    title={`${t.abLoop} (L)`}
                     onClick={() => setAbLoop((prev) => !prev)}
                   >
                     {abLoop ? t.abLoopOn : t.abLoopOff}
@@ -2001,6 +2020,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   <button
                     type="button"
                     className="btn-sm"
+                    title={`${t.boardUndo} (${bootstrap.os === 'macos' ? '⌘+Z' : 'Ctrl+Z'})`}
                     onClick={() => {
                       cancelPendingNudge();
                       setClipDraftRange(null);
@@ -2012,6 +2032,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   <button
                     type="button"
                     className="btn-sm"
+                    title={`${t.boardRedo} (${bootstrap.os === 'macos' ? '⌘+Shift+Z' : 'Ctrl+Y'})`}
                     onClick={() => {
                       cancelPendingNudge();
                       setClipDraftRange(null);
@@ -2670,14 +2691,59 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               <label className="row grow">
                 <span className="field-label">{t.shortcutLabel}</span>
                 <input
-                  className="grow"
-                  value={shortcutDraft}
-                  onChange={(event) => setShortcutDraft(event.target.value)}
+                  className="grow mono"
+                  value={recordingShortcut ? t.shortcutRecording : shortcutDraft}
+                  readOnly={recordingShortcut}
+                  onChange={(event) => {
+                    if (!recordingShortcut) setShortcutDraft(event.target.value);
+                  }}
+                  onKeyDown={(event) => {
+                    if (!recordingShortcut) return;
+                    event.preventDefault();
+                    if (event.code === 'Escape') {
+                      setRecordingShortcut(false);
+                      return;
+                    }
+                    const recorded = recordAcceleratorFromKey(
+                      {
+                        code: event.code,
+                        ctrlKey: event.ctrlKey,
+                        altKey: event.altKey,
+                        shiftKey: event.shiftKey,
+                        metaKey: event.metaKey,
+                        isComposing: event.nativeEvent.isComposing,
+                      },
+                      bootstrap.os,
+                    );
+                    if (recorded) {
+                      setShortcutDraft(recorded);
+                      setRecordingShortcut(false);
+                    }
+                  }}
+                  onBlur={() => setRecordingShortcut(false)}
                 />
               </label>
               <button
                 type="button"
+                className={recordingShortcut ? 'pill-active' : undefined}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={(event) => {
+                  const next = !recordingShortcut;
+                  setRecordingShortcut(next);
+                  if (next) {
+                    const input =
+                      event.currentTarget.parentElement?.querySelector<HTMLInputElement>('input');
+                    input?.focus();
+                  }
+                }}
+              >
+                {t.shortcutRecord}
+              </button>
+              <button
+                type="button"
+                className="btn-primary"
                 onClick={async () => {
+                  setRecordingShortcut(false);
                   try {
                     await invoke('shortcut_set', { accelerator: shortcutDraft });
                     setErrorCode(null);
@@ -3132,6 +3198,15 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           </div>
         </section>
       )}
+
+      <ShortcutsModal
+        open={showShortcuts}
+        scope="workbench"
+        os={bootstrap.os}
+        globalShortcut={bootstrap.shortcut_global}
+        t={t}
+        onClose={() => setShowShortcuts(false)}
+      />
     </main>
   );
 }

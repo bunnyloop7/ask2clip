@@ -21,6 +21,7 @@ import {
   PLAYBACK_RATES,
   previewWindowForTarget,
   QUICK_EXPORT_PRESETS,
+  recordAcceleratorFromKey,
   reorderBeforeClipId,
   resolveShortcut,
   sanitizeInlineText,
@@ -279,6 +280,84 @@ describe('IME-safe shortcuts', () => {
     ).toBeNull();
     expect(
       resolveShortcut({ ...baseKey, code: 'Tab', targetKind: 'none' }, 'workbench', 'macos'),
+    ).toBeNull();
+  });
+
+  test('resolves Shift+/ (?) to toggle_shortcuts_help and records global accelerators', () => {
+    expect(
+      resolveShortcut({ ...baseKey, code: 'Slash', shiftKey: true }, 'quick', 'macos'),
+    ).toEqual({ kind: 'toggle_shortcuts_help' });
+    expect(
+      resolveShortcut(
+        { ...baseKey, code: 'Slash', shiftKey: true, targetKind: 'text_input' },
+        'workbench',
+        'windows',
+      ),
+    ).toBeNull();
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'KeyC',
+          ctrlKey: true,
+          altKey: true,
+          shiftKey: false,
+          metaKey: false,
+          isComposing: false,
+        },
+        'macos',
+      ),
+    ).toBe('Ctrl+Option+C');
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'KeyC',
+          ctrlKey: true,
+          altKey: true,
+          shiftKey: false,
+          metaKey: false,
+          isComposing: false,
+        },
+        'windows',
+      ),
+    ).toBe('Ctrl+Alt+C');
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'KeyC',
+          ctrlKey: false,
+          altKey: false,
+          shiftKey: true,
+          metaKey: false,
+          isComposing: false,
+        },
+        'macos',
+      ),
+    ).toBeNull();
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'KeyK',
+          ctrlKey: false,
+          altKey: false,
+          shiftKey: true,
+          metaKey: true,
+          isComposing: false,
+        },
+        'macos',
+      ),
+    ).toBe('Command+Shift+K');
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'ControlLeft',
+          ctrlKey: true,
+          altKey: false,
+          shiftKey: false,
+          metaKey: false,
+          isComposing: false,
+        },
+        'macos',
+      ),
     ).toBeNull();
   });
 });

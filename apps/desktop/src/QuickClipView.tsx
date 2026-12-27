@@ -45,6 +45,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { type JobProgressView, JobStatusCard } from './components/JobStatusCard';
+import { ShortcutsModal } from './components/ShortcutsModal';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import {
   mediaUrlForToken,
@@ -141,6 +142,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showChapters, setShowChapters] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
 
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -621,7 +623,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       event.preventDefault();
       switch (action.kind) {
         case 'close_quick':
-          hideQuick();
+          if (showShortcuts) {
+            setShowShortcuts(false);
+          } else {
+            hideQuick();
+          }
+          break;
+        case 'toggle_shortcuts_help':
+          setShowShortcuts((prev) => !prev);
           break;
         case 'toggle_ab_loop':
           setAbLoop((prev) => !prev);
@@ -693,6 +702,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     quality,
     seekTo,
     sendToWorkbench,
+    showShortcuts,
     source,
     startExport,
     stepFrame,
@@ -816,11 +826,25 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           <button
             type="button"
             className="btn-ghost btn-sm"
+            title={`${t.shortcutsTitle} (?)`}
+            aria-label={t.shortcutsTitle}
+            onClick={() => setShowShortcuts(true)}
+          >
+            ?
+          </button>
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
             onClick={() => void invoke('window_open_workbench', { route: 'settings' })}
           >
             {t.openSettings}
           </button>
-          <button type="button" className="btn-ghost btn-sm" onClick={hideQuick}>
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            title={`${t.close} (Esc)`}
+            onClick={hideQuick}
+          >
             {t.close}
           </button>
         </div>
@@ -1082,6 +1106,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             <button
               type="button"
               className={`pill-btn ${abLoop ? 'pill-active' : ''}`}
+              title={`${t.abLoop} (L)`}
               onClick={() => setAbLoop((prev) => !prev)}
             >
               {abLoop ? t.abLoopOn : t.abLoopOff}
@@ -1180,7 +1205,11 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
 
             <div className="header-row wrap">
               <div className="row wrap">
-                <fieldset className="segmented" aria-label={t.cutMode}>
+                <fieldset
+                  className="segmented"
+                  aria-label={t.cutMode}
+                  title={`${t.shortcutToggleCut} (C)`}
+                >
                   <button
                     type="button"
                     className={`segmented-btn ${cut === 'fast' ? 'segmented-active' : ''}`}
@@ -1222,6 +1251,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                   type="button"
                   className="btn-primary"
                   disabled={!canExportClip}
+                  title={`${t.exportClip} (${bootstrap.os === 'macos' ? '⌘' : 'Ctrl'}+Enter)`}
                   onClick={() => void startExport(false)}
                 >
                   {t.exportClip}
@@ -1229,7 +1259,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 <button
                   type="button"
                   disabled={!canSendToWorkbench}
-                  title={isTooLongForWorkbench ? t.boardClipTooLong : undefined}
+                  title={isTooLongForWorkbench ? t.boardClipTooLong : `${t.sendToWorkbench} (W)`}
                   onClick={() => void sendToWorkbench()}
                 >
                   {t.sendToWorkbench}
@@ -1541,6 +1571,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           </span>
         </footer>
       )}
+
+      <ShortcutsModal
+        open={showShortcuts}
+        scope="quick"
+        os={bootstrap.os}
+        globalShortcut={bootstrap.shortcut_global}
+        t={t}
+        onClose={() => setShowShortcuts(false)}
+      />
     </main>
   );
 }

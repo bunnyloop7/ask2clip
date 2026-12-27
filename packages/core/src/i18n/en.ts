@@ -247,6 +247,22 @@ export const en = {
   transcriptRangeHint: 'Click to jump · Shift+click two lines to set range',
   clearSearch: 'Clear',
   transcriptMatchesCount: 'matches',
+  shortcutsTitle: 'Keyboard shortcuts',
+  shortcutsTrigger: 'Shortcuts',
+  shortcutGroupPlayback: 'Playback & Navigation',
+  shortcutGroupTrim: 'Trimming',
+  shortcutGroupActions: 'Actions',
+  shortcutGlobalOpen: 'Open Quick Clip (global)',
+  shortcutPlayPause: 'Play / Pause',
+  shortcutSeek: 'Seek ±1s (Shift: ±5s)',
+  shortcutStepFrame: 'Step 1 frame back / forward',
+  shortcutNudge: 'Nudge active handle ±0.1s (Shift: ±1s)',
+  shortcutSpeed: 'Decrease / increase speed',
+  shortcutToggleCut: 'Toggle Fast / Precise cut',
+  shortcutExportNow: 'Export clip',
+  shortcutMoveClip: 'Move selected clip up / down',
+  shortcutRecord: 'Record keys',
+  shortcutRecording: 'Press keys… (Esc to cancel)',
 } as const;
 
 export type MessageKey = keyof typeof en;
