@@ -16,6 +16,8 @@ const CONTAINERS: &str = "mp4/mkv";
 /// Read by [`super::progress`].
 const PROGRESS: &str = "download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s \
     %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s";
+/// FFmpeg gets sections and says nothing until the end, so their size has to be known before.
+const EXPECTED: &str = "before_dl:A2CE %(filesize,filesize_approx)s %(duration)s";
 const FINISHED: &str = "after_move:A2CF %(format_id)s %(ext)s";
 const SEARCH_RESULTS: u32 = 10;
 /// YouTube slows down a single long request. `yt-dlp` asks for pieces of this size itself, but
@@ -160,7 +162,8 @@ impl YtDlp<'_> {
                 args = args
                     .option("--download-sections", section)
                     .with(["--downloader-args", "ffmpeg_o:-copyts"])
-                    .option("--downloader-args", input);
+                    .option("--downloader-args", input)
+                    .with(["--print", EXPECTED]);
                 lookup
             }
             Fetch::WithCookies(file) => {

@@ -131,8 +131,8 @@
 | 검색 | `-J --flat-playlist "ytsearch10:<정제된 검색어>"` | 30초 |
 | 자막 (영상 1개씩) | `--skip-download --write-subs --write-auto-subs --sub-langs "<lang>" --sub-format vtt --extractor-args "youtube:skip=translated_subs" -o "subs.%(ext)s" <url>` | 60초 |
 | 전체 받기 | `<공통 다운로드 인자> -S "res[:<짧은 변>],fps,proto" <url>` | 정체 감시(문서 02 §2.3) |
-| 구간 확보 (L 등급) | `<공통 다운로드 인자> -S "res[:<짧은 변>],fps,proto" --download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts" --downloader-args "ffmpeg_i:-reconnect 1 -reconnect_delay_max 5" <url>` | 정체 감시 |
-| 미리보기 구간 (L 등급) | `-f "<미리보기 형식 선택자>"` + 공통 출력·진행 인자 + `-S "hdr:SDR,res:480,fps,proto"` + `--download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts" --downloader-args "ffmpeg_i:-reconnect 1 -reconnect_delay_max 5"` `<url>` | 정체 감시 |
+| 구간 확보 (L 등급) | `<공통 다운로드 인자> -S "res[:<짧은 변>],fps,proto" --download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts" --downloader-args "ffmpeg_i:-reconnect 1 -reconnect_delay_max 5" --print "before_dl:A2CE %(filesize,filesize_approx)s %(duration)s" <url>` | 정체 감시 |
+| 미리보기 구간 (L 등급) | `-f "<미리보기 형식 선택자>"` + 공통 출력·진행 인자 + `-S "hdr:SDR,res:480,fps,proto"` + `--download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts" --downloader-args "ffmpeg_i:-reconnect 1 -reconnect_delay_max 5" --print "before_dl:A2CE %(filesize,filesize_approx)s %(duration)s"` `<url>` | 정체 감시 |
 | 쿠키 사용 소스 | 전체 받기 + `--cookies <사본> --downloader "dash,m3u8:native"` (§6) | 정체 감시 |
 
 - `<url>` 자리에는 `-- <표준 URL>`이 들어간다(§3.1).
@@ -142,10 +142,10 @@
 - **미리보기 형식 선택자 (L 등급 구간 미리보기 전용)**: `b[ext=mp4][vcodec^=avc1][acodec!=none][height<=480]/bv*[protocol^=m3u8][height<=480]+ba[protocol^=m3u8]/b[height<=480]/bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`. 분리 DASH HTTPS의 구간 탐색 속도 제한(스파이크 ⑤ 1시간 영상 p50 39.1초)을 피해 단일 병합 H.264/AAC MP4를 우선하고 HLS·기본 선택자로 폴백해 p50 3.6초와 네이티브 재생을 확보한다. 최종 내보내기는 기존 형식 선택자와 D30을 그대로 쓴다.
 - **정렬**: `proto`는 해상도와 프레임레이트가 같을 때 HTTPS 형식을 HLS보다 먼저 고르게 한다(문서 04 D30). 형식 선택자로 HTTPS만 고르게 하면 큰 화질이 HLS로만 있을 때 화질이 떨어지므로 정렬로 처리한다.
 - **공통 다운로드 인자**: `-f "<형식 선택자>" -o "source.%(ext)s" --merge-output-format mp4/mkv --newline --progress --progress-template "download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s" --print "after_move:A2CF %(format_id)s %(ext)s"`
-  - `--print`는 조용한 모드를 함께 켜므로 `--progress`가 없으면 진행률이 나오지 않는다. 함께 쓰면 표준 출력에는 아래 두 형식의 줄만 나온다(문서 04 §6.3).
+  - `--print`는 조용한 모드를 함께 켜므로 `--progress`가 없으면 진행률이 나오지 않는다. 함께 쓰면 표준 출력에는 `A2CP`·`A2CF`와 구간 받기의 `A2CE` 줄만 나온다(문서 04 §6.3).
   - `A2CF` 줄에서 실제로 고른 형식 ID와 확장자를 읽어 실행 스냅샷에 남긴다. 이 줄이 없으면 받기가 끝나지 않은 것으로 본다.
   - `A2CP`의 숫자는 소수일 수 있다. HLS 형식은 전체 크기가 `NA`이고 추정 크기만 나온다. 영상과 오디오를 따로 받으면 두 번째 파일에서 처음부터 다시 센다.
-  - 구간 확보는 `yt-dlp`가 FFmpeg를 직접 실행하므로 `A2CP` 줄이 끝날 때 한 번만 나온다. 진행 상황은 임시 폴더의 파일 크기를 1초마다 읽어 받은 바이트로만 표시한다.
+  - 구간 확보는 `yt-dlp`가 FFmpeg를 직접 실행하므로 `A2CP` 줄이 끝날 때 한 번만 나온다. 진행 상황은 임시 폴더의 파일 크기를 1초마다 읽어 표시한다. 백분율은 `A2CE` 줄의 영상 전체 크기에 구간 길이의 비율을 곱해 추정하고, 추정치이므로 받기가 끝날 때까지 99%를 넘기지 않는다. 크기를 모르면 받은 바이트만 표시한다.
 - **정밀 컷·합본용 소스**는 S·L 등급 모두 정렬을 `-S "hdr:SDR,res[:<짧은 변>],fps,proto"`로 바꾼다.
 - **컨테이너**: `mp4/mkv`는 코덱이 MP4에 맞으면 MP4, 아니면 MKV를 고른다. 2026.12.12 소스 기준으로 VP9와 Opus는 MP4 호환 목록에 없으므로 **YouTube 최고 화질은 대부분 MKV가 된다.** TikTok과 X는 실측한 영상이 모두 MP4였다. 조회 결과의 예상 컨테이너를 내보내기 전에 보여 준다(문서 01 §4.3).
 - **조회 결과 재사용**: 10분 안의 조회 결과(문서 02 §3.6)가 있으면 원문 JSON을 Job 폴더에 파일로 쓰고, `-- <표준 URL>` 대신 `--load-info-json <파일>`을 넣어 조회를 생략한다.

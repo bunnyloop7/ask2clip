@@ -16,7 +16,9 @@ use crate::engine::Args;
 use crate::engine::failure::{Private, Stage, ffmpeg_error, is_address_refused, ytdlp_error};
 use crate::engine::ffmpeg::{self, BudgetPass, Color, Encoder};
 use crate::engine::ffprobe::{self, MediaInfo, StreamKind};
-use crate::engine::progress::{DownloadLine, DownloadProgress, EncodeProgress, Encoded};
+use crate::engine::progress::{
+    DownloadLine, DownloadProgress, EncodeProgress, Encoded, ExpectedSize,
+};
 use crate::engine::ytdlp::{Fetch, Pick, YtDlp};
 use crate::jobs::engine::DEFAULT_STALL_TIMEOUT;
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind};
@@ -137,14 +139,16 @@ pub(crate) fn run_ffmpeg(
     })
 }
 
-/// The bytes that a download has written so far.
+/// The bytes that a download has written so far. The saved lookup next to them does not count.
 fn written_bytes(folder: &Path) -> u64 {
     // The folder listing of Windows shows old sizes of open files, so every file is asked itself.
     fs::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| fs::metadata(entry.path()).ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_none_or(|extension| extension != "json"))
+        .filter_map(|path| fs::metadata(path).ok())
         .filter(fs::Metadata::is_file)
         .map(|file| file.len())
         .sum()
@@ -1471,23 +1475,41 @@ fn download_source(
             DownloadRange::WithCookies(cookie) => Fetch::WithCookies(cookie),
         };
         let args = ytdlp.download(source_url, pick, fetch);
-        let is_section = matches!(range, DownloadRange::Section(_, _));
+        let section_ms = match range {
+            DownloadRange::Section(from_ms, to_ms) => Some(to_ms.saturating_sub(from_ms)),
+            _ => None,
+        };
         let finished_line: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
         let fin_clone = Arc::clone(&finished_line);
         let progress_tracker = Arc::new(Mutex::new(DownloadProgress::new(vec![None, None])));
         let prog_clone = Arc::clone(&progress_tracker);
         let reporter = ctx.progress_reporter();
-        // Sections come without any line until they are complete.
+        // Sections come without any line until they are complete, so their file tells how far they
+        // are.
         let watched = dl_dir.clone();
+        let expected: Arc<Mutex<Option<ExpectedSize>>> = Arc::default();
+        let watched_size = Arc::clone(&expected);
+        let watcher = ctx.progress_reporter();
         let stall = StallMonitor::with_probe(DEFAULT_STALL_TIMEOUT, STALL_SAMPLE, move || {
-            written_bytes(&watched)
+            let bytes = written_bytes(&watched);
+            if let Some(length) = section_ms.filter(|_| bytes > 0) {
+                let size = watched_size.lock().ok().and_then(|size| *size);
+                let share = size.map(|size| size.section_share(bytes, length));
+                watcher.report(JobState::Fetching, share, Some(bytes), None);
+            }
+            bytes
         });
         let res = ctx.run_process(&tools.yt_dlp, args, None, Some(stall), move |line| {
             if let Some(parsed) = DownloadLine::parse(line) {
                 match parsed {
+                    DownloadLine::Expected(size) => {
+                        if let Ok(mut guard) = expected.lock() {
+                            *guard = Some(size);
+                        }
+                    }
                     DownloadLine::Received(rec) => {
-                        if is_section {
-                            reporter.report(JobState::Fetching, None, Some(rec.bytes), None);
+                        if section_ms.is_some() {
+                            reporter.report(JobState::Fetching, Some(1.0), Some(rec.bytes), None);
                         } else if let Ok(mut guard) = prog_clone.lock() {
                             let pct = guard.update(&rec);
                             let eta = rec
@@ -2318,6 +2340,7 @@ mod tests {
         let mut file = fs::File::create(folder.join("source.mp4.part")).unwrap();
         assert_eq!(written_bytes(&folder), 0);
         file.write_all(&[0; 5000]).unwrap();
+        fs::write(folder.join("lookup.info.json"), [0; 700]).unwrap();
         assert_eq!(written_bytes(&folder), 5000);
         drop(file);
         fs::remove_dir_all(&folder).unwrap();

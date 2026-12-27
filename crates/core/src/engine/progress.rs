@@ -3,6 +3,8 @@
 /// A line that the download arguments of [`super::ytdlp`] make `yt-dlp` print.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DownloadLine {
+    /// Comes before a section.
+    Expected(ExpectedSize),
     Received(Received),
     /// Always the last line. Without it the download is not complete.
     Finished {
@@ -22,6 +24,22 @@ pub struct Received {
     pub seconds_left: Option<f64>,
 }
 
+/// Of the whole video, also when only a section of it is wanted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExpectedSize {
+    pub bytes: f64,
+    pub seconds: f64,
+}
+
+impl ExpectedSize {
+    /// How much of a section is there, from 0 to 0.99: the sizes are estimates, so only the end of
+    /// the download can tell that all of it is there.
+    pub fn section_share(&self, received: u64, section_ms: u64) -> f64 {
+        let expected = self.bytes * (section_ms as f64 / 1000.0 / self.seconds).min(1.0);
+        (received as f64 / expected.max(1.0)).min(0.99)
+    }
+}
+
 impl DownloadLine {
     /// `None` for any other line.
     pub fn parse(line: &str) -> Option<Self> {
@@ -33,6 +51,17 @@ impl DownloadLine {
                 format_id: format_id.to_owned(),
                 extension: extension.to_owned(),
             });
+        }
+        if let Some(rest) = line.strip_prefix("A2CE ") {
+            let (bytes, seconds) = rest.split_once(' ')?;
+            let read = |field: &str| {
+                let number = field.parse::<f64>().ok()?;
+                (number.is_finite() && number > 0.0).then_some(number)
+            };
+            return Some(Self::Expected(ExpectedSize {
+                bytes: read(bytes)?,
+                seconds: read(seconds)?,
+            }));
         }
         let mut fields = line.strip_prefix("A2CP ")?.split(' ').map(|field| {
             let number = field.parse::<f64>().ok();
@@ -183,9 +212,27 @@ mod tests {
             "A2CF mp4",
             "A2CF 137 ../mp4",
             "A2CF 137 ",
+            "A2CE NA 635",
+            "A2CE 1000 NA",
+            "A2CE 1000 0",
+            "A2CE 1000",
         ] {
             assert_eq!(DownloadLine::parse(line), None, "{line}");
         }
+    }
+
+    #[test]
+    fn sections_have_an_estimated_share() {
+        let expected = |line| match DownloadLine::parse(line) {
+            Some(DownloadLine::Expected(expected)) => expected,
+            other => panic!("{line}: {other:?}"),
+        };
+        let film = expected("A2CE 100000000 600\r\n");
+        assert_eq!(film.section_share(0, 60_000), 0.0);
+        assert_eq!(film.section_share(5_000_000, 60_000), 0.5);
+        assert_eq!(film.section_share(11_000_000, 60_000), 0.99);
+        assert_eq!(film.section_share(50_000_000, 900_000), 0.5);
+        assert_eq!(expected("A2CE 1000.5 6.5").seconds, 6.5);
     }
 
     #[test]

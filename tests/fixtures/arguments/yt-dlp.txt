@@ -449,6 +449,8 @@ after_move:A2CF %(format_id)s %(ext)s
 ffmpeg_o:-copyts
 --downloader-args
 ffmpeg_i:-reconnect 1 -reconnect_delay_max 5
+--print
+before_dl:A2CE %(filesize,filesize_approx)s %(duration)s
 --
 https://www.youtube.com/watch?v=aaaaaaaaaaa
 
@@ -501,6 +503,8 @@ after_move:A2CF %(format_id)s %(ext)s
 ffmpeg_o:-copyts
 --downloader-args
 ffmpeg_i:-reconnect 1 -reconnect_delay_max 5
+--print
+before_dl:A2CE %(filesize,filesize_approx)s %(duration)s
 --load-info-json
 <job>/lookup.json
 
@@ -553,6 +557,8 @@ after_move:A2CF %(format_id)s %(ext)s
 ffmpeg_o:-copyts
 --downloader-args
 ffmpeg_i:-reconnect 1 -reconnect_delay_max 5
+--print
+before_dl:A2CE %(filesize,filesize_approx)s %(duration)s
 --
 https://www.youtube.com/watch?v=aaaaaaaaaaa
 
@@ -605,6 +611,8 @@ after_move:A2CF %(format_id)s %(ext)s
 ffmpeg_o:-copyts
 --downloader-args
 ffmpeg_i:-reconnect 1 -reconnect_delay_max 5 -request_size 10485760
+--print
+before_dl:A2CE %(filesize,filesize_approx)s %(duration)s
 --
 https://www.youtube.com/watch?v=aaaaaaaaaaa
 
@@ -657,6 +665,8 @@ after_move:A2CF %(format_id)s %(ext)s
 ffmpeg_o:-copyts
 --downloader-args
 ffmpeg_i:-reconnect 1 -reconnect_delay_max 5
+--print
+before_dl:A2CE %(filesize,filesize_approx)s %(duration)s
 --
 https://www.tiktok.com/@user/video/7
 
