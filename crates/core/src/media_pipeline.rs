@@ -3,7 +3,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +50,10 @@ const PRECISE_CUT_MARGIN_MS: u64 = 2_000;
 const L_PREVIEW_WINDOW_MS: u64 = 60_000;
 const AUDIO_COVERAGE_TOLERANCE_MS: u64 = 100;
 const APPROX_EOF_TOLERANCE_MS: u64 = 1_000;
+/// Metadata may round the length up, so only a larger gap means that a section was cut off.
+const SECTION_END_TOLERANCE_MS: u64 = 1_000;
+const MIN_PREVIEW_MS: u64 = 1_000;
+const NETWORK_RETRY_PAUSE: Duration = Duration::from_secs(2);
 
 static DOWNLOAD_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -927,16 +932,29 @@ pub fn run_prepare_preview(
                 CacheLookup::Miss => {
                     ctx.set_stage(JobState::Fetching)?;
                     let _net = ctx.acquire_slot(SlotKind::Download)?;
-                    let (dl_path, fmt_id, ext) = download_source(
+                    let (dl_path, fmt_id, ext, end_ms) = download_section(
                         ctx,
                         &params.tools,
                         &params.paths,
                         &source_url,
                         Pick::Preview,
-                        DownloadRange::Section(window.0, window.1),
+                        window,
                         params.source.raw_lookup_json.as_deref(),
                     )?;
                     drop(_net);
+                    // What is not there must be neither shown nor cached as a part of the window.
+                    let window = (window.0, end_ms.unwrap_or(window.1));
+                    if window.1 < window.0.saturating_add(MIN_PREVIEW_MS) {
+                        return Err(AppError {
+                            code: ErrorCode::NetworkUnavailable,
+                            retryable: true,
+                            detail_redacted: "preview section arrived empty".into(),
+                        });
+                    }
+                    let raw_key = CacheKey {
+                        range_ms: Some(window),
+                        ..raw_key
+                    };
 
                     let _ = cache.put(
                         CacheKind::Proxies,
@@ -1306,13 +1324,13 @@ pub fn acquire_source_for_cut(
                 return Ok((hit.lease.path().to_path_buf(), Some(hit.lease)));
             }
 
-            let (dl_path, fmt_id, ext) = download_source(
+            let (dl_path, fmt_id, ext, _) = download_section(
                 ctx,
                 tools,
                 paths,
                 &source_url,
                 pick,
-                DownloadRange::Section(sec_from, sec_to),
+                (sec_from, sec_to),
                 source.raw_lookup_json.as_deref(),
             )?;
             let is_small =
@@ -1347,6 +1365,62 @@ pub fn acquire_source_for_cut(
     }
 }
 
+/// Downloads a section again, once, if the connection broke off and left only a part of it. The
+/// last value is where the section ends when even then a part is missing.
+fn download_section(
+    ctx: &mut ItemContext<'_>,
+    tools: &ToolRuntime,
+    paths: &StoragePaths,
+    source_url: &SourceUrl,
+    pick: Pick,
+    (from_ms, to_ms): (u64, u64),
+    raw_lookup_json: Option<&[u8]>,
+) -> Result<(PathBuf, String, String, Option<u64>), AppError> {
+    let range = DownloadRange::Section(from_ms, to_ms);
+    let mut is_second = false;
+    loop {
+        let (file, format_id, extension) =
+            download_source(ctx, tools, paths, source_url, pick, range, raw_lookup_json)?;
+        let end_ms = section_end_ms(ctx, tools, &file)
+            .filter(|end| end.saturating_add(SECTION_END_TOLERANCE_MS) < to_ms);
+        if end_ms.is_none() || is_second {
+            return Ok((file, format_id, extension, end_ms));
+        }
+        tracing::warn!(to_ms, end_ms, "section broke off");
+        let _ = fs::remove_file(&file);
+        is_second = true;
+    }
+}
+
+/// `None` if the file does not tell. A file without any picture ends at 0.
+fn section_end_ms(ctx: &ItemContext<'_>, tools: &ToolRuntime, file: &Path) -> Option<u64> {
+    let (workspace, cancel) = (ctx.workspace_dir(), ctx.cancel_token());
+    let info = probe_media_info(&tools.ffprobe, file, workspace, cancel).ok()?;
+    let video = info.video.first()?;
+    let bounds = stream_bounds_ms(
+        video.start_us.or(info.start_us),
+        video.duration_us.or(info.duration_us),
+        &tools.ffprobe,
+        file,
+        StreamKind::Video,
+        video.time_base,
+        workspace,
+        cancel,
+    );
+    Some(bounds.map_or(0, |(_, end)| end))
+}
+
+fn pause(ctx: &ItemContext<'_>, length: Duration) -> Result<(), AppError> {
+    let began = Instant::now();
+    while began.elapsed() < length {
+        ctx.check_cancelled()?;
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Tries again once with a fresh media address if the old one is refused, and once after a lost
+/// connection. Nothing else is repeated, above all not what the platform limits.
 fn download_source(
     ctx: &mut ItemContext<'_>,
     tools: &ToolRuntime,
@@ -1364,8 +1438,10 @@ fn download_source(
         .map(|(kind, path)| (*kind, path.as_path()));
     let ffmpeg_dir = tools.ffmpeg.parent();
 
-    for attempt in 0..2 {
-        let dl_dir = allocate_download_dir(ctx.workspace_dir())?;
+    let mut has_fresh_address = false;
+    let mut has_reconnected = false;
+    let mut dl_dir = allocate_download_dir(ctx.workspace_dir())?;
+    loop {
         let ytdlp = YtDlp {
             js_runtime: js_ref,
             allow_remote_components: tools.allow_remote_components,
@@ -1375,7 +1451,7 @@ fn download_source(
             paced: false,
             bounded_requests: tools.bounded_requests,
         };
-        let lookup_file = if attempt == 0 {
+        let lookup_file = if !has_fresh_address {
             raw_lookup_json.and_then(|raw| {
                 let p = dl_dir.join("lookup.info.json");
                 fs::write(&p, raw).ok().map(|()| p)
@@ -1437,11 +1513,21 @@ fn download_source(
         }
 
         if !res.status.success() {
-            if attempt == 0 && is_address_refused(&res.log) {
+            if !has_fresh_address && is_address_refused(&res.log) {
+                has_fresh_address = true;
                 let _ = fs::remove_dir_all(&dl_dir);
+                dl_dir = allocate_download_dir(ctx.workspace_dir())?;
                 continue;
             }
-            return Err(ytdlp_error(&res.log, &private));
+            let error = ytdlp_error(&res.log, &private);
+            if !has_reconnected && error.code == ErrorCode::NetworkUnavailable {
+                // The folder stays, so a whole video goes on where it stopped.
+                has_reconnected = true;
+                tracing::warn!("connection lost, trying once more");
+                pause(ctx, NETWORK_RETRY_PAUSE)?;
+                continue;
+            }
+            return Err(error);
         }
 
         let marker = finished_line
@@ -1463,12 +1549,6 @@ fn download_source(
         }
         return Ok((candidate, marker.0, marker.1));
     }
-
-    Err(AppError {
-        code: ErrorCode::ExtractorFailed,
-        retryable: true,
-        detail_redacted: "download failed after refused-address retry".into(),
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2020,6 +2100,140 @@ mod tests {
             Ok(())
         });
         assert_eq!(state, JobState::Completed);
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Reply {
+        Whole,
+        /// Half of the answer, then the connection breaks.
+        Broken,
+        TooManyRequests,
+    }
+
+    /// Serves one file. `reply` gets the number of the request, from 1.
+    fn serve(file: Vec<u8>, reply: fn(usize) -> Reply) -> (u16, Arc<AtomicU64>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&requests);
+        let file = Arc::new(file);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (file, counter) = (Arc::clone(&file), Arc::clone(&counter));
+                thread::spawn(move || {
+                    let mut range = None;
+                    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                    while let Some(Ok(line)) = lines
+                        .next()
+                        .filter(|line| line.as_ref().is_ok_and(|line| !line.is_empty()))
+                    {
+                        if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                        {
+                            let (from, to) = value.split_once('-').unwrap();
+                            range = Some((from.parse().unwrap(), to.parse().ok()));
+                        }
+                    }
+                    let number = counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    let reply = reply(number as usize);
+                    let (from, to): (usize, Option<usize>) = range.unwrap_or((0, None));
+                    let to = to.unwrap_or(usize::MAX).min(file.len() - 1);
+                    let body = file.get(from..=to).unwrap_or_default();
+                    let head = match reply {
+                        Reply::TooManyRequests => "HTTP/1.1 429 Too Many Requests\r\n\
+                            Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned(),
+                        _ => format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\n\
+                             Content-Length: {}\r\nContent-Range: bytes {from}-{to}/{}\r\n\
+                             Connection: close\r\n\r\n",
+                            body.len(),
+                            file.len()
+                        ),
+                    };
+                    let sent = match reply {
+                        Reply::Whole => body,
+                        Reply::Broken => &body[..body.len() / 2],
+                        Reply::TooManyRequests => &[],
+                    };
+                    let mut stream = stream;
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(sent);
+                });
+            }
+        });
+        (port, requests)
+    }
+
+    #[test]
+    #[ignore = "needs yt-dlp"]
+    fn sections_survive_a_lost_connection_but_do_not_press_a_limit() {
+        let mut tools = offline_tools();
+        tools.yt_dlp = find_tool("yt-dlp");
+        tools.bounded_requests = true;
+        for (name, reply, expected) in [
+            ("whole", (|_| Reply::Whole) as fn(usize) -> Reply, None),
+            (
+                "broken_once",
+                |number| match number {
+                    2 => Reply::Broken,
+                    _ => Reply::Whole,
+                },
+                None,
+            ),
+            (
+                "limited",
+                |_| Reply::TooManyRequests,
+                Some(ErrorCode::SourceRateLimited),
+            ),
+        ] {
+            let state = run_job(&format!("section_{name}"), |ctx, _, paths| {
+                let file = ctx.workspace_dir().join("served.mp4");
+                make_video(&tools.ffmpeg, &file, 20);
+                let bytes = fs::read(&file).unwrap();
+                let size = bytes.len();
+                let (port, requests) = serve(bytes, reply);
+                let lookup = serde_json::json!({
+                    "id": "aaaaaaaaaaa", "title": "Test", "extractor": "youtube",
+                    "extractor_key": "Youtube", "duration": 20,
+                    "webpage_url": format!("http://127.0.0.1:{port}/page"),
+                    "formats": [{
+                        "format_id": "1", "ext": "mp4", "protocol": "http", "filesize": size,
+                        "url": format!("http://127.0.0.1:{port}/served.mp4"),
+                        "vcodec": "avc1", "acodec": "mp4a", "width": 1280, "height": 720,
+                    }],
+                });
+                let source = long_source();
+                let url = SourceUrl::new(source.platform, &source.media_id, &source.canonical_url)
+                    .unwrap();
+                let result = download_section(
+                    ctx,
+                    &tools,
+                    paths,
+                    &url,
+                    Pick::Copy(Quality::Original),
+                    (4_000, 16_000),
+                    Some(lookup.to_string().as_bytes()),
+                );
+                match expected {
+                    None => {
+                        let (file, _, _, end_ms) = result?;
+                        assert_eq!(end_ms, None, "{name}");
+                        assert!(
+                            section_end_ms(ctx, &tools, &file).unwrap() >= 15_900,
+                            "{name}"
+                        );
+                    }
+                    Some(code) => {
+                        assert_eq!(result.unwrap_err().code, code, "{name}");
+                        assert_eq!(requests.load(Ordering::Relaxed), 1, "{name}");
+                    }
+                }
+                Ok(())
+            });
+            assert_eq!(state, JobState::Completed, "{name}");
+        }
     }
 
     #[test]

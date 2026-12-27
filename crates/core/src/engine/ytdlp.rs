@@ -20,7 +20,10 @@ const FINISHED: &str = "after_move:A2CF %(format_id)s %(ext)s";
 const SEARCH_RESULTS: u32 = 10;
 /// YouTube slows down a single long request. `yt-dlp` asks for pieces of this size itself, but
 /// leaves sections to FFmpeg.
-const SECTION_REQUEST: &str = "ffmpeg_i:-request_size 10485760";
+const SECTION_REQUEST: &str = "-request_size 10485760";
+/// FFmpeg gives up on a lost connection, and may even call the part it has a complete file. With
+/// this it goes on where it stopped, but not after an HTTP error.
+const SECTION_RECONNECT: &str = "-reconnect 1 -reconnect_delay_max 5";
 
 /// What all runs of `yt-dlp` have in common.
 #[derive(Debug, Clone, Copy)]
@@ -150,12 +153,14 @@ impl YtDlp<'_> {
                 lookup,
             } => {
                 let section = format!("*{}-{}", seconds(from_ms), seconds(to_ms));
+                let mut input = format!("ffmpeg_i:{SECTION_RECONNECT}");
+                if self.bounded_requests && url.platform() == Platform::Youtube {
+                    input = format!("{input} {SECTION_REQUEST}");
+                }
                 args = args
                     .option("--download-sections", section)
-                    .with(["--downloader-args", "ffmpeg_o:-copyts"]);
-                if self.bounded_requests && url.platform() == Platform::Youtube {
-                    args = args.with(["--downloader-args", SECTION_REQUEST]);
-                }
+                    .with(["--downloader-args", "ffmpeg_o:-copyts"])
+                    .option("--downloader-args", input);
                 lookup
             }
             Fetch::WithCookies(file) => {

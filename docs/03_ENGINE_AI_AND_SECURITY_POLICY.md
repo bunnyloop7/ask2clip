@@ -131,12 +131,13 @@
 | 검색 | `-J --flat-playlist "ytsearch10:<정제된 검색어>"` | 30초 |
 | 자막 (영상 1개씩) | `--skip-download --write-subs --write-auto-subs --sub-langs "<lang>" --sub-format vtt --extractor-args "youtube:skip=translated_subs" -o "subs.%(ext)s" <url>` | 60초 |
 | 전체 받기 | `<공통 다운로드 인자> -S "res[:<짧은 변>],fps,proto" <url>` | 정체 감시(문서 02 §2.3) |
-| 구간 확보 (L 등급) | `<공통 다운로드 인자> -S "res[:<짧은 변>],fps,proto" --download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts" <url>` | 정체 감시 |
-| 미리보기 구간 (L 등급) | `-f "<미리보기 형식 선택자>"` + 공통 출력·진행 인자 + `-S "hdr:SDR,res:480,fps,proto"` + `--download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts"` `<url>` | 정체 감시 |
+| 구간 확보 (L 등급) | `<공통 다운로드 인자> -S "res[:<짧은 변>],fps,proto" --download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts" --downloader-args "ffmpeg_i:-reconnect 1 -reconnect_delay_max 5" <url>` | 정체 감시 |
+| 미리보기 구간 (L 등급) | `-f "<미리보기 형식 선택자>"` + 공통 출력·진행 인자 + `-S "hdr:SDR,res:480,fps,proto"` + `--download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts" --downloader-args "ffmpeg_i:-reconnect 1 -reconnect_delay_max 5"` `<url>` | 정체 감시 |
 | 쿠키 사용 소스 | 전체 받기 + `--cookies <사본> --downloader "dash,m3u8:native"` (§6) | 정체 감시 |
 
 - `<url>` 자리에는 `-- <표준 URL>`이 들어간다(§3.1).
-- **YouTube 구간 받기 가속**: FFmpeg가 `-request_size`를 지원하면 두 구간 받기에 `--downloader-args "ffmpeg_i:-request_size 10485760"`를 더한다. YouTube는 한 번에 끝까지 요청하면 속도를 제한하지만 10 MiB씩 나눠 요청하면 그렇지 않다. 받은 파일의 내용은 같다(문서 04 §6.14). 다른 플랫폼에는 넣지 않는다.
+- **YouTube 구간 받기 가속**: FFmpeg가 `-request_size`를 지원하면 두 구간 받기의 `ffmpeg_i:` 값 끝에 `-request_size 10485760`을 더한다. YouTube는 한 번에 끝까지 요청하면 속도를 제한하지만 10 MiB씩 나눠 요청하면 그렇지 않다. 받은 파일의 내용은 같다(문서 04 §6.14). 다른 플랫폼에는 넣지 않는다.
+- **구간 받기 재연결**: FFmpeg는 연결이 끊기면 실패하거나, 받은 데까지만 쓰고 정상 종료한다. `-reconnect 1 -reconnect_delay_max 5`를 넣어 끊긴 위치부터 이어 받는다. HTTP 오류에는 적용되지 않으므로 429를 반복해서 요청하지 않는다. HLS는 조각마다 따로 받으므로 이 옵션으로 보호되지 않는다(문서 04 §6.15).
 - **형식 선택자**: `bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`. YouTube는 AI로 해상도를 키운 형식의 ID 끝에 `-sr`을 붙인다. `yt-dlp` 2026.12.12는 이 형식을 뒤로 미루지 않으므로 직접 뺀다.
 - **미리보기 형식 선택자 (L 등급 구간 미리보기 전용)**: `b[ext=mp4][vcodec^=avc1][acodec!=none][height<=480]/bv*[protocol^=m3u8][height<=480]+ba[protocol^=m3u8]/b[height<=480]/bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`. 분리 DASH HTTPS의 구간 탐색 속도 제한(스파이크 ⑤ 1시간 영상 p50 39.1초)을 피해 단일 병합 H.264/AAC MP4를 우선하고 HLS·기본 선택자로 폴백해 p50 3.6초와 네이티브 재생을 확보한다. 최종 내보내기는 기존 형식 선택자와 D30을 그대로 쓴다.
 - **정렬**: `proto`는 해상도와 프레임레이트가 같을 때 HTTPS 형식을 HLS보다 먼저 고르게 한다(문서 04 D30). 형식 선택자로 HTTPS만 고르게 하면 큰 화질이 HLS로만 있을 때 화질이 떨어지므로 정렬로 처리한다.
@@ -152,6 +153,7 @@
   - 파일에는 서명 URL이 들어 있다. 로그에 남기지 않고 Job 폴더와 함께 지운다.
   - 쿠키를 쓰는 소스는 재사용하지 않고 URL로 실행한다(재사용을 측정하지 않았다).
 - **받기 주소가 거부되면 한 번만 다시 조회한다.** 받는 도중 §3.4의 "받기 주소 거부"가 나오면 저장한 조회 결과를 버리고, 새로 조회해 한 번 더 받는다. 다시 실패하면 `EXTRACTOR_FAILED`다. YouTube에서 정상 영상도 가끔 거부된다(문서 04 §6.3).
+- **연결이 끊기면 한 번만 더 받는다.** 오류가 `NETWORK_UNAVAILABLE`이면 2초 뒤 한 번 더 받는다. 전체 받기는 같은 폴더에서 이어 받는다. 구간 받기가 정상 종료했어도 영상이 요청한 끝보다 1초 넘게 짧으면 한 번 더 받는다. 그래도 짧은 미리보기는 실제로 받은 범위로만 표시하고 저장한다. 요청 제한과 봇 확인은 다시 시도하지 않는다.
 
 #### `ffprobe` (공통 `-v error -of json`)
 
@@ -213,13 +215,14 @@
 | 7 | `No supported JavaScript runtime` | `JS_RUNTIME_MISSING` | 없음(Tool Doctor 안내) |
 | 8 | `Unsupported URL`, `No suitable extractor` | `URL_UNSUPPORTED` | 없음 |
 | 9 | `no longer available`, `has been removed`, `Video unavailable` | `SOURCE_UNAVAILABLE` | 없음 |
-| 10 | `getaddrinfo`, `timed out`, `Connection refused`, `Connection reset`, `Network is unreachable` | `NETWORK_UNAVAILABLE` | 있음 |
+| 10 | `getaddrinfo`, `timed out`, `Connection refused`, `Connection reset`, `Network is unreachable`, 연결이 끊긴 `ffmpeg exited with code <n>`(아래) | `NETWORK_UNAVAILABLE` | 있음(자동 1회, §3.3) |
 | 11 | `No space left` | `DISK_SPACE_LOW` | 있음 |
 | — | 그 밖 전부 | `EXTRACTOR_FAILED` | 있음 + 도구 업데이트 안내 |
 
 - **받기 주소 거부**: 다운로드·구간 확보에서 마지막 줄에 `HTTP Error 403`이나 `HTTP Error 404`가 있거나, 구간 확보가 `ffmpeg exited with code <n>`으로 끝난 경우다. 표보다 먼저 확인하고 §3.3의 규칙대로 한 번만 다시 시도한다.
   - Windows에서 `<n>`은 FFmpeg의 HTTP 오류 번호다. `3436169992`는 403, `3419392776`은 404다(실측). `3335375624`는 429(계산값)이고 다시 시도하지 않고 `SOURCE_RATE_LIMITED`로 처리한다. 그 밖의 값은 재시도하지 않고 표를 따른다.
   - macOS는 종료 코드가 8비트라서 위 세 값이 모두 `8`이 될 것으로 예상한다(계산값, 미확인). 실기기에서 확인할 때까지 `8`은 403과 같게 다룬다.
+- **끊긴 연결의 FFmpeg 종료 코드**: Windows `4294967291`(입출력 오류), `4294967158`(시간 초과), `3753488571`(응답이 중간에 끝남)은 실측, `4294957242`(재설정)와 `4294957243`(중단)은 계산값이다. macOS는 차례로 `251`, `196`, `187`, `202`, `203`과 연결 거부 `195`다(모두 계산값, 미확인).
 - 추출기의 언어 인자(`youtube:lang` 등)는 넣지 않는다. 플랫폼 오류 문구가 번역되어 위 표와 맞지 않게 된다.
 - `Private video`, `Video unavailable`, `has been removed`는 `yt-dlp`가 아니라 플랫폼이 돌려주는 문구다. 언어나 문구가 달라질 수 있어 Slice 1 실측에서 다시 확인한다.
 - 앱이 스스로 끊은 경우는 표를 쓰지 않는다: 제한 시간 초과 `REQUEST_TIMED_OUT`, 사용자 취소 `REQUEST_CANCELLED`·`JOB_CANCELLED`, 정체 `JOB_STALLED`.
