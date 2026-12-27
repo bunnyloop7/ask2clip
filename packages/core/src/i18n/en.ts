@@ -237,6 +237,8 @@ export const en = {
   settingsToolsSection: 'Tools & Runtime',
   settingsStorageSection: 'Storage & Diagnostics',
   noticesFilterPlaceholder: 'Filter packages or licenses…',
+  duplicateClip: 'Duplicate',
+  dragClipHandle: 'Drag to reorder',
 } as const;
 
 export type MessageKey = keyof typeof en;

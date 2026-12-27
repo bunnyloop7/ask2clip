@@ -976,3 +976,56 @@ kbd {
 .btn-block {
   width: 100%;
 }
+
+.clip-row-dragging {
+  opacity: 0.45;
+}
+
+.clip-drop-before {
+  box-shadow: 0 -2px 0 0 var(--accent);
+}
+
+.clip-drop-after {
+  box-shadow: 0 2px 0 0 var(--accent);
+}
+
+.drag-grip {
+  color: var(--text-muted);
+  cursor: grab;
+  user-select: none;
+  font-size: 0.85rem;
+  line-height: 1;
+  padding: 2px;
+}
+
+.thumb-xs {
+  width: 44px;
+  height: 26px;
+  object-fit: cover;
+  border-radius: 4px;
+  background: #000;
+  flex-shrink: 0;
+}
+
+.clip-info-col {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.clip-title-btn {
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  justify-content: flex-start;
+  text-align: left;
+  font-weight: 550;
+  width: 100%;
+}
+
+.clip-title-btn:hover:not(:disabled) {
+  background: transparent;
+  color: var(--accent);
+}

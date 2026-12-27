@@ -21,6 +21,7 @@ import {
   PLAYBACK_RATES,
   previewWindowForTarget,
   QUICK_EXPORT_PRESETS,
+  reorderBeforeClipId,
   resolveShortcut,
   sanitizeInlineText,
   snapRangeToCues,
@@ -415,5 +416,14 @@ describe('quick export presets and dropped URL parsing', () => {
       'https://x.com/i/status/1234567890',
     ]);
     expect(extractDroppedUrls(`https://www.youtube.com/${'a'.repeat(9000)}`)).toEqual([]);
+  });
+
+  test('computes exact move_clip before_clip_id for drag reordering', () => {
+    const seq = ['a', 'b', 'c', 'd'];
+    expect(reorderBeforeClipId(seq, 'a', 'b', true)).toBe('c');
+    expect(reorderBeforeClipId(seq, 'a', 'd', true)).toBeNull();
+    expect(reorderBeforeClipId(seq, 'd', 'a', false)).toBe('a');
+    expect(reorderBeforeClipId(seq, 'a', 'b', false)).toBeUndefined();
+    expect(reorderBeforeClipId(seq, 'b', 'b', true)).toBeUndefined();
   });
 });

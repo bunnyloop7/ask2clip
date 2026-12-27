@@ -238,4 +238,6 @@ export const zh: MessageCatalog = {
   settingsToolsSection: '工具与运行时',
   settingsStorageSection: '存储与诊断',
   noticesFilterPlaceholder: '筛选包名或协议…',
+  duplicateClip: '复制',
+  dragClipHandle: '拖动排序',
 };

@@ -509,3 +509,24 @@ export function extractDroppedUrls(raw: string, maxUrls = 10): string[] {
   }
   return urls;
 }
+
+/**
+ * Computes `before_clip_id` for a board `move_clip` op after removing `draggedId`.
+ * Returns `undefined` when dropping produces the exact same sequence order.
+ */
+export function reorderBeforeClipId(
+  sequence: readonly string[],
+  draggedId: string,
+  targetId: string,
+  placeAfter: boolean,
+): string | null | undefined {
+  if (!draggedId || !targetId || draggedId === targetId) return undefined;
+  const origIdx = sequence.indexOf(draggedId);
+  if (origIdx < 0) return undefined;
+  const remaining = sequence.filter((id) => id !== draggedId);
+  const targetIdx = remaining.indexOf(targetId);
+  if (targetIdx < 0) return undefined;
+  const insertIdx = placeAfter ? targetIdx + 1 : targetIdx;
+  if (insertIdx === origIdx) return undefined;
+  return remaining[insertIdx] ?? null;
+}

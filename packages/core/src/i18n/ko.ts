@@ -239,4 +239,6 @@ export const ko: MessageCatalog = {
   settingsToolsSection: '도구 및 런타임',
   settingsStorageSection: '저장 공간 및 진단',
   noticesFilterPlaceholder: '패키지 또는 라이선스 검색…',
+  duplicateClip: '복제',
+  dragClipHandle: '드래그해 순서 변경',
 };

@@ -239,4 +239,6 @@ export const ja: MessageCatalog = {
   settingsToolsSection: 'ツールとランタイム',
   settingsStorageSection: 'ストレージと診断',
   noticesFilterPlaceholder: 'パッケージやライセンスを検索…',
+  duplicateClip: '複製',
+  dragClipHandle: 'ドラッグで並び替え',
 };

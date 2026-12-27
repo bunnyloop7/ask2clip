@@ -32,6 +32,7 @@ import {
   parseTime,
   previewWindowForTarget,
   type Quality,
+  reorderBeforeClipId,
   resolveShortcut,
   type Settings,
   SHORT_EDGE_PRESETS,
@@ -186,6 +187,10 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [sourceInputMode, setSourceInputMode] = useState<'search' | 'urls'>('search');
   const [stageSubTab, setStageSubTab] = useState<'transcript' | 'ai'>('transcript');
   const [noticesFilter, setNoticesFilter] = useState('');
+  const [clipStartText, setClipStartText] = useState('');
+  const [clipEndText, setClipEndText] = useState('');
+  const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ clipId: string; after: boolean } | null>(null);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const selectedSourceRef = useRef<SourceInfo | null>(null);
@@ -1003,6 +1008,48 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const activeClipRange =
     clipDraftRange ??
     (selectedClip ? { inMs: selectedClip.in_ms, outMs: selectedClip.out_ms } : null);
+  const effectiveInMs = activeClipRange?.inMs ?? 0;
+  const effectiveOutMs =
+    activeClipRange?.outMs ?? (selectedSource ? Math.min(selectedSource.duration_ms, 30_000) : 0);
+
+  useEffect(() => {
+    if (!selectedSource) {
+      setClipStartText('');
+      setClipEndText('');
+      return;
+    }
+    setClipStartText(formatTime(effectiveInMs));
+    setClipEndText(formatTime(effectiveOutMs));
+  }, [effectiveInMs, effectiveOutMs, selectedSource]);
+
+  const applyTypedClipRange = () => {
+    if (!selectedSource) return;
+    const parsedIn = parseTime(clipStartText);
+    const parsedOut = parseTime(clipEndText);
+    if (
+      parsedIn === null ||
+      parsedOut === null ||
+      parsedIn < 0 ||
+      parsedOut > selectedSource.duration_ms ||
+      parsedOut - parsedIn < 500 ||
+      parsedOut - parsedIn > MAX_BOARD_CLIP_MS
+    ) {
+      setClipStartText(formatTime(effectiveInMs));
+      setClipEndText(formatTime(effectiveOutMs));
+      return;
+    }
+    setClipDraftRange({ inMs: parsedIn, outMs: parsedOut });
+    if (selectedClip) {
+      commitClipRange(selectedClip.clip_id, parsedIn, parsedOut);
+    }
+    seekTo(activeHandle === 'in' ? parsedIn : parsedOut);
+  };
+
+  const thumbTokenForSourceKey = (sourceKey: string): string | null =>
+    probedMap[sourceKey]?.thumb_token ??
+    candidates.find((c) => c.source_key === sourceKey)?.thumb_token ??
+    null;
+
   const hasRemainingCoverage = Boolean(aiResult?.coverage?.some((cov) => cov.cumulative_pct < 99));
   const filteredNotices = useMemo(() => {
     const q = noticesFilter.trim().toLowerCase();
@@ -1020,6 +1067,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       className="shell drop-shell"
       data-window="workbench"
       onDragOver={(event) => {
+        if (event.dataTransfer.types.includes('application/x-ask2clip-clip')) return;
         if (
           tab === 'board' &&
           (event.dataTransfer.types.includes('text/uri-list') ||
@@ -1035,6 +1083,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       }}
       onDrop={(event) => {
         if (tab !== 'board') return;
+        if (event.dataTransfer.types.includes('application/x-ask2clip-clip')) return;
         event.preventDefault();
         setIsDragOver(false);
         const raw =
@@ -1475,6 +1524,41 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 />
 
                 <div className="row wrap">
+                  <div className="row row-tight">
+                    <label className="row row-tight">
+                      <span className="field-label">{t.startTime}</span>
+                      <input
+                        className="mono time-input"
+                        value={clipStartText}
+                        onFocus={() => setActiveHandle('in')}
+                        onChange={(e) => setClipStartText(e.target.value)}
+                        onBlur={applyTypedClipRange}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                            e.preventDefault();
+                            applyTypedClipRange();
+                          }
+                        }}
+                      />
+                    </label>
+                    <span className="muted">–</span>
+                    <label className="row row-tight">
+                      <span className="field-label">{t.endTime}</span>
+                      <input
+                        className="mono time-input"
+                        value={clipEndText}
+                        onFocus={() => setActiveHandle('out')}
+                        onChange={(e) => setClipEndText(e.target.value)}
+                        onBlur={applyTypedClipRange}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                            e.preventDefault();
+                            applyTypedClipRange();
+                          }
+                        }}
+                      />
+                    </label>
+                  </div>
                   <label className="row row-tight">
                     <span className="field-label">{t.playbackRate}</span>
                     <select
@@ -1843,70 +1927,168 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     const clip = board.edl.clips.find((c) => c.clip_id === clipId);
                     if (!clip) return null;
                     const src = board.edl.sources.find((s) => s.source_id === clip.source_id);
+                    const sourceKey = src ? `${src.platform}:${src.media_id}` : '';
+                    const thumbToken = sourceKey ? thumbTokenForSourceKey(sourceKey) : null;
                     const isSelected = selectedClipId === clip.clip_id;
+                    const isDragging = draggedClipId === clip.clip_id;
+                    const dropClass =
+                      dropTarget?.clipId === clip.clip_id
+                        ? dropTarget.after
+                          ? 'clip-drop-after'
+                          : 'clip-drop-before'
+                        : '';
                     return (
-                      <div
+                      <section
                         key={clip.clip_id}
-                        className={`clip-row ${isSelected ? 'clip-row-selected' : ''}`}
+                        draggable
+                        aria-label={clip.label || src?.title || clip.clip_id}
+                        className={`clip-row ${isSelected ? 'clip-row-selected' : ''} ${isDragging ? 'clip-row-dragging' : ''} ${dropClass}`}
+                        onDragStart={(event) => {
+                          setDraggedClipId(clip.clip_id);
+                          event.dataTransfer.effectAllowed = 'move';
+                          event.dataTransfer.setData('application/x-ask2clip-clip', clip.clip_id);
+                        }}
+                        onDragOver={(event) => {
+                          if (!draggedClipId || draggedClipId === clip.clip_id) return;
+                          event.preventDefault();
+                          event.dataTransfer.dropEffect = 'move';
+                          const rect = event.currentTarget.getBoundingClientRect();
+                          const after = event.clientY > rect.top + rect.height / 2;
+                          if (dropTarget?.clipId !== clip.clip_id || dropTarget.after !== after) {
+                            setDropTarget({ clipId: clip.clip_id, after });
+                          }
+                        }}
+                        onDrop={(event) => {
+                          if (!draggedClipId) return;
+                          event.preventDefault();
+                          event.stopPropagation();
+                          const rect = event.currentTarget.getBoundingClientRect();
+                          const after = event.clientY > rect.top + rect.height / 2;
+                          const beforeId = reorderBeforeClipId(
+                            board.edl.sequence,
+                            draggedClipId,
+                            clip.clip_id,
+                            after,
+                          );
+                          setDraggedClipId(null);
+                          setDropTarget(null);
+                          if (beforeId !== undefined) {
+                            void applyBoardOps([
+                              {
+                                op: 'move_clip',
+                                clip_id: draggedClipId,
+                                before_clip_id: beforeId,
+                              },
+                            ]);
+                          }
+                        }}
+                        onDragEnd={() => {
+                          setDraggedClipId(null);
+                          setDropTarget(null);
+                        }}
                       >
-                        <strong className="mono muted">#{index + 1}</strong>
-                        <button
-                          type="button"
-                          className="btn-ghost btn-sm ellipsis grow"
-                          style={{ justifyContent: 'flex-start' }}
-                          onClick={() => void selectClipForEdit(clip.clip_id)}
-                        >
-                          {clip.label || src?.title || clip.clip_id}
-                        </button>
-                        <span className="badge mono">
-                          {formatTime(clip.in_ms)}–{formatTime(clip.out_ms)}
+                        <span className="drag-grip" aria-hidden="true" title={t.dragClipHandle}>
+                          ⋮⋮
                         </span>
-                        <button
-                          type="button"
-                          className="btn-sm"
-                          disabled={index === 0}
-                          onClick={() =>
-                            void applyBoardOps([
-                              {
-                                op: 'move_clip',
-                                clip_id: clip.clip_id,
-                                before_clip_id: board.edl.sequence[index - 1] ?? null,
-                              },
-                            ])
-                          }
-                        >
-                          {t.moveUp}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-sm"
-                          disabled={index === board.edl.sequence.length - 1}
-                          onClick={() =>
-                            void applyBoardOps([
-                              {
-                                op: 'move_clip',
-                                clip_id: clip.clip_id,
-                                before_clip_id: board.edl.sequence[index + 2] ?? null,
-                              },
-                            ])
-                          }
-                        >
-                          {t.moveDown}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn-sm btn-danger"
-                          onClick={() => {
-                            if (selectedClipId === clip.clip_id) {
-                              setSelectedClipId(null);
-                              setClipDraftRange(null);
+                        <strong className="mono muted">#{index + 1}</strong>
+                        {thumbToken && (
+                          <img
+                            className="thumb-xs"
+                            src={mediaUrlForToken(bootstrap.os, thumbToken)}
+                            alt=""
+                          />
+                        )}
+                        <div className="clip-info-col">
+                          <button
+                            type="button"
+                            className="clip-title-btn ellipsis"
+                            title={clip.label || src?.title || clip.clip_id}
+                            onClick={() => void selectClipForEdit(clip.clip_id)}
+                          >
+                            {clip.label || src?.title || clip.clip_id}
+                          </button>
+                          <div className="row row-tight muted mono">
+                            <span>
+                              {formatTime(clip.in_ms)}–{formatTime(clip.out_ms)}
+                            </span>
+                            <span className="badge mono">
+                              {formatTime(Math.max(0, clip.out_ms - clip.in_ms))}
+                            </span>
+                          </div>
+                        </div>
+                        <div className="row row-tight">
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            aria-label={t.moveUp}
+                            title={t.moveUp}
+                            disabled={index === 0}
+                            onClick={() =>
+                              void applyBoardOps([
+                                {
+                                  op: 'move_clip',
+                                  clip_id: clip.clip_id,
+                                  before_clip_id: board.edl.sequence[index - 1] ?? null,
+                                },
+                              ])
                             }
-                            void applyBoardOps([{ op: 'remove_clip', clip_id: clip.clip_id }]);
-                          }}
-                        >
-                          {t.removeClip}
-                        </button>
-                      </div>
+                          >
+                            ↑
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            aria-label={t.moveDown}
+                            title={t.moveDown}
+                            disabled={index === board.edl.sequence.length - 1}
+                            onClick={() =>
+                              void applyBoardOps([
+                                {
+                                  op: 'move_clip',
+                                  clip_id: clip.clip_id,
+                                  before_clip_id: board.edl.sequence[index + 2] ?? null,
+                                },
+                              ])
+                            }
+                          >
+                            ↓
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm"
+                            title={t.duplicateClip}
+                            onClick={() =>
+                              void applyBoardOps([
+                                {
+                                  op: 'add_clip',
+                                  source: { source_id: clip.source_id },
+                                  in_ms: clip.in_ms,
+                                  out_ms: clip.out_ms,
+                                  label: clip.label || null,
+                                  before_clip_id: board.edl.sequence[index + 1] ?? null,
+                                },
+                              ])
+                            }
+                          >
+                            {t.duplicateClip}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn-ghost btn-sm btn-danger"
+                            aria-label={t.removeClip}
+                            title={t.removeClip}
+                            onClick={() => {
+                              if (selectedClipId === clip.clip_id) {
+                                setSelectedClipId(null);
+                                setClipDraftRange(null);
+                              }
+                              void applyBoardOps([{ op: 'remove_clip', clip_id: clip.clip_id }]);
+                            }}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      </section>
                     );
                   })}
                 </div>
