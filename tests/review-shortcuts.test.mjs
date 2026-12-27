@@ -25,6 +25,7 @@ import {
   resolveShortcut,
   sanitizeInlineText,
   snapRangeToCues,
+  splitHighlightSegments,
   stepPlaybackRate,
   storyboardTileAt,
 } from '../packages/core/src';
@@ -425,5 +426,25 @@ describe('quick export presets and dropped URL parsing', () => {
     expect(reorderBeforeClipId(seq, 'd', 'a', false)).toBe('a');
     expect(reorderBeforeClipId(seq, 'a', 'b', false)).toBeUndefined();
     expect(reorderBeforeClipId(seq, 'b', 'b', true)).toBeUndefined();
+  });
+
+  test('splits plain text highlight segments safely across multiple terms', () => {
+    expect(splitHighlightSegments('Hello World hello', 'hello world')).toEqual([
+      { offset: 0, text: 'Hello', matched: true },
+      { offset: 5, text: ' ', matched: false },
+      { offset: 6, text: 'World', matched: true },
+      { offset: 11, text: ' ', matched: false },
+      { offset: 12, text: 'hello', matched: true },
+    ]);
+    expect(splitHighlightSegments('<script>alert(1)</script>', 'script')).toEqual([
+      { offset: 0, text: '<', matched: false },
+      { offset: 1, text: 'script', matched: true },
+      { offset: 7, text: '>alert(1)</', matched: false },
+      { offset: 18, text: 'script', matched: true },
+      { offset: 24, text: '>', matched: false },
+    ]);
+    expect(splitHighlightSegments('No match here', '   ')).toEqual([
+      { offset: 0, text: 'No match here', matched: false },
+    ]);
   });
 });

@@ -7,6 +7,7 @@ import {
   MAX_BOARD_CLIP_MS,
   type MessageCatalog,
   type SubtitleTrack,
+  splitHighlightSegments,
 } from '@ask2clip/core';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
@@ -17,14 +18,19 @@ export interface TranscriptPanelProps {
   currentMs: number;
   playing: boolean;
   durationMs: number;
+  inMs?: number | null;
+  outMs?: number | null;
   searchQuery: string;
   hits?: readonly Hit[];
+  rangeActionLabel?: string;
   t: MessageCatalog;
   onSearchQueryChange: (q: string) => void;
   onRunLocalSearch: () => void;
   onSelectTrack: (lang: string) => void;
   onSeek: (targetMs: number) => void;
   onSelectRange: (inMs: number, outMs: number) => void;
+  onSetRangeStart?: (startMs: number) => void;
+  onSetRangeEnd?: (endMs: number) => void;
   onSnapCurrentRange?: () => void;
   onExportSrt?: () => void;
 }
@@ -38,14 +44,19 @@ export function TranscriptPanel({
   currentMs,
   playing,
   durationMs,
+  inMs,
+  outMs,
   searchQuery,
   hits,
+  rangeActionLabel,
   t,
   onSearchQueryChange,
   onRunLocalSearch,
   onSelectTrack,
   onSeek,
   onSelectRange,
+  onSetRangeStart,
+  onSetRangeEnd,
   onSnapCurrentRange,
   onExportSrt,
 }: TranscriptPanelProps) {
@@ -106,23 +117,39 @@ export function TranscriptPanel({
     }
   }, [activeIdx, followPlayhead, playing]);
 
-  const filterTerm = searchQuery.trim().toLowerCase();
+  const filterTerms = useMemo(
+    () => searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean),
+    [searchQuery],
+  );
   const visibleEntries = useMemo(() => {
     const indexed = cues.map((cue, idx) => ({ cue, idx }));
-    if (!filterTerm) return indexed;
-    return indexed.filter(({ cue }) => cue.text.toLowerCase().includes(filterTerm));
-  }, [cues, filterTerm]);
+    if (filterTerms.length === 0) return indexed;
+    return indexed.filter(({ cue }) => {
+      const lower = cue.text.toLowerCase();
+      return filterTerms.some((term) => lower.includes(term));
+    });
+  }, [cues, filterTerms]);
+
+  const hasRange = inMs != null && outMs != null && outMs > inMs;
+  const hitActionText = rangeActionLabel ?? t.transcriptSelectRange;
 
   return (
     <div className="transcript-panel">
       <div className="header-row wrap">
-        <strong>
-          {t.transcriptSection} ({cues.length})
-        </strong>
-        <div className="row wrap">
+        <div className="row row-tight">
+          <strong>
+            {t.transcriptSection} ({cues.length})
+          </strong>
+          {filterTerms.length > 0 && (
+            <span className="badge badge-accent mono">
+              {visibleEntries.length} {t.transcriptMatchesCount}
+            </span>
+          )}
+        </div>
+        <div className="row wrap row-tight">
           {subtitles.length > 0 && (
-            <label className="row">
-              <span className="muted">{t.transcriptTrackLabel}</span>
+            <label className="row row-tight">
+              <span className="field-label">{t.transcriptTrackLabel}</span>
               <select value={selectedLang} onChange={(e) => onSelectTrack(e.target.value)}>
                 {subtitles.map((track) => (
                   <option key={`${track.lang}-${track.kind}`} value={track.lang}>
@@ -140,19 +167,25 @@ export function TranscriptPanel({
             {followPlayhead ? t.transcriptFollowing : t.transcriptFollow}
           </button>
           {onSnapCurrentRange && cues.length > 0 && (
-            <button type="button" onClick={onSnapCurrentRange}>
+            <button type="button" className="pill-btn" onClick={onSnapCurrentRange}>
               {t.snapToTranscript}
             </button>
           )}
           {onExportSrt && cues.length > 0 && (
-            <button type="button" onClick={onExportSrt}>
+            <button type="button" className="pill-btn" onClick={onExportSrt}>
               {t.transcriptExportSrt}
             </button>
           )}
         </div>
       </div>
 
-      <div className="row">
+      <form
+        className="row"
+        onSubmit={(event) => {
+          event.preventDefault();
+          onRunLocalSearch();
+        }}
+      >
         <input
           className="grow"
           value={searchQuery}
@@ -160,10 +193,20 @@ export function TranscriptPanel({
           placeholder={t.transcriptSearch}
           aria-label={t.transcriptSearch}
         />
-        <button type="button" onClick={onRunLocalSearch}>
+        {searchQuery && (
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            aria-label={t.clearSearch}
+            onClick={() => onSearchQueryChange('')}
+          >
+            ×
+          </button>
+        )}
+        <button type="submit" className="btn-sm">
           {t.transcriptSearch}
         </button>
-      </div>
+      </form>
 
       {hits && hits.length > 0 && (
         <div className="hit-list">
@@ -172,9 +215,20 @@ export function TranscriptPanel({
               <button type="button" className="mono pill-btn" onClick={() => onSeek(hit.start_ms)}>
                 {formatTime(hit.start_ms)}
               </button>
-              <span className="ellipsis grow">{hit.text}</span>
+              <span className="ellipsis grow">
+                {splitHighlightSegments(hit.text, searchQuery).map((seg) =>
+                  seg.matched ? (
+                    <mark key={seg.offset} className="cue-mark">
+                      {seg.text}
+                    </mark>
+                  ) : (
+                    seg.text
+                  ),
+                )}
+              </span>
               <button
                 type="button"
+                className="btn-sm"
                 onClick={() =>
                   onSelectRange(
                     hit.start_ms,
@@ -182,7 +236,7 @@ export function TranscriptPanel({
                   )
                 }
               >
-                {t.sendToWorkbench}
+                {hitActionText}
               </button>
             </div>
           ))}
@@ -192,40 +246,88 @@ export function TranscriptPanel({
       {cues.length === 0 ? (
         <p className="muted">{t.transcriptEmpty}</p>
       ) : (
-        <div ref={scrollRef} className="transcript-scroll">
-          {visibleEntries.map(({ cue, idx }) => {
-            const isActive = idx === activeIdx;
-            const isAnchor = idx === anchorIdx;
-            return (
-              <button
-                key={`${idx}-${cue.start_ms}`}
-                type="button"
-                data-cue-idx={idx}
-                className={`cue-row ${isActive ? 'cue-active' : ''} ${isAnchor ? 'cue-anchor' : ''}`}
-                onClick={(event) => {
-                  if (event.shiftKey && anchorIdx !== null) {
-                    const selected = cuesToRange(
-                      cues,
-                      anchorIdx,
-                      idx,
-                      durationMs,
-                      MAX_BOARD_CLIP_MS,
-                    );
-                    if (selected) {
-                      onSelectRange(selected.inMs, selected.outMs);
-                    }
-                  } else {
-                    setAnchorIdx(idx);
-                    onSeek(cue.start_ms);
-                  }
-                }}
-              >
-                <span className="mono muted">{formatTime(cue.start_ms)}</span>
-                <span className="cue-text">{cue.text}</span>
-              </button>
-            );
-          })}
-        </div>
+        <>
+          <p className="muted">{t.transcriptRangeHint}</p>
+          <div ref={scrollRef} className="transcript-scroll">
+            {visibleEntries.map(({ cue, idx }) => {
+              const isActive = idx === activeIdx;
+              const isAnchor = idx === anchorIdx;
+              const inSelection =
+                hasRange &&
+                inMs != null &&
+                outMs != null &&
+                cue.end_ms > inMs &&
+                cue.start_ms < outMs;
+              const segments = splitHighlightSegments(cue.text, searchQuery);
+              return (
+                <div
+                  key={`${idx}-${cue.start_ms}`}
+                  data-cue-idx={idx}
+                  className={`cue-item ${isActive ? 'cue-active' : ''} ${isAnchor ? 'cue-anchor' : ''} ${inSelection ? 'cue-in-range' : ''}`}
+                >
+                  <button
+                    type="button"
+                    className="cue-row"
+                    onClick={(event) => {
+                      if (event.shiftKey && anchorIdx !== null) {
+                        const selected = cuesToRange(
+                          cues,
+                          anchorIdx,
+                          idx,
+                          durationMs,
+                          MAX_BOARD_CLIP_MS,
+                        );
+                        if (selected) {
+                          onSelectRange(selected.inMs, selected.outMs);
+                        }
+                      } else {
+                        setAnchorIdx(idx);
+                        onSeek(cue.start_ms);
+                      }
+                    }}
+                  >
+                    <span className="mono muted">{formatTime(cue.start_ms)}</span>
+                    <span className="cue-text">
+                      {segments.map((seg) =>
+                        seg.matched ? (
+                          <mark key={seg.offset} className="cue-mark">
+                            {seg.text}
+                          </mark>
+                        ) : (
+                          seg.text
+                        ),
+                      )}
+                    </span>
+                  </button>
+                  {(onSetRangeStart || onSetRangeEnd) && (
+                    <div className="cue-actions">
+                      {onSetRangeStart && (
+                        <button
+                          type="button"
+                          className="btn-ghost btn-sm"
+                          title={t.markInBtn}
+                          onClick={() => onSetRangeStart(cue.start_ms)}
+                        >
+                          {t.startTime}
+                        </button>
+                      )}
+                      {onSetRangeEnd && (
+                        <button
+                          type="button"
+                          className="btn-ghost btn-sm"
+                          title={t.markOutBtn}
+                          onClick={() => onSetRangeEnd(cue.end_ms)}
+                        >
+                          {t.endTime}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </>
       )}
     </div>
   );

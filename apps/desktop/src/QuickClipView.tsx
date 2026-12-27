@@ -1321,8 +1321,11 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               currentMs={currentMs}
               playing={playing}
               durationMs={source.duration_ms}
+              inMs={inMs}
+              outMs={outMs}
               searchQuery={transcriptQuery}
               hits={transcriptHits}
+              rangeActionLabel={t.transcriptSelectRange}
               t={t}
               onSearchQueryChange={setTranscriptQuery}
               onRunLocalSearch={() => {
@@ -1343,6 +1346,22 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 setStartText(formatTime(nextIn));
                 setEndText(formatTime(nextOut));
                 seekTo(nextIn);
+              }}
+              onSetRangeStart={(nextIn) => {
+                setActiveHandle('in');
+                setStartText(formatTime(nextIn));
+                if (outMs !== null && outMs - nextIn < 500) {
+                  setEndText(formatTime(Math.min(source.duration_ms, nextIn + 500)));
+                }
+                seekTo(nextIn);
+              }}
+              onSetRangeEnd={(nextOut) => {
+                setActiveHandle('out');
+                setEndText(formatTime(nextOut));
+                if (inMs !== null && nextOut - inMs < 500) {
+                  setStartText(formatTime(Math.max(0, nextOut - 500)));
+                }
+                seekTo(nextOut);
               }}
               onSnapCurrentRange={() => {
                 if (inMs === null || outMs === null) return;

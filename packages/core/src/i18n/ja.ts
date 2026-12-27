@@ -245,4 +245,8 @@ export const ja: MessageCatalog = {
   previewCompositeFrame: '結合プレビュー',
   safeZoneToggle: 'セーフゾーン',
   aspectMatchShort: '自動',
+  transcriptSelectRange: 'この区間を選択',
+  transcriptRangeHint: 'クリックで移動 · 2行をShift+クリックで範囲指定',
+  clearSearch: 'クリア',
+  transcriptMatchesCount: '件一致',
 };

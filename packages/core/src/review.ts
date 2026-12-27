@@ -530,3 +530,51 @@ export function reorderBeforeClipId(
   if (insertIdx === origIdx) return undefined;
   return remaining[insertIdx] ?? null;
 }
+
+export interface HighlightSegment {
+  offset: number;
+  text: string;
+  matched: boolean;
+}
+
+/** Splits plain text into matched/unmatched spans for safe React highlighting (zero HTML). */
+export function splitHighlightSegments(text: string, query: string): HighlightSegment[] {
+  if (!text) return [];
+  const terms = [...new Set(query.trim().toLowerCase().split(/\s+/).filter(Boolean))];
+  if (terms.length === 0) return [{ offset: 0, text, matched: false }];
+
+  const lower = text.toLowerCase();
+  const spans: Array<[number, number]> = [];
+  for (const term of terms) {
+    let at = 0;
+    while (at < lower.length) {
+      const idx = lower.indexOf(term, at);
+      if (idx < 0) break;
+      spans.push([idx, idx + term.length]);
+      at = idx + term.length;
+    }
+  }
+  if (spans.length === 0) return [{ offset: 0, text, matched: false }];
+
+  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const merged: Array<[number, number]> = [];
+  for (const [start, end] of spans) {
+    const prev = merged[merged.length - 1];
+    if (prev && start <= prev[1]) {
+      prev[1] = Math.max(prev[1], end);
+    } else {
+      merged.push([start, end]);
+    }
+  }
+
+  const out: HighlightSegment[] = [];
+  let cursor = 0;
+  for (const [start, end] of merged) {
+    if (start > cursor)
+      out.push({ offset: cursor, text: text.slice(cursor, start), matched: false });
+    out.push({ offset: start, text: text.slice(start, end), matched: true });
+    cursor = end;
+  }
+  if (cursor < text.length) out.push({ offset: cursor, text: text.slice(cursor), matched: false });
+  return out;
+}

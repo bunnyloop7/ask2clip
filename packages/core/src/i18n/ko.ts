@@ -245,4 +245,8 @@ export const ko: MessageCatalog = {
   previewCompositeFrame: '합본 미리보기',
   safeZoneToggle: '안전 영역',
   aspectMatchShort: '자동',
+  transcriptSelectRange: '이 구간 선택',
+  transcriptRangeHint: '클릭해 이동 · 두 줄을 Shift+클릭해 구간 지정',
+  clearSearch: '지우기',
+  transcriptMatchesCount: '일치',
 };

@@ -1885,8 +1885,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     currentMs={currentMs}
                     playing={playing}
                     durationMs={selectedSource.duration_ms}
+                    inMs={effectiveInMs}
+                    outMs={effectiveOutMs}
                     searchQuery={localTerm}
                     hits={hits}
+                    rangeActionLabel={selectedClip ? t.transcriptSelectRange : t.sendToWorkbench}
                     t={t}
                     onSearchQueryChange={setLocalTerm}
                     onRunLocalSearch={async () => {
@@ -1917,6 +1920,27 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                           },
                         ]);
                       }
+                    }}
+                    onSetRangeStart={(nextIn) => {
+                      const nextOut = Math.min(
+                        selectedSource.duration_ms,
+                        Math.max(effectiveOutMs, nextIn + 500),
+                      );
+                      if (nextOut - nextIn <= MAX_BOARD_CLIP_MS) {
+                        setActiveHandle('in');
+                        setClipDraftRange({ inMs: nextIn, outMs: nextOut });
+                        if (selectedClip) commitClipRange(selectedClip.clip_id, nextIn, nextOut);
+                      }
+                      seekTo(nextIn);
+                    }}
+                    onSetRangeEnd={(nextOut) => {
+                      const nextIn = Math.max(0, Math.min(effectiveInMs, nextOut - 500));
+                      if (nextOut - nextIn <= MAX_BOARD_CLIP_MS) {
+                        setActiveHandle('out');
+                        setClipDraftRange({ inMs: nextIn, outMs: nextOut });
+                        if (selectedClip) commitClipRange(selectedClip.clip_id, nextIn, nextOut);
+                      }
+                      seekTo(nextOut);
                     }}
                     onSnapCurrentRange={
                       selectedClip

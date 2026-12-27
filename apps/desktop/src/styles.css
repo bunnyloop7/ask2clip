@@ -746,14 +746,35 @@ kbd {
   padding-right: 4px;
 }
 
+.cue-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid transparent;
+  border-left: 2.5px solid transparent;
+  border-radius: var(--radius-sm);
+  transition: background-color 100ms ease;
+}
+
+.cue-item:hover {
+  background: var(--surface-subtle);
+}
+
+.cue-in-range {
+  border-left-color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .cue-row {
   display: grid;
-  grid-template-columns: 72px 1fr;
+  grid-template-columns: 70px 1fr;
   gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 0;
   text-align: left;
   padding: 5px 7px;
-  border: 1px solid transparent;
+  border: 0;
   border-radius: var(--radius-sm);
   background: transparent;
   cursor: pointer;
@@ -761,8 +782,8 @@ kbd {
   font-weight: 400;
 }
 
-.cue-row:hover {
-  background: var(--surface-subtle);
+.cue-row:hover:not(:disabled) {
+  background: transparent;
   border-color: transparent;
 }
 
@@ -774,6 +795,26 @@ kbd {
 .cue-anchor {
   border-style: dashed;
   border-color: var(--accent);
+}
+
+.cue-actions {
+  display: flex;
+  gap: 2px;
+  padding-right: 4px;
+  opacity: 0;
+  transition: opacity 100ms ease;
+}
+
+.cue-item:hover .cue-actions,
+.cue-item:focus-within .cue-actions {
+  opacity: 1;
+}
+
+.cue-mark {
+  background: var(--warn-soft);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 2px;
 }
 
 .cue-text {

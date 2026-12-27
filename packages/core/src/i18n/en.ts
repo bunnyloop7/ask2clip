@@ -243,6 +243,10 @@ export const en = {
   previewCompositeFrame: 'Composite frame',
   safeZoneToggle: 'Safe zone',
   aspectMatchShort: 'Auto',
+  transcriptSelectRange: 'Use range',
+  transcriptRangeHint: 'Click to jump · Shift+click two lines to set range',
+  clearSearch: 'Clear',
+  transcriptMatchesCount: 'matches',
 } as const;
 
 export type MessageKey = keyof typeof en;

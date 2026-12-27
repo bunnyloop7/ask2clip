@@ -244,4 +244,8 @@ export const zh: MessageCatalog = {
   previewCompositeFrame: '合成预览',
   safeZoneToggle: '安全区域',
   aspectMatchShort: '自动',
+  transcriptSelectRange: '选用此区间',
+  transcriptRangeHint: '点击跳转 · 按住 Shift 点击两行选定区间',
+  clearSearch: '清除',
+  transcriptMatchesCount: '条匹配',
 };
