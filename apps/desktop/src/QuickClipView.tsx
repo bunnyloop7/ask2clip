@@ -14,6 +14,7 @@ import {
   isTargetInPreviewWindow,
   type JobSummary,
   loopPositionMs,
+  MAX_BOARD_CLIP_MS,
   messagesFor,
   nextHeatmapPeak,
   nudgeRangeEdge,
@@ -168,6 +169,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const isTooLongForTarget =
     rangeValid && activeTargetSize !== null && outMs - inMs > targetSizeMaxMs(activeTargetSize);
   const canExportClip = rangeValid && !isTooLongForTarget;
+  const isTooLongForWorkbench = rangeValid && outMs - inMs > MAX_BOARD_CLIP_MS;
+  const canSendToWorkbench = rangeValid && !isTooLongForWorkbench;
 
   const persistPrefs = useCallback((nextCut: Cut, nextQuality: Quality) => {
     setCut(nextCut);
@@ -662,7 +665,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           if (canExportClip) void startExport(false);
           break;
         case 'send_to_workbench':
-          if (rangeValid) void sendToWorkbench();
+          if (canSendToWorkbench) void sendToWorkbench();
           break;
         default:
           break;
@@ -674,6 +677,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     activeHandle,
     bootstrap.os,
     canExportClip,
+    canSendToWorkbench,
     currentMs,
     cut,
     hideQuick,
@@ -681,7 +685,6 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     outMs,
     persistPrefs,
     quality,
-    rangeValid,
     seekTo,
     sendToWorkbench,
     source,
@@ -948,6 +951,20 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               setStartText(formatTime(nextIn));
               setEndText(formatTime(nextOut));
             }}
+            onSetIn={() => {
+              setActiveHandle('in');
+              setStartText(formatTime(Math.round(currentMs)));
+            }}
+            onSetOut={() => {
+              setActiveHandle('out');
+              setEndText(formatTime(Math.round(currentMs)));
+            }}
+            onStepFrame={stepFrame}
+            onPlaySelection={() => {
+              if (inMs === null) return;
+              seekTo(inMs);
+              void videoRef.current?.play();
+            }}
             onMarkerClick={(marker) => {
               setStartText(formatTime(marker.in_ms));
               setEndText(formatTime(marker.out_ms));
@@ -1103,7 +1120,12 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 >
                   {t.exportClip}
                 </button>
-                <button type="button" disabled={!rangeValid} onClick={() => void sendToWorkbench()}>
+                <button
+                  type="button"
+                  disabled={!canSendToWorkbench}
+                  title={isTooLongForWorkbench ? t.boardClipTooLong : undefined}
+                  onClick={() => void sendToWorkbench()}
+                >
                   {t.sendToWorkbench}
                 </button>
                 <button type="button" className="btn-ghost" onClick={() => void startExport(true)}>
@@ -1111,6 +1133,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 </button>
               </div>
             </div>
+
+            {isTooLongForWorkbench && <p className="muted">{t.boardClipTooLong}</p>}
 
             {isTooLongForTarget && activeTargetSize && (
               <p className="warn">

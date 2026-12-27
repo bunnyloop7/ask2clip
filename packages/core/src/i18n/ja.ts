@@ -209,4 +209,12 @@ export const ja: MessageCatalog = {
   qcCheckColorTags: 'カラータグ',
   qcCheckFrameCount: 'フレーム数',
   qcCheckDecode: 'デコード検証',
+  clipDuration: '選択長',
+  markInBtn: '開始に設定',
+  markOutBtn: '終了に設定',
+  prevFrameBtn: '前のフレーム',
+  nextFrameBtn: '次のフレーム',
+  playSelectionBtn: '区間再生',
+  dragRangeHint: '選択範囲をドラッグして移動',
+  boardClipTooLong: 'ワークベンチのクリップは30分以内にしてください。',
 };

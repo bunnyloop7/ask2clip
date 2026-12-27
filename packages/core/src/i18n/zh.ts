@@ -208,4 +208,12 @@ export const zh: MessageCatalog = {
   qcCheckColorTags: '色彩标签',
   qcCheckFrameCount: '帧数检查',
   qcCheckDecode: '解码检查',
+  clipDuration: '片段时长',
+  markInBtn: '设为起点',
+  markOutBtn: '设为终点',
+  prevFrameBtn: '上一帧',
+  nextFrameBtn: '下一帧',
+  playSelectionBtn: '播放片段',
+  dragRangeHint: '拖动选区以平移',
+  boardClipTooLong: '工作台片段不能超过 30 分钟。',
 };

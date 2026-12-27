@@ -618,6 +618,7 @@ kbd {
   border-radius: 3px;
   background: var(--accent-soft);
   cursor: pointer;
+  z-index: 4;
 }
 
 .timeline-selection {
@@ -627,7 +628,12 @@ kbd {
   background: var(--accent-soft);
   border-top: 2px solid var(--accent);
   border-bottom: 2px solid var(--accent);
-  pointer-events: none;
+  cursor: grab;
+  z-index: 1;
+}
+
+.timeline-selection-dragging {
+  cursor: grabbing;
 }
 
 .timeline-playhead {
@@ -638,6 +644,7 @@ kbd {
   background: #ef4444;
   transform: translateX(-1px);
   pointer-events: none;
+  z-index: 2;
 }
 
 .timeline-handle {
@@ -653,6 +660,7 @@ kbd {
   background: var(--surface);
   cursor: ew-resize;
   box-shadow: var(--shadow-sm);
+  z-index: 3;
 }
 
 .timeline-handle.handle-active {

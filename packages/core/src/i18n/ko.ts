@@ -209,4 +209,12 @@ export const ko: MessageCatalog = {
   qcCheckColorTags: '색상 태그',
   qcCheckFrameCount: '프레임 수',
   qcCheckDecode: '디코드 점검',
+  clipDuration: '선택 길이',
+  markInBtn: '시작 지정',
+  markOutBtn: '끝 지정',
+  prevFrameBtn: '이전 프레임',
+  nextFrameBtn: '다음 프레임',
+  playSelectionBtn: '구간 재생',
+  dragRangeHint: '선택 구간을 드래그해 이동',
+  boardClipTooLong: '워크벤치 클립은 최대 30분까지 담을 수 있습니다.',
 };

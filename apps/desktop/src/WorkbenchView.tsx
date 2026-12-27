@@ -1346,6 +1346,38 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     commitClipRange(selectedClip.clip_id, nextIn, nextOut);
                   }
                 }}
+                onSetIn={() => {
+                  if (!selectedSource) return;
+                  const base = activeClipRange ?? {
+                    inMs: 0,
+                    outMs: Math.min(selectedSource.duration_ms, 30_000),
+                  };
+                  const nextIn = Math.round(currentMs);
+                  if (base.outMs - nextIn >= 500 && base.outMs - nextIn <= MAX_BOARD_CLIP_MS) {
+                    setActiveHandle('in');
+                    setClipDraftRange({ inMs: nextIn, outMs: base.outMs });
+                    if (selectedClip) commitClipRange(selectedClip.clip_id, nextIn, base.outMs);
+                  }
+                }}
+                onSetOut={() => {
+                  if (!selectedSource) return;
+                  const base = activeClipRange ?? {
+                    inMs: 0,
+                    outMs: Math.min(selectedSource.duration_ms, 30_000),
+                  };
+                  const nextOut = Math.round(currentMs);
+                  if (nextOut - base.inMs >= 500 && nextOut - base.inMs <= MAX_BOARD_CLIP_MS) {
+                    setActiveHandle('out');
+                    setClipDraftRange({ inMs: base.inMs, outMs: nextOut });
+                    if (selectedClip) commitClipRange(selectedClip.clip_id, base.inMs, nextOut);
+                  }
+                }}
+                onStepFrame={stepFrame}
+                onPlaySelection={() => {
+                  const start = activeClipRange?.inMs ?? 0;
+                  seekTo(start);
+                  void videoRef.current?.play();
+                }}
               />
 
               <div className="row wrap">

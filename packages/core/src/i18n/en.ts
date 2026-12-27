@@ -207,6 +207,14 @@ export const en = {
   qcCheckColorTags: 'Color tags',
   qcCheckFrameCount: 'Frame count',
   qcCheckDecode: 'Decode check',
+  clipDuration: 'Clip length',
+  markInBtn: 'Set In',
+  markOutBtn: 'Set Out',
+  prevFrameBtn: 'Previous frame',
+  nextFrameBtn: 'Next frame',
+  playSelectionBtn: 'Play clip',
+  dragRangeHint: 'Drag selected range to shift',
+  boardClipTooLong: 'Workbench clips cannot exceed 30 minutes.',
 } as const;
 
 export type MessageKey = keyof typeof en;

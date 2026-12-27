@@ -6,6 +6,7 @@ import {
   MIN_TIMELINE_SPAN_MS,
   panTimeline,
   resolveShortcut,
+  slipTimelineRange,
   stepFrameMs,
   TARGET_SIZES,
   targetSizeMaxMs,
@@ -118,4 +119,40 @@ test('the longest clip grows with the file size', () => {
   expect(TARGET_SIZES.map((size) => targetSizeMaxMs(size.value))).toEqual([
     360_000, 900_000, 1_800_000,
   ]);
+});
+
+describe('timeline range slip', () => {
+  test('shifts a range while preserving exact span and video bounds', () => {
+    expect(slipTimelineRange(10_000, 25_000, 5_000, 60_000)).toEqual({
+      inMs: 15_000,
+      outMs: 30_000,
+    });
+    expect(slipTimelineRange(10_000, 25_000, -50_000, 60_000)).toEqual({
+      inMs: 0,
+      outMs: 15_000,
+    });
+    expect(slipTimelineRange(10_000, 25_000, 90_000, 60_000)).toEqual({
+      inMs: 45_000,
+      outMs: 60_000,
+    });
+  });
+
+  test('always preserves span inside [0, durationMs]', () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 500, max: HOUR }),
+        fc.integer({ min: 0, max: HOUR }),
+        fc.integer({ min: 0, max: HOUR }),
+        fc.integer({ min: -HOUR, max: HOUR }),
+        (durationMs, a, b, deltaMs) => {
+          const inMs = Math.min(a, b) % durationMs;
+          const outMs = Math.min(durationMs, inMs + Math.max(500, Math.abs(a - b) % durationMs));
+          const shifted = slipTimelineRange(inMs, outMs, deltaMs, durationMs);
+          expect(shifted.inMs).toBeGreaterThanOrEqual(0);
+          expect(shifted.outMs).toBeLessThanOrEqual(durationMs);
+          expect(shifted.outMs - shifted.inMs).toBe(outMs - inMs);
+        },
+      ),
+    );
+  });
 });
