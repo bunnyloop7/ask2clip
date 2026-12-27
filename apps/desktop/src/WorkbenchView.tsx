@@ -3,6 +3,7 @@ import {
   type AiResult,
   type AppError,
   type Aspect,
+  adjustRangeBoundary,
   type Bootstrap,
   buildFixedFrame,
   type Candidate,
@@ -77,6 +78,7 @@ interface CacheUsageView {
 }
 
 interface PreviewReadyEvent {
+  job_id?: string;
   source_key: string;
   media_token: string;
   path: 'native' | 'proxy';
@@ -85,6 +87,7 @@ interface PreviewReadyEvent {
 }
 
 interface PreviewWaveformEvent {
+  job_id?: string;
   source_key: string;
   start_ms: number;
   end_ms: number;
@@ -214,6 +217,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const isScrubbingRef = useRef(false);
   const requestedWindowRef = useRef<PreviewWindow | null>(null);
   const activePreviewJobIdRef = useRef<string | null>(null);
+  const activeWaveformJobIdRef = useRef<string | null>(null);
   const previewPendingRef = useRef(false);
   const nudgeCommitTimerRef = useRef<number | null>(null);
 
@@ -317,6 +321,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const requestPreview = useCallback(
     async (info: SourceInfo, windowRange: PreviewWindow | null, forceProxy: boolean) => {
       cancelPendingPreview();
+      activeWaveformJobIdRef.current = null;
       previewPendingRef.current = true;
       requestedWindowRef.current = windowRange;
       setPreviewLoading(true);
@@ -440,6 +445,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       setPreviewPath(null);
       setPreviewWindow(null);
       setMediaOriginMs(0);
+      activeWaveformJobIdRef.current = null;
       setWaveform(null);
       setStoryboards([]);
       setCues([]);
@@ -648,17 +654,22 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         return;
       }
       activePreviewJobIdRef.current = null;
+      activeWaveformJobIdRef.current = event.payload.job_id ?? null;
       previewPendingRef.current = false;
       requestedWindowRef.current = null;
       setPreviewToken(event.payload.media_token);
       setPreviewPath(event.payload.path);
       setPreviewWindow(event.payload.window ?? null);
       setMediaOriginMs(event.payload.media_origin_ms);
+      setWaveform(null);
       setPreviewLoading(false);
     });
     const unlistenWaveform = listen<PreviewWaveformEvent>('preview://waveform', (event) => {
       const current = selectedSourceRef.current;
       if (!current || event.payload.source_key !== current.source_key) return;
+      if (event.payload.job_id && event.payload.job_id !== activeWaveformJobIdRef.current) {
+        return;
+      }
       setWaveform({
         start_ms: event.payload.start_ms,
         end_ms: event.payload.end_ms,
@@ -757,6 +768,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   useEffect(() => {
     if (tab !== 'board') return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (showShortcuts) return;
       const action = resolveShortcut(
         {
           code: event.code,
@@ -891,6 +903,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     selectedClip,
     selectedClipId,
     selectedSource,
+    showShortcuts,
     stepFrame,
     tab,
   ]);
@@ -1109,7 +1122,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       className="shell drop-shell"
       data-window="workbench"
       onDragOver={(event) => {
-        if (event.dataTransfer.types.includes('application/x-ask2clip-clip')) return;
         if (
           tab === 'board' &&
           (event.dataTransfer.types.includes('text/uri-list') ||
@@ -1125,7 +1137,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       }}
       onDrop={(event) => {
         if (tab !== 'board') return;
-        if (event.dataTransfer.types.includes('application/x-ask2clip-clip')) return;
         event.preventDefault();
         setIsDragOver(false);
         const raw =
@@ -1962,25 +1973,38 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                       }
                     }}
                     onSetRangeStart={(nextIn) => {
-                      const nextOut = Math.min(
+                      const adjusted = adjustRangeBoundary(
+                        effectiveInMs,
+                        effectiveOutMs,
+                        'in',
+                        nextIn,
                         selectedSource.duration_ms,
-                        Math.max(effectiveOutMs, nextIn + 500),
+                        MAX_BOARD_CLIP_MS,
                       );
-                      if (nextOut - nextIn <= MAX_BOARD_CLIP_MS) {
-                        setActiveHandle('in');
-                        setClipDraftRange({ inMs: nextIn, outMs: nextOut });
-                        if (selectedClip) commitClipRange(selectedClip.clip_id, nextIn, nextOut);
+                      if (!adjusted) return;
+                      setActiveHandle('in');
+                      setClipDraftRange(adjusted);
+                      if (selectedClip) {
+                        commitClipRange(selectedClip.clip_id, adjusted.inMs, adjusted.outMs);
                       }
-                      seekTo(nextIn);
+                      seekTo(adjusted.inMs);
                     }}
                     onSetRangeEnd={(nextOut) => {
-                      const nextIn = Math.max(0, Math.min(effectiveInMs, nextOut - 500));
-                      if (nextOut - nextIn <= MAX_BOARD_CLIP_MS) {
-                        setActiveHandle('out');
-                        setClipDraftRange({ inMs: nextIn, outMs: nextOut });
-                        if (selectedClip) commitClipRange(selectedClip.clip_id, nextIn, nextOut);
+                      const adjusted = adjustRangeBoundary(
+                        effectiveInMs,
+                        effectiveOutMs,
+                        'out',
+                        nextOut,
+                        selectedSource.duration_ms,
+                        MAX_BOARD_CLIP_MS,
+                      );
+                      if (!adjusted) return;
+                      setActiveHandle('out');
+                      setClipDraftRange(adjusted);
+                      if (selectedClip) {
+                        commitClipRange(selectedClip.clip_id, adjusted.inMs, adjusted.outMs);
                       }
-                      seekTo(nextOut);
+                      seekTo(adjusted.outMs);
                     }}
                     onSnapCurrentRange={
                       selectedClip
@@ -2084,56 +2108,73 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     return (
                       <section
                         key={clip.clip_id}
-                        draggable
+                        data-clip-id={clip.clip_id}
                         aria-label={clip.label || src?.title || clip.clip_id}
                         className={`clip-row ${isSelected ? 'clip-row-selected' : ''} ${isDragging ? 'clip-row-dragging' : ''} ${dropClass}`}
-                        onDragStart={(event) => {
-                          setDraggedClipId(clip.clip_id);
-                          event.dataTransfer.effectAllowed = 'move';
-                          event.dataTransfer.setData('application/x-ask2clip-clip', clip.clip_id);
-                        }}
-                        onDragOver={(event) => {
-                          if (!draggedClipId || draggedClipId === clip.clip_id) return;
-                          event.preventDefault();
-                          event.dataTransfer.dropEffect = 'move';
-                          const rect = event.currentTarget.getBoundingClientRect();
-                          const after = event.clientY > rect.top + rect.height / 2;
-                          if (dropTarget?.clipId !== clip.clip_id || dropTarget.after !== after) {
-                            setDropTarget({ clipId: clip.clip_id, after });
-                          }
-                        }}
-                        onDrop={(event) => {
-                          if (!draggedClipId) return;
-                          event.preventDefault();
-                          event.stopPropagation();
-                          const rect = event.currentTarget.getBoundingClientRect();
-                          const after = event.clientY > rect.top + rect.height / 2;
-                          const beforeId = reorderBeforeClipId(
-                            board.edl.sequence,
-                            draggedClipId,
-                            clip.clip_id,
-                            after,
-                          );
-                          setDraggedClipId(null);
-                          setDropTarget(null);
-                          if (beforeId !== undefined) {
-                            void applyBoardOps([
-                              {
-                                op: 'move_clip',
-                                clip_id: draggedClipId,
-                                before_clip_id: beforeId,
-                              },
-                            ]);
-                          }
-                        }}
-                        onDragEnd={() => {
-                          setDraggedClipId(null);
-                          setDropTarget(null);
-                        }}
                       >
-                        <span className="drag-grip" aria-hidden="true" title={t.dragClipHandle}>
+                        <button
+                          type="button"
+                          className="btn-ghost drag-grip"
+                          aria-label={t.dragClipHandle}
+                          title={t.dragClipHandle}
+                          onPointerDown={(event) => {
+                            event.preventDefault();
+                            const draggedId = clip.clip_id;
+                            const seqSnapshot = board.edl.sequence;
+                            let latestTarget: { clipId: string; after: boolean } | null = null;
+                            setDraggedClipId(draggedId);
+
+                            const onMove = (ev: PointerEvent) => {
+                              const rows =
+                                document.querySelectorAll<HTMLElement>('section[data-clip-id]');
+                              let found: { clipId: string; after: boolean } | null = null;
+                              for (const row of rows) {
+                                const cid = row.dataset.clipId;
+                                if (!cid || cid === draggedId) continue;
+                                const rect = row.getBoundingClientRect();
+                                if (ev.clientY >= rect.top && ev.clientY <= rect.bottom) {
+                                  found = {
+                                    clipId: cid,
+                                    after: ev.clientY > rect.top + rect.height / 2,
+                                  };
+                                  break;
+                                }
+                              }
+                              latestTarget = found;
+                              setDropTarget(found);
+                            };
+
+                            const onUp = () => {
+                              window.removeEventListener('pointermove', onMove);
+                              window.removeEventListener('pointerup', onUp);
+                              window.removeEventListener('pointercancel', onUp);
+                              setDraggedClipId(null);
+                              setDropTarget(null);
+                              if (!latestTarget) return;
+                              const beforeId = reorderBeforeClipId(
+                                seqSnapshot,
+                                draggedId,
+                                latestTarget.clipId,
+                                latestTarget.after,
+                              );
+                              if (beforeId !== undefined) {
+                                void applyBoardOps([
+                                  {
+                                    op: 'move_clip',
+                                    clip_id: draggedId,
+                                    before_clip_id: beforeId,
+                                  },
+                                ]);
+                              }
+                            };
+
+                            window.addEventListener('pointermove', onMove);
+                            window.addEventListener('pointerup', onUp);
+                            window.addEventListener('pointercancel', onUp);
+                          }}
+                        >
                           ⋮⋮
-                        </span>
+                        </button>
                         <strong className="mono muted">#{index + 1}</strong>
                         {thumbToken && (
                           <img
@@ -2733,6 +2774,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                         shiftKey: event.shiftKey,
                         metaKey: event.metaKey,
                         isComposing: event.nativeEvent.isComposing,
+                        keyCode: event.keyCode,
                       },
                       bootstrap.os,
                     );

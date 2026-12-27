@@ -597,4 +597,36 @@ mod tests {
         assert_eq!(color("bt2020nc", "", "bt2020", 2160), None);
         assert_eq!(color("", "", "bt2020", 2160), None);
     }
+
+    #[test]
+    fn waveform_pcm_uses_fixed_argument_array() {
+        let args = waveform_pcm(Path::new("/media/clip & test.mp4"), 1000, 600);
+        let list: Vec<String> = args
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            list,
+            vec![
+                "-nostdin",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-i",
+                "/media/clip & test.mp4",
+                "-t",
+                "600",
+                "-vn",
+                "-sn",
+                "-dn",
+                "-ac",
+                "1",
+                "-ar",
+                "1000",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ]
+        );
+    }
 }

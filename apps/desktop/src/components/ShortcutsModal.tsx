@@ -1,5 +1,5 @@
 import type { MessageCatalog, Os, ShortcutScope } from '@ask2clip/core';
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 
 export interface ShortcutsModalProps {
   open: boolean;
@@ -23,17 +23,43 @@ export function ShortcutsModal({
   t,
   onClose,
 }: ShortcutsModalProps) {
+  const panelRef = useRef<HTMLElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+
   useEffect(() => {
     if (!open) return;
+    const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    closeBtnRef.current?.focus();
+
     const onKey = (event: KeyboardEvent) => {
       if (event.code === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
         onClose();
+        return;
+      }
+      if (event.code === 'Tab' && panelRef.current) {
+        const focusable = panelRef.current.querySelectorAll<HTMLElement>(
+          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (!first || !last) return;
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
     window.addEventListener('keydown', onKey, { capture: true });
-    return () => window.removeEventListener('keydown', onKey, { capture: true });
+    return () => {
+      window.removeEventListener('keydown', onKey, { capture: true });
+      prevFocus?.focus();
+    };
   }, [onClose, open]);
 
   if (!open) return null;
@@ -80,10 +106,10 @@ export function ShortcutsModal({
   return (
     <dialog className="modal-backdrop" open aria-label={t.shortcutsTitle}>
       <button type="button" className="modal-scrim" aria-label={t.close} onClick={onClose} />
-      <section className="modal-panel">
+      <section ref={panelRef} className="modal-panel">
         <div className="header-row">
           <h2>{t.shortcutsTitle}</h2>
-          <button type="button" className="btn-ghost btn-sm" onClick={onClose}>
+          <button ref={closeBtnRef} type="button" className="btn-ghost btn-sm" onClick={onClose}>
             {t.close}
           </button>
         </div>

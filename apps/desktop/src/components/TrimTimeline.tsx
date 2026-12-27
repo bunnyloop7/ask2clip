@@ -229,6 +229,7 @@ export function TrimTimeline({
       if (clampedOut - clampedIn >= safeDuration) return;
       event.preventDefault();
       event.stopPropagation();
+      const startClientX = event.clientX;
       const anchorMs = msFromClientX(event.clientX);
       const origIn = clampedIn;
       const origOut = clampedOut;
@@ -239,8 +240,8 @@ export function TrimTimeline({
       setSlipping(true);
 
       const onMove = (ev: PointerEvent) => {
+        if (!hasMoved && Math.abs(ev.clientX - startClientX) < 4) return;
         const delta = msFromClientX(ev.clientX) - anchorMs;
-        if (!hasMoved && Math.abs(delta) < 10) return;
         hasMoved = true;
         const shifted = slipTimelineRange(origIn, origOut, delta, safeDuration);
         latestIn = shifted.inMs;

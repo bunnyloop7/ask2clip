@@ -714,6 +714,11 @@ pub fn prepare_preview(
     let (job_id, is_new) = engine.register(&request)?;
     if is_new {
         let job_id_bg = job_id.clone();
+        let target_window = window.label().to_owned();
+        state.cancel_window_waveform(&target_window);
+        let ffmpeg_for_wf = tools.ffmpeg.clone();
+        let jobs_dir_for_wf = paths.jobs_dir();
+        let source_key_for_wf = source_key.clone();
         let params = PreviewParams {
             source,
             window: req_window,
@@ -723,34 +728,22 @@ pub fn prepare_preview(
             paths,
         };
         std::thread::spawn(move || {
-            let _ = engine.execute_registered(&job_id_bg, None, |ctx, _| {
+            let mut prepared_for_wf: Option<(PathBuf, u64)> = None;
+            let exec_res = engine.execute_registered(&job_id_bg, None, |ctx, _| {
                 let prepared = run_prepare_preview(ctx, &cache, &params)?;
                 if let Some(app_state) = app.try_state::<AppState>() {
                     let token = app_state
                         .register_media_file(prepared.file_path.clone(), prepared.mime)?;
                     let payload = serde_json::json!({
+                        "job_id": job_id_bg,
                         "source_key": params.source.source_key,
                         "media_token": token,
                         "path": prepared.ready_path,
                         "window": prepared.window.map(|(in_ms, out_ms)| serde_json::json!({ "in_ms": in_ms, "out_ms": out_ms })),
                         "media_origin_ms": prepared.media_origin_ms,
                     });
-                    let _ = app.emit("preview://ready", payload);
-                }
-                if let Some(wf) = extract_preview_waveform(
-                    &params.tools.ffmpeg,
-                    &prepared.file_path,
-                    prepared.media_origin_ms,
-                    ctx.workspace_dir(),
-                    ctx.cancel_token(),
-                ) {
-                    let wf_payload = serde_json::json!({
-                        "source_key": params.source.source_key,
-                        "start_ms": wf.start_ms,
-                        "end_ms": wf.end_ms,
-                        "peaks": wf.peaks,
-                    });
-                    let _ = app.emit("preview://waveform", wf_payload);
+                    let _ = app.emit_to(&target_window, "preview://ready", payload);
+                    prepared_for_wf = Some((prepared.file_path.clone(), prepared.media_origin_ms));
                 }
                 Ok(ItemOutcome {
                     output_name: None,
@@ -759,6 +752,32 @@ pub fn prepare_preview(
                     qc: None,
                 })
             });
+            if exec_res.state == JobState::Completed
+                && let Some((media_path, origin_ms)) = prepared_for_wf
+                && let Some(app_state) = app.try_state::<AppState>()
+            {
+                let wf_cancel = app_state.replace_window_waveform_token(&target_window);
+                let wf_dir = jobs_dir_for_wf.join(format!("wf_{job_id_bg}"));
+                let _ = fs::create_dir_all(&wf_dir);
+                if let Some(wf) = extract_preview_waveform(
+                    &ffmpeg_for_wf,
+                    &media_path,
+                    origin_ms,
+                    &wf_dir,
+                    &wf_cancel,
+                ) && !wf_cancel.is_cancelled()
+                {
+                    let wf_payload = serde_json::json!({
+                        "job_id": job_id_bg,
+                        "source_key": source_key_for_wf,
+                        "start_ms": wf.start_ms,
+                        "end_ms": wf.end_ms,
+                        "peaks": wf.peaks,
+                    });
+                    let _ = app.emit_to(&target_window, "preview://waveform", wf_payload);
+                }
+                let _ = fs::remove_dir_all(&wf_dir);
+            }
             if let Some(app_state) = app.try_state::<AppState>() {
                 app_state.enforce_cache_limits();
             }

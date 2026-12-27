@@ -3,6 +3,7 @@ import {
   type AiResult,
   type AppError,
   type AppStatus,
+  adjustRangeBoundary,
   type Bootstrap,
   type Cue,
   type Cut,
@@ -61,6 +62,7 @@ interface DetectResult {
 }
 
 interface PreviewReadyEvent {
+  job_id?: string;
   source_key: string;
   media_token: string;
   path: 'native' | 'proxy';
@@ -69,6 +71,7 @@ interface PreviewReadyEvent {
 }
 
 interface PreviewWaveformEvent {
+  job_id?: string;
   source_key: string;
   start_ms: number;
   end_ms: number;
@@ -162,6 +165,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const isScrubbingRef = useRef(false);
   const requestedWindowRef = useRef<PreviewWindow | null>(null);
   const activePreviewJobIdRef = useRef<string | null>(null);
+  const activeWaveformJobIdRef = useRef<string | null>(null);
   const previewPendingRef = useRef(false);
   const pendingTranscriptJobIdRef = useRef<string | null>(null);
 
@@ -210,6 +214,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const requestPreview = useCallback(
     async (info: SourceInfo, windowRange: PreviewWindow | null, forceProxy: boolean) => {
       cancelPendingPreview();
+      activeWaveformJobIdRef.current = null;
       previewPendingRef.current = true;
       requestedWindowRef.current = windowRange;
       setPreviewLoading(true);
@@ -343,6 +348,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       setPreviewPath(null);
       setPreviewWindow(null);
       setMediaOriginMs(0);
+      activeWaveformJobIdRef.current = null;
       setWaveform(null);
       setStoryboards([]);
       setCues([]);
@@ -532,17 +538,22 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         return;
       }
       activePreviewJobIdRef.current = null;
+      activeWaveformJobIdRef.current = event.payload.job_id ?? null;
       previewPendingRef.current = false;
       requestedWindowRef.current = null;
       setPreviewToken(event.payload.media_token);
       setPreviewPath(event.payload.path);
       setPreviewWindow(event.payload.window ?? null);
       setMediaOriginMs(event.payload.media_origin_ms);
+      setWaveform(null);
       setPreviewLoading(false);
     });
     const unlistenWaveform = listen<PreviewWaveformEvent>('preview://waveform', (event) => {
       const current = sourceRef.current;
       if (!current || event.payload.source_key !== current.source_key) return;
+      if (event.payload.job_id && event.payload.job_id !== activeWaveformJobIdRef.current) {
+        return;
+      }
       setWaveform({
         start_ms: event.payload.start_ms,
         end_ms: event.payload.end_ms,
@@ -625,6 +636,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (showShortcuts) return;
       const action = resolveShortcut(
         {
           code: event.code,
@@ -920,8 +932,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             if (!single) return;
             event.preventDefault();
             setUrlInput(single);
-            if (sourceRef.current && sourceRef.current.url !== single.replace(/[?&]t=\d+$/i, '')) {
-              setPendingSwitchUrl(single);
+            if (probingId) return;
+            const cleanSingle = single.replace(/[?&]t=\d+$/i, '');
+            if (sourceRef.current) {
+              if (sourceRef.current.url !== cleanSingle) setPendingSwitchUrl(single);
             } else {
               void loadSource(single);
             }
@@ -1400,20 +1414,26 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 seekTo(nextIn);
               }}
               onSetRangeStart={(nextIn) => {
+                const adjusted = adjustRangeBoundary(inMs, outMs, 'in', nextIn, source.duration_ms);
+                if (!adjusted) return;
                 setActiveHandle('in');
-                setStartText(formatTime(nextIn));
-                if (outMs !== null && outMs - nextIn < 500) {
-                  setEndText(formatTime(Math.min(source.duration_ms, nextIn + 500)));
-                }
-                seekTo(nextIn);
+                setStartText(formatTime(adjusted.inMs));
+                setEndText(formatTime(adjusted.outMs));
+                seekTo(adjusted.inMs);
               }}
               onSetRangeEnd={(nextOut) => {
+                const adjusted = adjustRangeBoundary(
+                  inMs,
+                  outMs,
+                  'out',
+                  nextOut,
+                  source.duration_ms,
+                );
+                if (!adjusted) return;
                 setActiveHandle('out');
-                setEndText(formatTime(nextOut));
-                if (inMs !== null && nextOut - inMs < 500) {
-                  setStartText(formatTime(Math.max(0, nextOut - 500)));
-                }
-                seekTo(nextOut);
+                setStartText(formatTime(adjusted.inMs));
+                setEndText(formatTime(adjusted.outMs));
+                seekTo(adjusted.outMs);
               }}
               onSnapCurrentRange={() => {
                 if (inMs === null || outMs === null) return;

@@ -20,7 +20,8 @@
         "create": false,
         "visible": false,
         "alwaysOnTop": true,
-        "resizable": true
+        "resizable": true,
+        "dragDropEnabled": false
       },
       {
         "label": "workbench",
@@ -30,7 +31,8 @@
         "height": 760,
         "create": false,
         "visible": false,
-        "resizable": true
+        "resizable": true,
+        "dragDropEnabled": false
       }
     ],
     "security": {

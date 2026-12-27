@@ -578,3 +578,52 @@ export function splitHighlightSegments(text: string, query: string): HighlightSe
   if (cursor < text.length) out.push({ offset: cursor, text: text.slice(cursor), matched: false });
   return out;
 }
+
+/**
+ * Sets either the start (`in`) or end (`out`) boundary to `targetMs`, repairing missing or
+ * inverted counterpart values while enforcing `[0, durationMs]`, `MIN_CLIP_MS`, and `maxClipMs`.
+ */
+export function adjustRangeBoundary(
+  currentInMs: number | null,
+  currentOutMs: number | null,
+  edge: 'in' | 'out',
+  targetMs: number,
+  durationMs: number,
+  maxClipMs?: number | null,
+): { inMs: number; outMs: number } | null {
+  if (!Number.isFinite(targetMs) || !Number.isFinite(durationMs) || durationMs < MIN_CLIP_MS) {
+    return null;
+  }
+  const total = Math.floor(durationMs);
+  const maxLen =
+    maxClipMs !== undefined && maxClipMs !== null && Number.isFinite(maxClipMs)
+      ? Math.max(MIN_CLIP_MS, Math.min(total, Math.floor(maxClipMs)))
+      : total;
+  const clampedTarget = Math.max(0, Math.min(total, Math.round(targetMs)));
+
+  if (edge === 'in') {
+    const inMs = Math.min(clampedTarget, Math.max(0, total - MIN_CLIP_MS));
+    let outMs =
+      currentOutMs !== null && Number.isFinite(currentOutMs)
+        ? Math.min(total, Math.round(currentOutMs))
+        : total;
+    if (outMs - inMs < MIN_CLIP_MS) {
+      outMs = Math.min(total, inMs + MIN_CLIP_MS);
+    }
+    if (outMs - inMs > maxLen) {
+      outMs = inMs + maxLen;
+    }
+    return { inMs, outMs };
+  }
+
+  const outMs = Math.max(MIN_CLIP_MS, clampedTarget);
+  let inMs =
+    currentInMs !== null && Number.isFinite(currentInMs) ? Math.max(0, Math.round(currentInMs)) : 0;
+  if (outMs - inMs < MIN_CLIP_MS) {
+    inMs = Math.max(0, outMs - MIN_CLIP_MS);
+  }
+  if (outMs - inMs > maxLen) {
+    inMs = outMs - maxLen;
+  }
+  return { inMs, outMs };
+}

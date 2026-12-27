@@ -1062,12 +1062,14 @@ kbd {
 }
 
 .drag-grip {
+  min-height: 22px;
+  padding: 2px 4px;
   color: var(--text-muted);
   cursor: grab;
   user-select: none;
+  touch-action: none;
   font-size: 0.85rem;
   line-height: 1;
-  padding: 2px;
 }
 
 .thumb-xs {

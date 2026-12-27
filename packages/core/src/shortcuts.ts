@@ -189,10 +189,13 @@ function keyTokenFromCode(code: string): string | null {
 
 /** Converts a physical key combination into a global-shortcut accelerator string. */
 export function recordAcceleratorFromKey(
-  input: Pick<KeyInput, 'code' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'metaKey' | 'isComposing'>,
+  input: Pick<
+    KeyInput,
+    'code' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'metaKey' | 'isComposing' | 'keyCode'
+  >,
   os: Os,
 ): string | null {
-  if (input.isComposing || MODIFIER_CODES.has(input.code)) return null;
+  if (input.isComposing || input.keyCode === 229 || MODIFIER_CODES.has(input.code)) return null;
   const key = keyTokenFromCode(input.code);
   if (!key) return null;
   if (!input.ctrlKey && !input.altKey && !input.metaKey) return null;

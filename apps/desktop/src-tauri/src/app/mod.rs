@@ -288,6 +288,24 @@ impl AppState {
         self.job_engine.cancel(job_id)
     }
 
+    pub fn cancel_window_waveform(&self, window_label: &str) {
+        let key = format!("waveform:{window_label}");
+        let old = self.lock().active_requests.remove(&key);
+        if let Some(token) = old {
+            token.cancel();
+        }
+    }
+
+    pub fn replace_window_waveform_token(&self, window_label: &str) -> CancelToken {
+        let key = format!("waveform:{window_label}");
+        let next = CancelToken::default();
+        let old = self.lock().active_requests.insert(key, next.clone());
+        if let Some(token) = old {
+            token.cancel();
+        }
+        next
+    }
+
     pub fn cancel_all_jobs(&self) {
         for job in self.job_engine.list() {
             if !is_terminal(job.state) {

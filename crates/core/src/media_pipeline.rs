@@ -33,7 +33,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const LOUDNESS_MEASURE_TIMEOUT: Duration = Duration::from_secs(60);
 const WAVEFORM_TIMEOUT: Duration = Duration::from_secs(8);
 const WAVEFORM_SAMPLE_RATE: u32 = 1_000;
-const WAVEFORM_MAX_SECS: u32 = 3_600;
+const WAVEFORM_MAX_SECS: u32 = 600;
 const WAVEFORM_BUCKETS: usize = 200;
 const WAVEFORM_SILENCE_FLOOR: u16 = 64;
 /// Also has to cover the start of a file and the last pass over it, which show no progress.

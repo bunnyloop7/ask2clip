@@ -1,6 +1,7 @@
 import * as fc from 'fast-check';
 import { describe, expect, test } from 'vitest';
 import {
+  adjustRangeBoundary,
   buildFixedFrame,
   chapterToRange,
   clampClipRange,
@@ -359,6 +360,59 @@ describe('IME-safe shortcuts', () => {
         'macos',
       ),
     ).toBeNull();
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'KeyC',
+          ctrlKey: true,
+          altKey: true,
+          shiftKey: false,
+          metaKey: false,
+          isComposing: true,
+        },
+        'macos',
+      ),
+    ).toBeNull();
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'KeyC',
+          ctrlKey: true,
+          altKey: true,
+          shiftKey: false,
+          metaKey: false,
+          isComposing: false,
+          keyCode: 229,
+        },
+        'windows',
+      ),
+    ).toBeNull();
+  });
+});
+
+describe('transcript boundary adjustment helper', () => {
+  test('repairs missing, inverted, and over-length boundaries safely', () => {
+    expect(adjustRangeBoundary(null, null, 'in', 5_000, 60_000)).toEqual({
+      inMs: 5_000,
+      outMs: 60_000,
+    });
+    expect(adjustRangeBoundary(10_000, 12_000, 'in', 15_000, 60_000)).toEqual({
+      inMs: 15_000,
+      outMs: 15_500,
+    });
+    expect(adjustRangeBoundary(20_000, 25_000, 'out', 10_000, 60_000)).toEqual({
+      inMs: 9_500,
+      outMs: 10_000,
+    });
+    expect(adjustRangeBoundary(0, 60_000, 'in', 1_000, 3_600_000, MAX_BOARD_CLIP_MS)).toEqual({
+      inMs: 1_000,
+      outMs: 60_000,
+    });
+    expect(adjustRangeBoundary(0, 3_000_000, 'in', 0, 3_600_000, MAX_BOARD_CLIP_MS)).toEqual({
+      inMs: 0,
+      outMs: MAX_BOARD_CLIP_MS,
+    });
+    expect(adjustRangeBoundary(0, 100, 'in', 0, 400)).toBeNull();
   });
 });
 
