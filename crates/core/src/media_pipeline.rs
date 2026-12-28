@@ -886,6 +886,7 @@ pub fn run_prepare_preview(
                             Pick::Copy(Quality::Original),
                             DownloadRange::Whole,
                             params.source.raw_lookup_json.as_deref(),
+                            &mut false,
                         )?;
                         let _ = cache.put(
                             CacheKind::Sources,
@@ -1221,6 +1222,7 @@ pub fn acquire_source_for_cut(
             pick,
             DownloadRange::WithCookies(&job_cookie),
             None,
+            &mut false,
         )?;
         let _ = fs::remove_file(&job_cookie);
         return Ok((dl_path, None));
@@ -1265,6 +1267,7 @@ pub fn acquire_source_for_cut(
                         pick,
                         DownloadRange::Whole,
                         source.raw_lookup_json.as_deref(),
+                        &mut false,
                     )?;
                     if source.preview_tier == PreviewTier::S {
                         let _ = cache.put(
@@ -1388,22 +1391,30 @@ fn download_section(
     raw_lookup_json: Option<&[u8]>,
 ) -> Result<(PathBuf, String, String, Option<u64>), AppError> {
     let range = DownloadRange::Section(from_ms, to_ms);
-    let mut is_second = false;
+    let mut has_reconnected = false;
     loop {
-        let (file, format_id, extension) =
-            download_source(ctx, tools, paths, source_url, pick, range, raw_lookup_json)?;
+        let (file, format_id, extension) = download_source(
+            ctx,
+            tools,
+            paths,
+            source_url,
+            pick,
+            range,
+            raw_lookup_json,
+            &mut has_reconnected,
+        )?;
         let end_ms = section_end_ms(ctx, tools, &file)
             .filter(|end| end.saturating_add(SECTION_END_TOLERANCE_MS) < to_ms);
-        if end_ms.is_none() || is_second {
+        if end_ms.is_none() || has_reconnected {
             return Ok((file, format_id, extension, end_ms));
         }
         tracing::warn!(to_ms, end_ms, "section broke off");
         let _ = fs::remove_file(&file);
-        is_second = true;
+        has_reconnected = true;
     }
 }
 
-/// `None` if the file does not tell. A file without any picture ends at 0.
+/// `None` if the file does not tell. A video stream without any picture ends at 0.
 fn section_end_ms(ctx: &ItemContext<'_>, tools: &ToolRuntime, file: &Path) -> Option<u64> {
     let (workspace, cancel) = (ctx.workspace_dir(), ctx.cancel_token());
     let info = probe_media_info(&tools.ffprobe, file, workspace, cancel).ok()?;
@@ -1431,7 +1442,9 @@ fn pause(ctx: &ItemContext<'_>, length: Duration) -> Result<(), AppError> {
 }
 
 /// Tries again once with a fresh media address if the old one is refused, and once after a lost
-/// connection. Nothing else is repeated, above all not what the platform limits.
+/// connection, unless `has_reconnected` says that this has happened before. Nothing else is
+/// repeated, above all not what the platform limits.
+#[allow(clippy::too_many_arguments)]
 fn download_source(
     ctx: &mut ItemContext<'_>,
     tools: &ToolRuntime,
@@ -1440,6 +1453,7 @@ fn download_source(
     pick: Pick,
     range: DownloadRange<'_>,
     raw_lookup_json: Option<&[u8]>,
+    has_reconnected: &mut bool,
 ) -> Result<(PathBuf, String, String), AppError> {
     let private = Private::default();
     let ytdlp_cache = paths.ytdlp_cache_dir();
@@ -1450,7 +1464,6 @@ fn download_source(
     let ffmpeg_dir = tools.ffmpeg.parent();
 
     let mut has_fresh_address = false;
-    let mut has_reconnected = false;
     let mut dl_dir = allocate_download_dir(ctx.workspace_dir())?;
     loop {
         let ytdlp = YtDlp {
@@ -1553,9 +1566,13 @@ fn download_source(
                 continue;
             }
             let error = ytdlp_error(&res.log, &private);
-            if !has_reconnected && error.code == ErrorCode::NetworkUnavailable {
-                // The folder stays, so a whole video goes on where it stopped.
-                has_reconnected = true;
+            if !*has_reconnected && error.code == ErrorCode::NetworkUnavailable {
+                *has_reconnected = true;
+                // A whole video goes on where it stopped. A section starts again.
+                if section_ms.is_some() {
+                    let _ = fs::remove_dir_all(&dl_dir);
+                    dl_dir = allocate_download_dir(ctx.workspace_dir())?;
+                }
                 tracing::warn!("connection lost, trying once more");
                 pause(ctx, NETWORK_RETRY_PAUSE)?;
                 continue;
