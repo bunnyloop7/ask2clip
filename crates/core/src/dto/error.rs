@@ -38,6 +38,7 @@ pub enum ErrorCode {
     RequestCancelled,
     ToolOutputInvalid,
     TranscriptUnavailable,
+    AudioUnavailable,
     RangeInvalid,
     DiskSpaceLow,
     EncoderUnavailable,

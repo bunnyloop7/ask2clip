@@ -47,6 +47,7 @@
 | 인코더 시험 | `ffmpeg -encoders`에 보이는 H.264 인코더마다 0.5초 합성 영상을 실제로 인코딩해 본다. 성공한 것만 사용 가능으로 기록한다. 도구 지문이나 GPU 드라이버가 바뀌면 다시 시험한다 |
 | 지문 | SHA-256 + 크기 + 수정 시각 + 버전. 바뀌면 캐시된 상태를 무효화하고 무료 진단을 다시 한다 |
 
+- `yt-dlp`의 버전 날짜가 90일을 넘으면 두 창에서 업데이트를 권한다. 버전 문자열과 PC 시계만 비교하고 통신은 하지 않으며, 업데이트는 사용자가 실행한다. 저장만 되는 설정 `check_updates_weekly`는 아직 쓰지 않는다.
 - 진단 명령 하나의 제한 시간은 15초(초기값)다. 첫 실행은 백신 검사로 느릴 수 있어 초과하면 `missing`이 아니라 `unknown`으로 둔다. 인코더 시험은 인코더당 10초다.
 - **기능별 필요 조건** (문서 02 §4.4 `features`의 정본). 조건을 만족하지 않으면 해당 버튼을 막고 사유를 보여 준다.
 
@@ -131,27 +132,31 @@
 | 검색 | `-J --flat-playlist "ytsearch10:<정제된 검색어>"` | 30초 |
 | 자막 (영상 1개씩) | `--skip-download --write-subs --write-auto-subs --sub-langs "<lang>" --sub-format vtt --extractor-args "youtube:skip=translated_subs" -o "subs.%(ext)s" <url>` | 60초 |
 | 전체 받기 | `<공통 다운로드 인자> -S "res[:<짧은 변>],fps,proto" <url>` | 정체 감시(문서 02 §2.3) |
-| 구간 확보 (L 등급) | `<공통 다운로드 인자> -S "res[:<짧은 변>],fps,proto" --download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts" <url>` | 정체 감시 |
-| 미리보기 구간 (L 등급) | `-f "<미리보기 형식 선택자>"` + 공통 출력·진행 인자 + `-S "hdr:SDR,res:480,fps,proto"` + `--download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts"` `<url>` | 정체 감시 |
+| 구간 확보 (L 등급) | `<공통 다운로드 인자> -S "res[:<짧은 변>],fps,proto" --download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts" --downloader-args "ffmpeg_i:-reconnect 1 -reconnect_delay_max 5" --print "before_dl:A2CE %(filesize,filesize_approx)s %(duration)s" <url>` | 정체 감시 |
+| 미리보기 구간 (L 등급) | `-f "<미리보기 형식 선택자>"` + 공통 출력·진행 인자 + `-S "hdr:SDR,res:480,fps,proto"` + `--download-sections "*<시작>-<끝>" --downloader-args "ffmpeg_o:-copyts" --downloader-args "ffmpeg_i:-reconnect 1 -reconnect_delay_max 5" --print "before_dl:A2CE %(filesize,filesize_approx)s %(duration)s"` `<url>` | 정체 감시 |
 | 쿠키 사용 소스 | 전체 받기 + `--cookies <사본> --downloader "dash,m3u8:native"` (§6) | 정체 감시 |
 
 - `<url>` 자리에는 `-- <표준 URL>`이 들어간다(§3.1).
-- **YouTube 구간 받기 가속**: FFmpeg가 `-request_size`를 지원하면 두 구간 받기에 `--downloader-args "ffmpeg_i:-request_size 10485760"`를 더한다. YouTube는 한 번에 끝까지 요청하면 속도를 제한하지만 10 MiB씩 나눠 요청하면 그렇지 않다. 받은 파일의 내용은 같다(문서 04 §6.14). 다른 플랫폼에는 넣지 않는다.
+- **YouTube 구간 받기 가속**: FFmpeg가 `-request_size`를 지원하면 두 구간 받기의 `ffmpeg_i:` 값 끝에 `-request_size 10485760`을 더한다. YouTube는 한 번에 끝까지 요청하면 속도를 제한하지만 10 MiB씩 나눠 요청하면 그렇지 않다. 받은 파일의 내용은 같다(문서 04 §6.14). 다른 플랫폼에는 넣지 않는다.
+- **구간 받기 재연결**: FFmpeg는 연결이 끊기면 실패하거나, 받은 데까지만 쓰고 정상 종료한다. `-reconnect 1 -reconnect_delay_max 5`를 넣어 끊긴 위치부터 이어 받는다. HTTP 오류에는 적용되지 않으므로 429를 반복해서 요청하지 않는다. HLS는 조각마다 따로 받으므로 이 옵션으로 보호되지 않는다(문서 04 §6.15).
 - **형식 선택자**: `bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`. YouTube는 AI로 해상도를 키운 형식의 ID 끝에 `-sr`을 붙인다. `yt-dlp` 2026.12.12는 이 형식을 뒤로 미루지 않으므로 직접 뺀다.
 - **미리보기 형식 선택자 (L 등급 구간 미리보기 전용)**: `b[ext=mp4][vcodec^=avc1][acodec!=none][height<=480]/bv*[protocol^=m3u8][height<=480]+ba[protocol^=m3u8]/b[height<=480]/bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`. 분리 DASH HTTPS의 구간 탐색 속도 제한(스파이크 ⑤ 1시간 영상 p50 39.1초)을 피해 단일 병합 H.264/AAC MP4를 우선하고 HLS·기본 선택자로 폴백해 p50 3.6초와 네이티브 재생을 확보한다. 최종 내보내기는 기존 형식 선택자와 D30을 그대로 쓴다.
 - **정렬**: `proto`는 해상도와 프레임레이트가 같을 때 HTTPS 형식을 HLS보다 먼저 고르게 한다(문서 04 D30). 형식 선택자로 HTTPS만 고르게 하면 큰 화질이 HLS로만 있을 때 화질이 떨어지므로 정렬로 처리한다.
 - **공통 다운로드 인자**: `-f "<형식 선택자>" -o "source.%(ext)s" --merge-output-format mp4/mkv --newline --progress --progress-template "download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s" --print "after_move:A2CF %(format_id)s %(ext)s"`
-  - `--print`는 조용한 모드를 함께 켜므로 `--progress`가 없으면 진행률이 나오지 않는다. 함께 쓰면 표준 출력에는 아래 두 형식의 줄만 나온다(문서 04 §6.3).
+  - `--print`는 조용한 모드를 함께 켜므로 `--progress`가 없으면 진행률이 나오지 않는다. 함께 쓰면 표준 출력에는 `A2CP`·`A2CF`와 구간 받기의 `A2CE` 줄만 나온다(문서 04 §6.3).
   - `A2CF` 줄에서 실제로 고른 형식 ID와 확장자를 읽어 실행 스냅샷에 남긴다. 이 줄이 없으면 받기가 끝나지 않은 것으로 본다.
   - `A2CP`의 숫자는 소수일 수 있다. HLS 형식은 전체 크기가 `NA`이고 추정 크기만 나온다. 영상과 오디오를 따로 받으면 두 번째 파일에서 처음부터 다시 센다.
-  - 구간 확보는 `yt-dlp`가 FFmpeg를 직접 실행하므로 `A2CP` 줄이 끝날 때 한 번만 나온다. 진행 상황은 임시 폴더의 파일 크기를 1초마다 읽어 받은 바이트로만 표시한다.
+  - 구간 확보는 `yt-dlp`가 FFmpeg를 직접 실행하므로 `A2CP` 줄이 끝날 때 한 번만 나온다. 진행 상황은 임시 폴더의 파일 크기를 1초마다 읽어 표시한다. 백분율은 `A2CE` 줄의 영상 전체 크기에 구간 길이의 비율을 곱해 추정하고, 추정치이므로 받기가 끝날 때까지 99%를 넘기지 않는다. 크기를 모르면 받은 바이트만 표시한다.
 - **정밀 컷·합본용 소스**는 S·L 등급 모두 정렬을 `-S "hdr:SDR,res[:<짧은 변>],fps,proto"`로 바꾼다.
+- **재인코딩하지 않는 1080p 이하 저장**은 정렬 끝에 `,vext,aext,vcodec:h264`를 붙인다(문서 02 §6.1). `proto` 뒤에 두어 HLS가 먼저 뽑히지 않게 한다.
 - **컨테이너**: `mp4/mkv`는 코덱이 MP4에 맞으면 MP4, 아니면 MKV를 고른다. 2026.12.12 소스 기준으로 VP9와 Opus는 MP4 호환 목록에 없으므로 **YouTube 최고 화질은 대부분 MKV가 된다.** TikTok과 X는 실측한 영상이 모두 MP4였다. 조회 결과의 예상 컨테이너를 내보내기 전에 보여 준다(문서 01 §4.3).
 - **조회 결과 재사용**: 10분 안의 조회 결과(문서 02 §3.6)가 있으면 원문 JSON을 Job 폴더에 파일로 쓰고, `-- <표준 URL>` 대신 `--load-info-json <파일>`을 넣어 조회를 생략한다.
   - `--use-extractors`는 그대로 넣는다. `yt-dlp`가 저장된 결과로 받지 못했을 때 스스로 다시 조회하는 경로가 있기 때문이다.
   - 파일에는 서명 URL이 들어 있다. 로그에 남기지 않고 Job 폴더와 함께 지운다.
+  - 자막도 같은 방법으로 받는다. 저장된 결과로 실패하면 `<url>`로 한 번 더 받는다. 요청 제한(`SOURCE_RATE_LIMITED`)이면 다시 받지 않는다.
   - 쿠키를 쓰는 소스는 재사용하지 않고 URL로 실행한다(재사용을 측정하지 않았다).
 - **받기 주소가 거부되면 한 번만 다시 조회한다.** 받는 도중 §3.4의 "받기 주소 거부"가 나오면 저장한 조회 결과를 버리고, 새로 조회해 한 번 더 받는다. 다시 실패하면 `EXTRACTOR_FAILED`다. YouTube에서 정상 영상도 가끔 거부된다(문서 04 §6.3).
+- **연결이 끊기면 한 번만 더 받는다.** 오류가 `NETWORK_UNAVAILABLE`이면 2초 뒤 한 번 더 받는다. 전체 받기는 같은 폴더에서 이어 받는다. 구간 받기가 정상 종료했어도 영상이 요청한 끝보다 1초 넘게 짧으면 한 번 더 받는다. 두 경우를 합쳐 한 번만이다. 그래도 짧은 미리보기는 실제로 받은 범위로만 표시하고 저장한다. 요청 제한과 봇 확인은 다시 시도하지 않는다.
 
 #### `ffprobe` (공통 `-v error -of json`)
 
@@ -174,25 +179,28 @@
 | 빠른 컷 | `-ss <in> -i <소스> -t <out - in> MAP -c copy -avoid_negative_ts make_zero [-movflags +faststart] <결과>` |
 | 정밀 컷 | `-ss <첫 프레임 시각> -i <소스> MAP -fps_mode passthrough -enc_time_base:v 1:120000 -vf "trim=end_frame=<N>,<VF>" -af <AF> <인코더 인자> -c:a aac -b:a 192k -movflags +faststart <결과>` |
 | 정밀 컷 (프레임 간격이 넓은 소스) | `-ss <앞 프레임 시각> -i <소스> MAP -enc_time_base:v 1:120000 -vf <VF-S> -af <AF-S> <인코더 인자> -c:a aac -b:a 192k -movflags +faststart <결과>` |
+| 소리(M4A·MP3) | `-ss <in> -i <소스> -map 0:a:0 -map_metadata -1 -map_chapters -1 -af <AF> -c:a <aac 또는 libmp3lame> -b:a 192k [-movflags +faststart] <결과>` |
+| GIF | `-ss <in> -t <out - in> -i <소스> -map 0:v:0 -map_metadata -1 -map_chapters -1 -vf <GIF> <결과.gif>` |
 | 합본 Stage B | `-ss <첫 프레임 시각> -i <소스> -filter_complex "[0:v:0]<FIT>,<POST>[v];[0:a:0]<AUD>[a]" -map [v] -map [a] -map_metadata -1 -map_chapters -1 <인코더 인자> -g <GOP> -video_track_timescale 120000 -c:a pcm_s16le clip_NNN.mov` |
 | 합본 Stage B (소리 없는 소스) | 위에 `-f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000`을 두 번째 입력으로 넣고 오디오 그래프를 `[1:a:0]atrim=end_sample=<S>[a]`로 바꿈 |
 | 합본 Stage C | `-f concat -safe 1 -i list.txt -map 0:v:0 -map 0:a:0 -map_metadata -1 -map_chapters -1 -c:v copy -video_track_timescale 120000 -c:a aac -b:a 192k -movflags +faststart <결과>` |
-| 디코딩 검사 | `-xerror -i <결과> -map 0:v:0 -map 0:a:0? -f null -` |
+| 디코딩 검사 | `-xerror -i <결과> -map 0:v:0 -map 0:a:0? -f null -`(소리 파일은 `-map 0:a:0`만) |
 | 미리보기 프록시 | `-i <소스> MAP -vf <COLOR 변환을 포함한 scale=W:H>,setsar=1,format=yuv420p -fps_mode passthrough -enc_time_base:v 1:120000 <프록시 인코더 인자> -g 30 -c:a aac -b:a 128k -ac 2 -movflags +faststart <프록시>` |
 | MKV → WebM 다시 담기 | `-i <소스.mkv> MAP -c copy <미리보기.webm>` |
 | MPEG-TS → MP4 다시 담기 (정밀 컷·합본 전, 문서 02 §6.1) | `-i <소스.ts> MAP -c copy -movflags +faststart <소스.mp4>` |
 
-- `VF` = `[<HDR 변환>,]<색 변환·짝수 맞춤>,format=yuv420p,<setparams>`. 색 변환·`setparams`·HDR 변환 문자열은 문서 02 §6.2가 정본이다.
+- `VF` = `[crop=<W>:<H>:<X>:<Y>,][<HDR 변환>,]<색 변환·짝수 맞춤>,format=yuv420p,<setparams>`. 색 변환·`setparams`·HDR 변환 문자열은 문서 02 §6.2가 정본이다.
 - `AF` = `aresample=async=1:first_pts=0,apad=whole_dur=<길이>,atrim=duration=<길이>,asetpts=PTS-STARTPTS`
 - `VF-S` = `setpts=PTS-STARTPTS,fps=<fps>,trim=start=<OFF>,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=5,trim=end_frame=<N>,` + `VF`, `AF-S` = `atrim=start=<OFF>,asetpts=PTS-STARTPTS,` + `AF`
+- `GIF` = `[<HDR 변환>,]fps=<F>:start_time=0,tpad=stop_mode=clone:stop=5,trim=end_frame=<N>,scale=<W:H와 색 변환>,setsar=1,<setparams>,format=bgra,split[all][some];[some]fps=3,palettegen[palette];[all][palette]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle`. 길이는 입력에서 제한한다. 결과에 `-t`를 넣으면 `palettegen`이 구간 뒤의 화면까지 읽어 느려지고 색이 나빠진다(문서 04 §6.15).
 - `list.txt`에는 클립마다 `file 'clip_NNN.mov'`와 `duration <초, 소수 6자리>` 두 줄을 쓴다.
 - `FIT`·`POST`·`AUD`와 프레임 간격이 넓은 소스의 Stage B 변형은 문서 02 §6.2를 따른다.
 - 소리가 없는 소스의 개별 내보내기에서는 `-af`와 `-c:a` 인자를 뺀다.
-- `-movflags +faststart`는 MP4에만 넣는다. 빠른 컷과 구간 없는 저장의 컨테이너는 소스와 같다.
+- `-movflags +faststart`는 MP4와 M4A에만 넣는다. 빠른 컷과 구간 없는 저장의 컨테이너는 소스와 같다.
 
 #### 그 밖의 규칙
 
-- **자막 언어**는 `probe_source`가 돌려준 실제 언어 태그 1개만 지정한다. 수동 자막 → 영상 원어의 자동 자막 순으로 고른다. 기계 번역 자막은 요청이 크게 늘고 오역이 섞이므로 받지 않는다. 요청 언어와 자막 언어가 다를 수 있다는 점은 §5.6에서 다룬다.
+- **자막 언어**는 `probe_source`가 돌려준 실제 언어 태그 1개만 지정한다. 수동 자막 → 영상 원어의 자동 자막 순으로 고른다. 기계 번역 자막은 요청이 크게 늘고 오역이 섞이므로 받지 않는다. YouTube의 조회 결과에는 자동 자막이 모든 언어의 번역본으로 들어 있으므로, `<언어>-orig` 항목이 함께 있는 원어만 언어 목록에 남긴다. 요청 언어와 자막 언어가 다를 수 있다는 점은 §5.6에서 다룬다.
 - 조회 결과(`-J`)는 잘리면 안 되는 데이터이므로 로그용 링 버퍼와 분리해 읽는다(문서 02 §2.4).
 - 조회 결과의 라이브 여부(`is_live`, `live_status`)가 진행 중 라이브면 `SOURCE_LIVE_UNSUPPORTED`로 거부한다.
 - 스토리보드는 조회 결과의 `format_note`가 `storyboard`인 형식에서 `rows`·`columns`·`width`·`height`와 `fragments[].url`·`duration`을 읽어 만든다. 이미지는 `yt-dlp`가 아니라 Rust가 문서 02 §5.3의 SSRF 방어를 거쳐 받는다. 창이 필요로 하는 시트만 받고 동시에 2개까지 요청한다.
@@ -213,13 +221,14 @@
 | 7 | `No supported JavaScript runtime` | `JS_RUNTIME_MISSING` | 없음(Tool Doctor 안내) |
 | 8 | `Unsupported URL`, `No suitable extractor` | `URL_UNSUPPORTED` | 없음 |
 | 9 | `no longer available`, `has been removed`, `Video unavailable` | `SOURCE_UNAVAILABLE` | 없음 |
-| 10 | `getaddrinfo`, `timed out`, `Connection refused`, `Connection reset`, `Network is unreachable` | `NETWORK_UNAVAILABLE` | 있음 |
+| 10 | `getaddrinfo`, `timed out`, `Connection refused`, `Connection reset`, `Network is unreachable`, 연결이 끊긴 `ffmpeg exited with code <n>`(아래) | `NETWORK_UNAVAILABLE` | 있음(자동 1회, §3.3) |
 | 11 | `No space left` | `DISK_SPACE_LOW` | 있음 |
 | — | 그 밖 전부 | `EXTRACTOR_FAILED` | 있음 + 도구 업데이트 안내 |
 
 - **받기 주소 거부**: 다운로드·구간 확보에서 마지막 줄에 `HTTP Error 403`이나 `HTTP Error 404`가 있거나, 구간 확보가 `ffmpeg exited with code <n>`으로 끝난 경우다. 표보다 먼저 확인하고 §3.3의 규칙대로 한 번만 다시 시도한다.
   - Windows에서 `<n>`은 FFmpeg의 HTTP 오류 번호다. `3436169992`는 403, `3419392776`은 404다(실측). `3335375624`는 429(계산값)이고 다시 시도하지 않고 `SOURCE_RATE_LIMITED`로 처리한다. 그 밖의 값은 재시도하지 않고 표를 따른다.
   - macOS는 종료 코드가 8비트라서 위 세 값이 모두 `8`이 될 것으로 예상한다(계산값, 미확인). 실기기에서 확인할 때까지 `8`은 403과 같게 다룬다.
+- **끊긴 연결의 FFmpeg 종료 코드**: Windows `4294967291`(입출력 오류), `4294967158`(시간 초과), `3753488571`(응답이 중간에 끝남)은 실측, `4294957242`(재설정)와 `4294957243`(중단)은 계산값이다. macOS는 차례로 `251`, `196`, `187`, `202`, `203`과 연결 거부 `195`다(모두 계산값, 미확인).
 - 추출기의 언어 인자(`youtube:lang` 등)는 넣지 않는다. 플랫폼 오류 문구가 번역되어 위 표와 맞지 않게 된다.
 - `Private video`, `Video unavailable`, `has been removed`는 `yt-dlp`가 아니라 플랫폼이 돌려주는 문구다. 언어나 문구가 달라질 수 있어 Slice 1 실측에서 다시 확인한다.
 - 앱이 스스로 끊은 경우는 표를 쓰지 않는다: 제한 시간 초과 `REQUEST_TIMED_OUT`, 사용자 취소 `REQUEST_CANCELLED`·`JOB_CANCELLED`, 정체 `JOB_STALLED`.
@@ -495,7 +504,7 @@ c1 | duration_ms=754000 | title=… | lang=en
 | --- | --- | --- |
 | S1 | 외부 프로세스는 절대 경로 + 인자 배열로만 실행한다 | 저장소 정적 검사(`cmd /c`, `sh -c`, 셸 실행 API 금지), 인자 생성기 스냅샷 테스트 |
 | S2 | AI 출력은 스키마·화이트리스트 검증을 통과한 숫자·ID만 실행에 쓰인다 | 인젝션 픽스처 회귀 |
-| S3 | WebView에는 `fs`·`shell`·`http` 권한이 없고 네트워크에 직접 접근하지 않는다(공식 임베드 플레이어를 채택하면 IPC 권한 없는 별도 창만 예외로 추가). Rust의 썸네일 원격 수신은 SSRF 차단을 거치고 미디어 URI 스킴은 CSPRNG 토큰·`Host` 일치·존재 시 `Origin` 앱 출처 일치·`Cache-Control: no-store`·상한 206 청크로 격리한다 | Capability 파일 검사, CSP 검사, SSRF·토큰·`Host`/선택적 `Origin`·`no-store` 헤더 단위 테스트 |
+| S3 | WebView에는 `fs`·`shell`·`http` 권한이 없고 네트워크에 직접 접근하지 않는다(공식 임베드 플레이어를 채택하면 IPC 권한 없는 별도 창만 예외로 추가). Rust의 썸네일·긴 영상 원격 수신은 SSRF 차단을 거치고(영상은 `*.googlevideo.com`만, 문서 02 §5.3) 미디어 URI 스킴은 CSPRNG 토큰·`Host` 일치·존재 시 `Origin` 앱 출처 일치·`Cache-Control: no-store`·상한 206 청크로 격리한다 | Capability 파일 검사, CSP 검사, SSRF·토큰·`Host`/선택적 `Origin`·`no-store` 헤더 단위 테스트 |
 | S4 | Windows 래퍼 스크립트는 실행하지 않으며, 모든 도구 설치·업데이트·채널 전환·롤백은 1회용 해시 결속 `plan_id`와 Rust 네이티브 확인 대화상자 최종 승인을 거친다(JS 자가 승인 불가) | Tool Doctor 단위 테스트 |
 | S5 | `yt-dlp`는 사용자 설정·플러그인·브라우저 쿠키를 불러오지 않고, 요청한 플랫폼의 추출기만 쓴다(게시물 내용이 다른 사이트 접속을 일으킬 수 없다) | 고정 옵션 스냅샷 테스트 |
 | S6 | 쿠키는 옵트인 파일에서 Windows 핸들 고정 리파스·클라우드 속성 검사 및 macOS 조상 디렉터리 단계별 `openat(O_NOFOLLOW)` 검증을 거친 핸들로 직접 읽어 도메인 필터 사본으로만 쓰고 Job 종료 시 지운다. 원본 경로는 `yt-dlp`에 넘기지 않으며 쿠키 값은 어떤 자식 프로세스의 명령 인자에도 나타나지 않는다 | 원본 해시 불변 + Windows 리파스·클라우드 속성·macOS 조상 심볼릭 링크 거부 + 사본 삭제 확인 테스트, 자식 프로세스 명령줄 기록 검사 |

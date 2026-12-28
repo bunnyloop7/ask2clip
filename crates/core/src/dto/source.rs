@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::AppError;
+use crate::edl::Aspect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +26,13 @@ pub enum Cut {
 pub enum Quality {
     Original,
     MaxShortEdge(#[ts(type = "2160 | 1440 | 1080 | 720 | 480")] ShortEdge),
+}
+
+impl Quality {
+    /// For streams that are copied. Above 1080p, MP4 would cost picture quality.
+    pub fn prefers_mp4(self) -> bool {
+        matches!(self, Self::MaxShortEdge(edge) if edge <= ShortEdge::P1080)
+    }
 }
 
 /// The largest size of an exported file.
@@ -53,6 +61,43 @@ impl TargetSize {
     /// limit.
     pub fn max_length_ms(self) -> u64 {
         self.megabytes() * 36_000
+    }
+}
+
+/// The part of the picture that a quick export keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct Crop {
+    pub aspect: Aspect,
+    /// From 0 (left or top) to 1000 (right or bottom).
+    pub position: u16,
+}
+
+/// What a quick export writes. Everything but `Video` needs a range.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    #[default]
+    Video,
+    M4a,
+    Mp3,
+    Gif,
+}
+
+impl ExportFormat {
+    /// The container of a video may still change to that of the source.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Video => "mp4",
+            Self::M4a => "m4a",
+            Self::Mp3 => "mp3",
+            Self::Gif => "gif",
+        }
+    }
+
+    /// `GIF_MAX_MS` in `packages/core` has the same limit.
+    pub fn max_length_ms(self) -> Option<u64> {
+        (self == Self::Gif).then_some(15_000)
     }
 }
 
@@ -192,6 +237,19 @@ pub enum CandidateDetail {
 pub struct Cue {
     pub start_ms: u64,
     pub end_ms: u64,
+    pub text: String,
+    /// Only automatic captions say when each word starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub words: Option<Vec<CueWord>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+pub struct CueWord {
+    pub start_ms: u64,
+    /// The start of the next word, but at most 1.2 seconds after this one.
+    pub end_ms: u64,
+    /// With the space in front of it. All words together are the text of the cue.
     pub text: String,
 }
 

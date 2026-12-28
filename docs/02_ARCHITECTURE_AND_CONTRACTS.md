@@ -35,7 +35,7 @@ ask2clip/
 │   │   ├── jobs/                  # Job 상태 머신, 임시 폴더, 롤백, 정리기
 │   │   ├── process/               # 자식 프로세스 트리 소유 (Job Object / PGID)
 │   │   ├── preview/               # 미리보기 등급 결정, 프록시 계획, 토큰·Range 계산
-│   │   ├── net/                   # 썸네일 수신(SSRF 방어), AI HTTP 전송
+│   │   ├── net/                   # 썸네일 수신(SSRF 방어), 긴 영상 바로 재생, AI HTTP 전송
 │   │   ├── doctor/                # Tool Doctor
 │   │   ├── ai/                    # Mode 1·2 어댑터, 요청 조립, DLP, 출력 검증
 │   │   ├── vault/                 # OS 키체인, 쿠키 파일 격리
@@ -142,7 +142,7 @@ EDITING → EXPORTING(job_id) → DONE
 오류 분기: SOURCE_ERROR, AI_REJECTED, JOB_FAILED, JOB_CANCELLED
 ```
 
-- `EXPORTING` 중 팝업을 닫아도 Job은 계속된다. 창이 숨어 있을 때 끝나면 OS 알림으로 알리고, 다시 열면 `job_list`로 마지막 상태를 복원한다. 새 URL로 다음 작업을 바로 시작할 수 있으며 이전 Job은 진행 표시줄로 남는다.
+- `EXPORTING` 중 팝업을 닫아도 Job은 계속된다. 창이 숨어 있을 때 끝나면 OS 알림으로 알리고, 다시 열면 `job_list`로 마지막 상태를 복원한다. 새 URL로 다음 작업을 바로 시작할 수 있으며 이전 Job은 목록에 남는다. 목록은 이번 실행의 저장 작업을 최신순으로 보여 주며, 진행 중인 것과 끝난 것 3개를 펼치고 더 오래된 것은 접는다. 취소·복사·폴더 열기는 작업마다 한다.
 - 팝업은 포커스를 잃어도 닫히지 않는다(닫힘 조건은 문서 01 §4.1).
 - 세션마다 `session_id`와 세대 번호를 둔다. URL이 바뀌거나 다시 조회하면 세대가 올라가고, 늦게 도착한 이전 세대의 조회·AI 응답은 버린다.
 - `Esc`로 닫을 때 남기는 5분 초안은 Rust 메모리 세션에만 두고 디스크에 쓰지 않으며, 쿠키·비밀값은 담지 않는다. 앱 종료 시 즉시 폐기한다.
@@ -218,7 +218,8 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
 | --- | --- | --- |
 | `yt-dlp` 내장 다운로더 | `--progress-template`이 만든 `A2CP `로 시작하는 줄(문서 03 §3.3). `NA`는 값 없음이고, 모든 숫자는 소수일 수 있다 | 받은 바이트 ÷ 전체(또는 추정) 바이트. 영상·오디오를 따로 받으면 두 번째 파일에서 0%로 되돌아가지 않게 예상 크기로 합산한다 |
 | FFmpeg 재인코딩 | `-progress pipe:1`의 `key=value` 묶음(`progress=continue` 또는 `end`로 끝남) | `out_time_us` ÷ 계획 길이 |
-| FFmpeg 스트림 복사, 구간 다운로드 | 위와 같음 | `out_time_us`가 0으로 남을 수 있어(문서 04 §6 실측) 백분율을 만들지 않는다. `total_size` 변화나 Job 폴더 안 파일 크기 합의 변화(1초마다 확인)로 정체만 판정한다. `-progress` 줄은 멈춘 동안에도 계속 나오므로 줄이 왔다는 것만으로는 진행으로 보지 않는다. 구간 다운로드의 `A2CP` 줄은 끝날 때 한 번만 나온다 |
+| FFmpeg 스트림 복사 | 위와 같음 | `out_time_us`가 0으로 남을 수 있어(문서 04 §6 실측) 백분율을 만들지 않는다. `total_size` 변화나 Job 폴더 안 파일 크기 합의 변화(1초마다 확인)로 정체만 판정한다. `-progress` 줄은 멈춘 동안에도 계속 나오므로 줄이 왔다는 것만으로는 진행으로 보지 않는다 |
+| 구간 다운로드 | 시작할 때 `A2CE ` 줄(영상 전체의 크기와 길이), 끝날 때 `A2CP ` 줄 하나 | Job 폴더 안 파일 크기 합(1초마다) ÷ (전체 크기 × 구간 길이 ÷ 전체 길이). 추정치라서 끝나기 전에는 99%까지만 표시한다. 크기를 모르면 받은 바이트만 보낸다 |
 
 ### 2.5 AI 요청 상태
 
@@ -405,6 +406,9 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 - `source_key`는 `"<platform>:<media_id>"` 문자열이다. 창과 Rust가 같은 소스를 가리키는 유일한 이름이며, 창을 다시 열어도 바뀌지 않는다.
 - Rust는 조회 결과를 메모리 레지스트리에 10분(초기값) 보관한다. 형식 목록과 원격 URL은 창에 주지 않는다. 10분 안의 다운로드는 이 결과를 다시 쓴다(문서 03 §3.3).
 - 10분이 지난 소스에 대한 명령은 **보드에 있거나 이번 실행에서 조회한 적이 있으면** Rust가 저장된 표준 URL로 한 번 다시 조회한 뒤 이어서 처리한다. 둘 다 아니면 `SOURCE_NOT_PROBED`(재시도 가능)로 거부하고 창이 `probe_source`를 다시 부른다.
+  - 만료되는 것은 받을 주소뿐이다. 제목·길이·챕터·자막 언어만 쓰는 명령(보드에 넣기, AI 요청, 자막 검색)은 다시 조회하지 않는다.
+  - 미리보기와 내보내기는 캐시에 없어 **실제로 받아야 할 때만** 다시 조회한다. 같은 영상의 재조회는 한 번에 하나만 돌고, 기다리던 쪽은 그 결과를 쓴다. 재조회에 실패하면 받기 명령이 표준 URL로 직접 조회하고, 요청 제한(429)이면 거기서 멈춘다.
+- 같은 영상을 10분 안에 `probe_source`로 다시 열면 보관한 결과를 바로 돌려준다. 시작 시각(`start_hint_ms`)만 새 주소의 값을 쓴다. 단축 주소는 어느 영상인지 알 수 없으므로 항상 조회한다.
 - 다시 조회한 길이가 보드의 `duration_ms`와 1초 넘게 다르면 소스가 바뀐 것으로 본다. 해당 클립에 경고를 표시하고, 구간이 새 길이를 벗어나면 내보내기를 거부한다.
 
 ---
@@ -426,9 +430,9 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `codec_probe_report` | 공통 | `{ webview_version, supported[] }` | §5.2 프로브 결과 전달 |
 | `probe_source` | 공통 | `{ request_id, url }` 또는 `{ request_id, source_key }` → `SourceInfo` | 라이브·DRM이면 오류. 제한 시간 30초(초기값). `source_key`는 검색 후보를 자세히 조회할 때 쓴다 |
 | `fetch_storyboard` | 공통 | `{ source_key }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색용(가용 시). 이미지 6장 안에서 영상 전체를 덮는 가장 큰 크기를 고른다 |
-| `prepare_preview` | 공통 | `{ source_key, window? }` → `job_id` | 완료 시 `preview://ready` |
+| `prepare_preview` | 공통 | `{ source_key, window?, force_proxy?, stream? }` → `job_id` | 완료 시 `preview://ready`. `stream`이 `true`면 L 등급을 받지 않고 바로 재생할 수 있는지 먼저 본다(§5.1) |
 | `quick_draft_save` / `quick_draft_get` | quick | `{ source_key, draft }` / `{ source_key }` → `{ draft? }` | 5분 메모리 초안 보관·복원(디스크 미저장, 비밀값 금지) |
-| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size? }` → `job_id` | 연타 중복 제출 방지. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2) |
+| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size?, crop?, format? }` → `job_id` | 연타 중복 제출 방지. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2). `crop`(`{ aspect, position }`)도 구간이 있는 정밀 컷에만 쓴다 |
 | `edl_get_board` | 공통 | → `{ rev, edl }` | 정본 손상 시 `EDL_CORRUPTED` |
 | `edl_recover_board` | workbench | `{ action: restore_backup \| start_fresh }` → `{ rev, edl }` | 손상본을 `.corrupt.<ts>`로 격리 보존 후 복구·초기화 |
 | `edl_apply_ops` | 공통 | `{ base_rev, ops[] }` → `{ rev, affected_clip_ids?, affected_source_ids? }` | 충돌 시 `EDL_REVISION_CONFLICT` |
@@ -475,7 +479,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `job://state` | `JobSummary` (항목별 상태·`qc`는 `items[]`에 있다. 단일 Job은 항목이 1개) |
 | `job://progress` | `{ job_id, item_index, stage, pct?, bytes?, eta_s? }` (초당 최대 10회) |
 | `edl://changed` | `{ rev }` |
-| `preview://ready` | `{ source_key, media_token, path: native \| proxy, window?, media_origin_ms }`. `media_origin_ms`는 미디어 0초에 해당하는 원본 시각이며, UI는 이 값으로만 원본 시각을 계산한다 |
+| `preview://ready` | `{ source_key, media_token, path: native \| proxy \| stream, window?, media_origin_ms }`. `media_origin_ms`는 미디어 0초에 해당하는 원본 시각이며, UI는 이 값으로만 원본 시각을 계산한다 |
 | `ai://state` | `{ request_id, state, dropped_count?, outcome_uncertain? }` |
 | `doctor://changed` | 도구 상태 변경 |
 | `shortcut://failed` | 등록 실패 사유 |
@@ -485,13 +489,14 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 ### 4.3 오류 계약
 
 - 모든 명령은 `AppError { code, retryable, detail_redacted }`로 실패한다. `detail_redacted`에서는 홈 경로·쿠키 경로·키를 지우고 URL은 호스트까지만 남긴다.
-- 대표 `ErrorCode`: `TOOL_NOT_FOUND`, `TOOL_UNSUPPORTED_VERSION`, `TOOL_REJECTED_SHIM`, `JS_RUNTIME_MISSING`, `DOCTOR_PLAN_EXPIRED`, `DOCTOR_BUSY`, `DOCTOR_COMMAND_FAILED`, `URL_UNSUPPORTED`, `URL_NOT_DETECTED`, `SOURCE_NOT_PROBED`, `SOURCE_UNAVAILABLE`, `SOURCE_FORMAT_UNAVAILABLE`, `SOURCE_RATE_LIMITED`, `SOURCE_BOT_CHECK`, `SOURCE_LOGIN_REQUIRED`, `SOURCE_LIVE_UNSUPPORTED`, `SOURCE_DRM_PROTECTED`, `SOURCE_GEO_BLOCKED`, `EXTRACTOR_FAILED`, `NETWORK_UNAVAILABLE`, `REQUEST_TIMED_OUT`, `REQUEST_CANCELLED`, `TOOL_OUTPUT_INVALID`, `TRANSCRIPT_UNAVAILABLE`, `RANGE_INVALID`, `DISK_SPACE_LOW`, `ENCODER_UNAVAILABLE`, `HDR_CONVERSION_UNAVAILABLE`, `PREVIEW_CODEC_UNSUPPORTED`, `JOB_CANCELLED`, `JOB_STALLED`, `INPUT_CHANGED_DURING_JOB`, `IDEMPOTENCY_KEY_CONFLICT`, `PROCESS_KILL_FAILED`, `ROLLBACK_INCOMPLETE`, `OUTPUT_VERIFY_FAILED`, `OUTPUT_WRITE_FAILED`, `EDL_INVALID`, `EDL_CORRUPTED`, `EDL_VERSION_UNSUPPORTED`, `EDL_REVISION_CONFLICT`, `AI_GATE_LOCKED`, `AI_CONSENT_REQUIRED`, `AI_DLP_BLOCKED`, `AI_PREVIEW_EXPIRED`, `AI_SCHEMA_REJECTED`, `AI_TRUNCATED`, `AI_PROPOSAL_STALE`, `AI_CONTEXT_TOO_SMALL`, `AI_PROVIDER_ERROR`, `KEYCHAIN_UNAVAILABLE`, `COOKIE_FILE_INVALID`, `SETTINGS_UNREADABLE`, `ONBOARDING_REQUIRED`, `SHORTCUT_REGISTRATION_FAILED`, `WINDOW_NOT_ALLOWED`, `INTERNAL_STATE_ERROR`.
+- 대표 `ErrorCode`: `TOOL_NOT_FOUND`, `TOOL_UNSUPPORTED_VERSION`, `TOOL_REJECTED_SHIM`, `JS_RUNTIME_MISSING`, `DOCTOR_PLAN_EXPIRED`, `DOCTOR_BUSY`, `DOCTOR_COMMAND_FAILED`, `URL_UNSUPPORTED`, `URL_NOT_DETECTED`, `SOURCE_NOT_PROBED`, `SOURCE_UNAVAILABLE`, `SOURCE_FORMAT_UNAVAILABLE`, `SOURCE_RATE_LIMITED`, `SOURCE_BOT_CHECK`, `SOURCE_LOGIN_REQUIRED`, `SOURCE_LIVE_UNSUPPORTED`, `SOURCE_DRM_PROTECTED`, `SOURCE_GEO_BLOCKED`, `EXTRACTOR_FAILED`, `NETWORK_UNAVAILABLE`, `REQUEST_TIMED_OUT`, `REQUEST_CANCELLED`, `TOOL_OUTPUT_INVALID`, `TRANSCRIPT_UNAVAILABLE`, `AUDIO_UNAVAILABLE`, `RANGE_INVALID`, `DISK_SPACE_LOW`, `ENCODER_UNAVAILABLE`, `HDR_CONVERSION_UNAVAILABLE`, `PREVIEW_CODEC_UNSUPPORTED`, `JOB_CANCELLED`, `JOB_STALLED`, `INPUT_CHANGED_DURING_JOB`, `IDEMPOTENCY_KEY_CONFLICT`, `PROCESS_KILL_FAILED`, `ROLLBACK_INCOMPLETE`, `OUTPUT_VERIFY_FAILED`, `OUTPUT_WRITE_FAILED`, `EDL_INVALID`, `EDL_CORRUPTED`, `EDL_VERSION_UNSUPPORTED`, `EDL_REVISION_CONFLICT`, `AI_GATE_LOCKED`, `AI_CONSENT_REQUIRED`, `AI_DLP_BLOCKED`, `AI_PREVIEW_EXPIRED`, `AI_SCHEMA_REJECTED`, `AI_TRUNCATED`, `AI_PROPOSAL_STALE`, `AI_CONTEXT_TOO_SMALL`, `AI_PROVIDER_ERROR`, `KEYCHAIN_UNAVAILABLE`, `COOKIE_FILE_INVALID`, `SETTINGS_UNREADABLE`, `ONBOARDING_REQUIRED`, `SHORTCUT_REGISTRATION_FAILED`, `WINDOW_NOT_ALLOWED`, `INTERNAL_STATE_ERROR`.
 - `yt-dlp`·FFmpeg의 원문 오류는 Rust가 위 코드로 분류한다(분류표는 문서 03 §3.4). 분류하지 못한 `yt-dlp` 오류는 `EXTRACTOR_FAILED` + 마스킹된 요약으로 보이고, 도구 업데이트를 다음 행동으로 안내한다. 영상이 없다는 근거가 없으면 `SOURCE_UNAVAILABLE`로 표시하지 않는다.
 - 요청 제한(`SOURCE_RATE_LIMITED`)과 봇 확인(`SOURCE_BOT_CHECK`)은 자동으로 재시도하지 않는다. 우회 수단을 제공하지 않고 잠시 뒤 다시 시도하도록 안내한다.
 - 이름만으로 발생 조건을 알기 어려운 코드는 다음과 같다.
   - `ONBOARDING_REQUIRED`: 책임 있는 사용 확인 전에 조회·검색·내보내기 명령을 불렀다.
   - `URL_NOT_DETECTED`: 명령의 실패가 아니라 `detect_source_url`이 `via: none`을 돌려줬을 때 팝업이 쓰는 안내 문구의 키다.
   - `TRANSCRIPT_UNAVAILABLE`: 고른 언어의 자막이 없거나 로그인이 필요한 소스다. 해당 항목만 실패한다.
+  - `AUDIO_UNAVAILABLE`: 소리만 저장하려는 영상에 오디오 스트림이 없다.
   - `PREVIEW_CODEC_UNSUPPORTED`: 그대로 재생, 다시 담기, 프록시가 모두 실패했다. 미리보기만 막고 시각 입력과 내보내기는 계속 쓸 수 있다.
   - `SHORTCUT_REGISTRATION_FAILED`: 전역 단축키를 OS가 거부했다(다른 앱이 사용 중이거나 허용되지 않는 조합).
 
@@ -513,6 +518,7 @@ interface AppStatus {
 }
 type FeatureId = "probe" | "youtube_full" | "cut_fast" | "cut_precise" | "composite" | "hdr_to_sdr" | "ai";
 type Quality = "original" | { max_short_edge: 2160 | 1440 | 1080 | 720 | 480 };
+type ExportFormat = "video" | "m4a" | "mp3" | "gif"; // EDL에는 넣지 않는다
 type TargetSize = "mb10" | "mb25" | "mb50"; // 1 MB = 1,000,000바이트. EDL에는 넣지 않는다
 
 interface SourceInfo {
@@ -533,7 +539,10 @@ interface Candidate {
   source_key: string; title: string; channel: string | null; duration_ms: number | null;
   thumb_token: string | null; detail: "none" | "ready" | "failed"; error?: AppError;
 }
-interface Cue { start_ms: number; end_ms: number; text: string }
+interface Cue {
+  start_ms: number; end_ms: number; text: string;
+  words?: { start_ms: number; end_ms: number; text: string }[]; // 단어 시각이 있는 자동 자막만
+}
 interface Hit {
   kind: "transcript" | "chapter"; start_ms: number; end_ms: number;
   text: string; score: number; matched_terms: string[];
@@ -601,6 +610,8 @@ interface AiResult {
 - 예상 크기는 조회 결과에서 실제로 고를 형식의 `filesize`(없으면 `filesize_approx`) 합이다. 알 수 없으면 길이로만 등급을 정하고, 받은 바이트가 S 상한을 넘으면 중단하고 L로 바꾼다.
 - **쿠키를 쓰는 소스는 길이와 관계없이 전체를 받는다.** `yt-dlp`가 구간 다운로드를 FFmpeg에 맡길 때 쿠키 값을 명령 인자로 넘기기 때문이다(문서 03 §6). 시작 전에 예상 크기를 보여 주고 확인받으며, 받은 파일은 7일 캐시에 남기지 않는다.
 - 구간 프록시는 `(platform, media_id, 형식 키, 창 범위)`로 캐시하고(형식 키의 정의는 문서 03 §7), 겹치는 창은 다시 받지 않는다. 실제 시작 시각은 요청한 값이 아니라 파일에서 읽어 `media_origin_ms`로 전달한다. `-copyts`로 받은 구간은 파일의 시작 시각이 0이 아니어서 WebView2가 탐색 위치를 잘못 계산하므로, 재생용 파일은 0초에서 시작하도록 다시 담는다(문서 04 §6.13).
+- **바로 재생**(`path: stream`): L 등급이고 YouTube이며 로그인이 필요 없으면, 조회 결과에 있는 H.264/AAC 단일 MP4(형식 18, 360p)의 주소를 Rust가 직접 읽어 전체 길이를 바로 재생한다. WebView는 지금처럼 `a2cmedia` 토큰만 알고, Rust가 `<video>`가 달라는 범위만 512 KiB씩 받는다. 파일 앞의 색인(`moov`, 최대 32 MiB)은 열 때 한 번에 받아 메모리에 두며, 창마다 최근 2개만 남긴다. 주소가 없거나 5초 안에 답이 없거나 재생 중 오류가 나면 아래의 구간 프록시로 돌아가고, 그 영상은 다시 불러올 때까지 바로 재생을 시도하지 않는다. 파형을 그릴 파일이 없으므로 재생 위치가 0.6초 동안 멈춰 있으면 그 위치의 구간 프록시를 뒤에서 받아 파형만 쓴다.
+- **이어 재생**: 구간 프록시로 L 등급을 재생하는 동안 창 끝까지 20초(배속을 곱한 값) 안으로 들어오면 창이 다음 60초 창을 미리 `prepare_preview`로 준비하고, 끝에 닿으면 이어서 재생한다. 구간 반복이 창을 넘으면 되돌아갈 창을 같은 방식으로 준비한다. 준비 요청은 한 번에 하나만 두고, 다른 위치로 옮기면 취소한다. 실패한 창은 미리 준비하기를 반복하지 않고, 재생이 끝에 닿았을 때 한 번 더 요청해 오류를 보여 준다. 멈춘 영상은 다음 창을 받지 않으며, 창을 닫으면(숨기면) 재생을 멈춘다.
 - L 등급의 "원본 전체 타임라인 열기"는 전체 파일 재생이 아니라 **전체 길이 타임라인 + 위치별 프록시 재생**이다. 공식 임베드 플레이어 사용 여부는 Slice 0 실측 후 결정한다(문서 04 OQ-3).
 
 ### 5.2 코덱 프로브와 프록시
@@ -620,6 +631,7 @@ interface AiResult {
 - Rust가 비동기 커스텀 URI 스킴(예: `a2cmedia`)을 등록해 캐시 파일을 제공한다. Windows에서는 `http://a2cmedia.localhost/…`, macOS에서는 `a2cmedia://localhost/…` 형태다.
 - URL에는 파일 경로 대신 세션 범위의 **128비트 이상 암호학적 난수(CSPRNG) 불투명 토큰**만 담고, 토큰 조회는 상수 시간 비교를 쓴다. 토큰은 창 세션이 끝나면 무효화한다.
 - 스킴 핸들러는 `GET`·`HEAD` 읽기 전용만 허용하고, 1차 방어로 세션별 128비트 CSPRNG 불투명 토큰(상수 시간 비교)과 기대 `Host`(`a2cmedia.localhost` / `localhost`) 일치를 필수로 검증한다. `<video>`·`<img>`의 기본 `no-cors` GET 요청은 `Origin` 헤더를 생략할 수 있으므로 `Origin`은 **헤더가 존재할 때 앱 WebView 출처와 반드시 일치**하도록 검사하고 외부 출처는 거부한다(CORS 와일드카드 `*` 금지, `crossorigin` 사용 시 앱 출처만 제한 응답). HTTP `Range` 요청(206 응답)의 경계를 엄격 검증(범위 이탈 시 416)하고, 단일 206 응답 크기를 상한(초기값 4 MiB, macOS WKWebView 실재생 동작은 Slice 0 스파이크 ④에서 실측)으로 잘라 대용량 영상이 Rust 메모리에 통째 적재되는 것을 막는다. 허용 `Content-Type`(`video/mp4`, `video/webm`, `image/jpeg`, `image/png`, `image/webp`), `X-Content-Type-Options: nosniff`, 그리고 **`Cache-Control: no-store`**를 고정해 쿠키로 받은 세션 미디어·썸네일이 WebView HTTP 디스크 캐시에 잔존하지 않게 한다.
+- **바로 재생의 원격 수신**: 아래 SSRF 방어에 더해 `https`, 기본 포트, `*.googlevideo.com`만 허용하고 리다이렉트(최대 3회)마다 다시 검사한다. 쿠키와 계정 정보는 보내지 않고 로그인이 필요한 소스에는 쓰지 않는다. 답은 `206`과 요청한 것과 같은 `Content-Range`, 정확한 길이, 첫 부분의 `ftyp`를 확인한 뒤에만 전달한다. 서명된 주소는 로그·이벤트·디스크에 남기지 않는다.
 - **썸네일·스토리보드 원격 수신 SSRF 방어**: `yt-dlp -J`가 돌려준 이미지 URL은 비신뢰 메타데이터로 다룬다. Rust가 받을 때는 다음을 모두 강제한다.
   - `https`만 허용하고, **시스템·환경변수 프록시를 거치지 않는다**(프록시 경유 시 IP 차단이 우회됨; 프록시 환경에서 썸네일 수신이 실패해도 기본 자리표시자로 대체하며 내보내기는 막지 않는다).
   - **DNS 재바인딩 차단**: 커스텀 리졸버로 DNS를 해석한 뒤 차단 대역이 아닌 IP를 검증하고, HTTP 클라이언트가 **그 검증된 IP로만 직접 연결**하도록 고정한다(TLS SNI·`Host` 헤더는 원래 호스트 유지). 리다이렉트(최대 3회) hop마다 동일 검증을 반복한다.
@@ -640,8 +652,9 @@ interface AiResult {
 | L 등급, 빠른 컷 | 구간 확보(**앞 10초** 여유, 초기값) → S 등급과 같은 스트림 복사 |
 | L 등급, 정밀 컷 | 구간 확보(앞뒤 2초 여유, 초기값) → S 등급과 같은 재인코딩 |
 | 원본 화질 | 형식 선택자 `bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`, 정렬 `-S "res,fps,proto"`, `--merge-output-format mp4/mkv` |
-| 화질 상한 | 위에서 정렬만 `-S "res:<짧은 변>,fps,proto"`로 바꾼다. `res`는 짧은 변 기준이고, 상한 이하가 없으면 가장 작은 화질을 고른다 |
+| 화질 상한 | 위에서 정렬만 `-S "res:<짧은 변>,fps,proto"`로 바꾼다. `res`는 짧은 변 기준이고, 상한 이하가 없으면 가장 작은 화질을 고른다. **재인코딩하지 않고 1080p 이하로 저장할 때**는 끝에 `,vext,aext,vcodec:h264`를 붙여, 해상도와 프레임 속도가 같은 형식 중 MP4에 담기는 것과 H.264를 먼저 고른다(D29) |
 
+- **소리와 GIF**(`quick_export`의 `format`이 `m4a`·`mp3`·`gif`): `cut`·`quality`·`target_size`는 쓰지 않는다. 구간이 없거나 GIF가 15초를 넘으면 `RANGE_INVALID`다. 화면이 필요 없거나 작아지므로 짧은 변 480 이하의 정밀 컷용 소스를 받고, S 등급은 미리보기용으로 받은 원본을 쓴다(HDR일 수 있는 영상의 GIF는 제외). 소리는 정밀 컷과 같은 필터로 구간 길이에 정확히 맞춘다. GIF는 긴 변·초당 장수를 `480·15 → 400·12 → 320·10 → 240·10` 순으로 줄이며 10,000,000바이트 이하가 되면 멈추고, 파일 크기로 보아 역시 넘을 단계는 건너뛴다.
 - 실제 인자 전체는 문서 03 §3.3의 템플릿이 정본이다. 이 절은 그렇게 하는 이유와 계산 규칙을 정한다.
 - **스트림 선택과 메타데이터 제거**: 모든 출력은 첫 영상·첫 오디오만 담고(`-map 0:v:0 -map 0:a:0? -sn -dn`) 원본의 제목·챕터·태그를 지운다(`-map_metadata -1 -map_chapters -1`). 지우지 않으면 원본 제목과 잘라 낸 부분의 챕터가 결과 파일에 남는다(문서 04 §6 실측). 회전 정보는 스트림 쪽에 있어 유지된다.
 - **화질을 바꾸면 다시 받는다.** S 등급에서 캐시된 소스가 고른 상한보다 크면 재인코딩으로 줄이지 않고 그 화질의 형식을 새로 받는다. "재인코딩 없음"을 지키기 위해서다.
@@ -662,6 +675,7 @@ interface AiResult {
   - 출력 길이는 `(out_ms 이상인 첫 프레임 시각, 없으면 마지막 프레임 시각 + 그 프레임 길이) - 첫 프레임 시각`이다.
   - **`-fps_mode passthrough -enc_time_base:v 1:120000`을 함께 쓴다.** 빼면 인코더가 추정한 프레임레이트 격자로 시각을 반올림해 가변 프레임레이트 영상에서 프레임 시각이 최대 16ms 틀어진다(문서 04 §6 실측).
   - **프레임 간격이 넓은 소스**(정지 화면 녹화 등): `in_ms`부터 다음 프레임까지 100ms(초기값)를 넘게 비면 위 방식은 그 사이의 화면과 소리를 잃는다. 이때는 화면에 떠 있던 앞 프레임부터 탐색하고 차이 `OFF = in - 앞 프레임 시각`만큼 영상과 오디오 앞을 잘라 낸 뒤 고정 프레임레이트로 저장한다. 프레임레이트는 소스의 `avg_frame_rate`가 허용 8종 중 하나면 그 값, 아니면 `30/1`이다. 프레임 수는 §3.2의 합본 식 `N`, 길이는 `out - in`이다. 앞 프레임이 없으면(영상이 소리보다 늦게 시작) 보통 방식으로 자른다.
+- **화면 자르기**(`crop`, 정밀 컷만): 고른 비율에 맞는 가장 큰 부분을 원본 픽셀 그대로 남기고 확대하지 않는다. `position`은 0(왼쪽·위)~1000(오른쪽·아래)이고 크기와 위치는 짝수로 맞춘다. 픽셀 비율과 회전을 반영하며, 필터는 색 변환 앞에 `crop=W:H:X:Y`로 넣는다. 원본이 이미 그 비율이면 자르지 않는다.
 - **정밀 컷의 무음·홀수 변**: 오디오는 `aresample=async=1:first_pts=0,apad=whole_dur=<길이>,atrim=duration=<길이>,asetpts=PTS-STARTPTS`로 맞춰 지연·선행·끝단 부족 오디오를 모두 영상 길이에 정렬하며(문서 04 §6 실측), 오디오 스트림이 없는 무음 소스는 오디오 필터를 생략하고 영상 전용으로 저장한다. 홀수 해상도 소스는 `yuv420p` 호환을 위해 `pad=ceil(iw/2)*2:ceil(ih/2)*2`로 짝수 크기에 맞춘다.
 - **정밀 컷의 색**: 합본과 같은 규칙으로 SDR BT.709 8비트로 저장한다(§6.2). 처리하지 않고 재인코딩하면 10비트 H.264(High 10)·HDR 태그 파일이 되어 재생되지 않는 기기가 많다.
 - **실행 전 입력 지문·경로 검증**: 캐시 저장 시 `(크기, 수정 시각, 앞뒤 8 KiB 샘플 SHA-256, 전체 SHA-256)`을 기록한다. 실행 직전에는 리파스·심볼릭 링크를 따라가지 않는 핸들로 열어 `(크기, 수정 시각)`과 앞뒤 8 KiB 샘플 해시를 빠르게 대조하고, 하나라도 다를 때만 전체 SHA-256을 다시 계산해 대용량 캐시의 불필요한 재해시 비용과 메타데이터 단독 비교의 맹점을 동시에 막는다. 최종 해시가 스냅샷 기록과 다르면 `INPUT_CHANGED_DURING_JOB`으로 중단한다. 출력 정규화 경로가 입력·캐시 경로와 같으면 실행 전에 거부한다.
@@ -701,6 +715,7 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
   - 합본용 소스는 정렬 `-S "hdr:SDR,res:<짧은 변>,fps,proto"`로 SDR 형식을 우선 받는다.
   - HDR만 있으면 `fit` 필터 앞에 `zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p`를 넣는다. 전송 특성(PQ·HLG)이나 원색 태그가 없는 HDR 소스는 이 변환이 실패한다. 이때와 필요한 필터가 없는 FFmpeg에서는 색이 틀어진 결과를 만들지 않고 사유를 보여 주며 거부한다.
 - 오디오: `aresample=48000:async=1:first_pts=0,aformat=sample_fmts=s16:channel_layouts=stereo,apad=whole_len=SAMPLES,atrim=end_sample=SAMPLES`. `async=1:first_pts=0`으로 웹 스트림의 초기 오디오 지연·PTS 틈을 0초 기준에 정렬하고, `apad=whole_len=SAMPLES`로 오디오가 영상보다 짧은 클립의 끝단 부족분까지 정확한 정수 표본 수로 채운다. `SAMPLES`는 Stage A 완료 후 확정된 누적 프레임 위치(`N_final`)를 48 kHz 표본 위치로 정수 산술(`((cum_frames × 48000 × den × 2) + num) / (2 × num)`) 반올림한 값의 차이로 구해 반올림 오차가 쌓이지 않게 한다. 오디오가 없는 클립은 `anullsrc=channel_layout=stereo:sample_rate=48000`에 같은 `atrim=end_sample=SAMPLES`을 적용한다.
+- 클립 소리의 양 끝은 5ms(240표본) 동안 `afade`로 0에서 올리고 0으로 내린다. 파형 중간에서 잘린 곳의 '딱' 소리를 막는다. 같은 소스를 끊김 없이 이어 붙인 경계(앞 클립의 끝 = 뒤 클립의 시작)에는 넣지 않는다. 길이와 표본 수는 바뀌지 않는다.
 - 중간 파일: MOV 컨테이너, H.264(High) 고품질, GOP `round(2 × NUM / DEN)`프레임, **`-video_track_timescale 120000`**(허용 프레임레이트 8종 `24000/1001`·`24`·`25`·`30000/1001`·`30`·`50`·`60000/1001`·`60` 모두의 프레임 길이가 정확한 정수 틱 `5005`·`5000`·`4800`·`4004`·`4000`·`2400`·`2002`·`2000`으로 나눠지는 최소 공통 타임스케일, 문서 04 §6 실측), PCM 16비트. 모든 클립이 같은 인코더와 파라미터를 써야 Stage C에서 영상 스트림 복사가 가능하다. 인코더는 합본 시작 때 하나로 고정하고 중간에 바꾸지 않는다.
 - Stage C: 작업 폴더 안의 상대 파일명(`clip_000.mov` 형식)과 클립마다 `duration <초>`를 담은 목록 파일로 concat demuxer(`-safe 1`)를 실행하고 `-c:v copy -video_track_timescale 120000 -c:a aac -b:a 192k -movflags +faststart`로 마무리한다. `duration`은 누적 프레임 위치를 소수 6자리 초로 반올림한 값의 차이다. 빼면 FFmpeg가 영상보다 최대 1표본 긴 소리를 클립 길이로 써서 다음 클립의 프레임 간격이 1틱 어긋난다(문서 04 §6.5).
 - **인코더 선택**: `libx264`를 우선 쓰고, 없으면 OS 하드웨어·시스템 인코더(macOS `h264_videotoolbox`, Windows `h264_nvenc`/`h264_qsv`/`h264_amf`/`h264_mf`)로 폴백한다. 모두 없으면 `ENCODER_UNAVAILABLE`.
@@ -730,6 +745,7 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
 | 모든 출력 | `ffprobe`로 열림, 영상·오디오 스트림 수가 기대와 같음, 길이 > 0 | `approx` 메타데이터 끝점 보정 발생 시 실제 보정 시각 표시 |
 | 빠른 컷 | 요청 구간을 모두 덮음 | 실제 시작이 요청보다 앞섬(시각 표시), 앞부분 오디오가 100ms 넘게 비어 있음 |
 | 정밀 컷 | `ffmpeg -v error -xerror -i <출력> -f null -` 전체 디코딩 오류 0건(오류 시 비영 종료 강제), 프레임 수가 계획과 같음, 영상·오디오 시작 시각이 모두 0초(허용 1ms), 오디오 길이가 계획과 AAC 2프레임 이내 | 컷 시작·끝 80ms 경계 RMS > `-22 dBFS`(발화 절단 의심) |
+| 소리·GIF | 전체 디코딩 오류 0건, 스트림이 오디오 1개(GIF는 영상 1개)뿐임, 길이 차이 ≤ 100ms(GIF는 110ms), 소리의 코덱이 AAC·MP3임, GIF가 10,000,000바이트 이하 | 소리는 컷 경계 RMS와 전체 무음, GIF는 검은 화면·정지 화면 |
 | 합본 | 위 항목 + 해상도·fps·SAR·픽셀 형식·색 태그·오디오 규격 일치, 총 프레임 수 = `N`의 합, 모든 프레임 간격이 같은 틱, 오디오와 영상 길이 차이 ≤ AAC 1프레임(1024표본, 약 21ms) | 한 클립 구간 전체가 검은 화면·정지 프레임(`freezedetect`), `tpad` 복제 프레임 발생(Stage B 사전 부족분 계측), 컷 경계 80ms 발화 절단 의심(`>-22 dBFS`), 끝부분 3초 이상 연속 무음·암전(`dead_tail`), 또는 소스에 소리가 있는데 전체가 무음 |
 
 - 검증 결과는 구조화된 물리 QC 영수증(`QcReceipt`, §4.4)으로 항목마다 `pass` | `warn` | `fail` | `skipped(사유)`를 기록해 완료 이벤트(`job://state`)의 항목별 `qc`에 포함한다. 예를 들어 무음 소스의 개별 내보내기에서는 오디오 검사를 `pass`로 위장하지 않고 `skipped(no_audio_stream)`으로 남긴다.
@@ -748,7 +764,7 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
 | S 등급 미리보기 재생 가능 | 60초 소스 p50 ≤ 8초 | 플랫폼별 10건 |
 | 취소 → 프로세스 종료 / 임시 폴더 삭제 | ≤ 2초 / ≤ 3초 | 무작위 단계 취소 50회 |
 
-- `yt-dlp` 실행 파일의 시작 시간과 YouTube JS 챌린지 처리 시간이 "즉시성"의 하한을 정한다. Slice 0에서 따로 계측하고, 결과에 따라 조회 결과 단기 캐시(같은 URL 10분)와 썸네일 우선 표시로 체감 지연을 줄인다.
+- `yt-dlp` 실행 파일의 시작 시간과 YouTube JS 챌린지 처리 시간이 "즉시성"의 하한을 정한다. Slice 0에서 따로 계측하고, 조회 결과 단기 캐시(같은 영상 10분, §3.6)와 썸네일 우선 표시로 체감 지연을 줄인다.
 
 ---
 

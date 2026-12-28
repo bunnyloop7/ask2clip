@@ -2,10 +2,13 @@ import type {
   Aspect,
   Chapter,
   Composite,
+  Crop,
   Cue,
+  Cut,
   Fps,
   HeatmapPoint,
   Platform,
+  Quality,
   SourceInfo,
   StoryboardSprite,
   TargetSize,
@@ -16,6 +19,8 @@ export const MIN_CLIP_MS = 500;
 export const MAX_BOARD_CLIP_MS = 30 * 60 * 1000;
 export const L_PREVIEW_WINDOW_MS = 60_000;
 export const L_PREVIEW_LEAD_IN_MS = 15_000;
+/** How long before the end of the loaded part the next one is requested, at normal speed. */
+export const NEXT_PREVIEW_LEAD_MS = 20_000;
 export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 export const SHORT_EDGE_PRESETS = [2160, 1440, 1080, 720, 480] as const;
 export const ASPECT_RATIOS: Record<Aspect, readonly [number, number]> = {
@@ -46,6 +51,9 @@ export function targetSizeMaxMs(target: TargetSize): number {
   const megabytes = TARGET_SIZES.find((size) => size.value === target)?.megabytes ?? 0;
   return megabytes * 36_000;
 }
+
+/** `ExportFormat::max_length_ms` has the same limit. */
+export const GIF_MAX_MS = 15_000;
 
 export interface PreviewWindow {
   in_ms: number;
@@ -137,6 +145,8 @@ export function formatCitation(
   return parts.join(' · ');
 }
 
+export type TimeSpan = Pick<Cue, 'start_ms' | 'end_ms'>;
+
 export function clampClipRange(
   rawInMs: number,
   rawOutMs: number,
@@ -191,35 +201,16 @@ export function chapterToRange(
   return clampClipRange(chapter.start_ms, chapter.end_ms, durationMs, maxClipMs);
 }
 
-export function cuesToRange(
-  cues: readonly Cue[],
-  anchorIndex: number,
-  focusIndex: number,
+/** From the earlier start to the later end of two lines or words, but not below the minimum. */
+export function spansToRange(
+  anchor: TimeSpan,
+  focus: TimeSpan,
   durationMs: number,
   maxClipMs?: number | null,
 ): ClampedRange | null {
-  if (
-    !Number.isInteger(anchorIndex) ||
-    !Number.isInteger(focusIndex) ||
-    anchorIndex < 0 ||
-    focusIndex < 0 ||
-    anchorIndex >= cues.length ||
-    focusIndex >= cues.length
-  ) {
-    return null;
-  }
-  const from = Math.min(anchorIndex, focusIndex);
-  const to = Math.max(anchorIndex, focusIndex);
-  let minStart = Number.POSITIVE_INFINITY;
-  let maxEnd = Number.NEGATIVE_INFINITY;
-  for (let i = from; i <= to; i += 1) {
-    const cue = cues[i];
-    if (!cue || cue.end_ms <= cue.start_ms) continue;
-    if (cue.start_ms < minStart) minStart = cue.start_ms;
-    if (cue.end_ms > maxEnd) maxEnd = cue.end_ms;
-  }
-  if (!Number.isFinite(minStart) || !Number.isFinite(maxEnd)) return null;
-  return clampClipRange(minStart, maxEnd, durationMs, maxClipMs);
+  const from = Math.min(anchor.start_ms, focus.start_ms);
+  const to = Math.max(anchor.end_ms, focus.end_ms, from + MIN_CLIP_MS);
+  return clampClipRange(from, to, durationMs, maxClipMs);
 }
 
 export function findHeatmapPeaks(points: readonly HeatmapPoint[], maxPeaks = 5): HeatmapPoint[] {
@@ -295,6 +286,40 @@ export function isTargetInPreviewWindow(
     return targetMs <= window.out_ms;
   }
   return targetMs < window.out_ms;
+}
+
+export interface PlaybackJump {
+  /** Where playback cannot simply go on: the end of the loop or of the loaded part. */
+  atMs: number;
+  targetMs: number;
+  /** What has to be loaded for `targetMs`. `null` if it is there already. */
+  window: PreviewWindow | null;
+}
+
+/** `null` if the video just plays to its end. `loaded` is `null` if all of the video is there. */
+export function nextPlaybackJump(
+  currentMs: number,
+  loaded: PreviewWindow | null,
+  durationMs: number,
+  loop: PreviewWindow | null,
+): PlaybackJump | null {
+  if (!Number.isFinite(currentMs) || !Number.isFinite(durationMs) || durationMs <= 0) return null;
+  const total = Math.floor(durationMs);
+  const loadedEndMs = loaded ? Math.min(loaded.out_ms, total) : total;
+  if (loop && loop.in_ms < loop.out_ms && currentMs >= loop.in_ms && loop.out_ms <= loadedEndMs) {
+    const isLoaded = loaded === null || isTargetInPreviewWindow(loop.in_ms, loaded, total);
+    return {
+      atMs: loop.out_ms,
+      targetMs: loop.in_ms,
+      window: isLoaded ? null : previewWindowForTarget(loop.in_ms, total),
+    };
+  }
+  if (loadedEndMs >= total) return null;
+  return {
+    atMs: loadedEndMs,
+    targetMs: loadedEndMs,
+    window: previewWindowForTarget(loadedEndMs, total, L_PREVIEW_WINDOW_MS, 0),
+  };
 }
 
 export function findActiveCueIndex(cues: readonly Cue[], currentMs: number): number {
@@ -449,4 +474,209 @@ export function describeCompositeOutput(
         ? `Match first (${composite.frame.short_edge}p, src ${firstSourceShortEdge}p)`
         : `Match first (${composite.frame.short_edge}p)`;
   return `${frameText} · ${formatFpsLabel(composite.fps)} · ${composite.fit}`;
+}
+
+export type QuickExportPresetId = 'fast_original' | 'precise_1080' | 'share_10mb' | 'share_25mb';
+
+export interface QuickExportPreset {
+  id: QuickExportPresetId;
+  cut: Cut;
+  quality: Quality;
+  targetSize: TargetSize | null;
+}
+
+export const QUICK_EXPORT_PRESETS: readonly QuickExportPreset[] = [
+  { id: 'fast_original', cut: 'fast', quality: 'original', targetSize: null },
+  { id: 'precise_1080', cut: 'precise', quality: { max_short_edge: 1080 }, targetSize: null },
+  { id: 'share_10mb', cut: 'precise', quality: { max_short_edge: 1080 }, targetSize: 'mb10' },
+  { id: 'share_25mb', cut: 'precise', quality: { max_short_edge: 1080 }, targetSize: 'mb25' },
+];
+
+function qualityEquals(a: Quality, b: Quality): boolean {
+  if (a === 'original' || b === 'original') return a === b;
+  return a.max_short_edge === b.max_short_edge;
+}
+
+export const CROP_ASPECTS = ['9:16', '1:1', '4:5'] as const satisfies readonly Crop['aspect'][];
+
+/** What a crop keeps of a picture of this size. Mirrors `crop_area`, but without whole pixels. */
+export function cropArea(
+  width: number,
+  height: number,
+  crop: Crop,
+): { x: number; y: number; width: number; height: number } {
+  const [across = 1, down = 1] = crop.aspect.split(':').map(Number);
+  const keptWidth = Math.min(width, (height * across) / down);
+  const keptHeight = Math.min(height, (width * down) / across);
+  const share = Math.min(1000, Math.max(0, crop.position)) / 1000;
+  return {
+    x: (width - keptWidth) * share,
+    y: (height - keptHeight) * share,
+    width: keptWidth,
+    height: keptHeight,
+  };
+}
+
+export function matchQuickExportPreset(
+  cut: Cut,
+  quality: Quality,
+  targetSize: TargetSize | null,
+): QuickExportPresetId | null {
+  const effectiveTarget = cut === 'precise' ? targetSize : null;
+  const hit = QUICK_EXPORT_PRESETS.find(
+    (preset) =>
+      preset.cut === cut &&
+      qualityEquals(preset.quality, quality) &&
+      preset.targetSize === effectiveTarget,
+  );
+  return hit?.id ?? null;
+}
+
+/** Up to 1080p, formats that fit into MP4 are preferred. Mirrors `Quality::prefers_mp4`. */
+export function savesAsMkv(
+  originalContainer: SourceInfo['original_container'],
+  cut: Cut,
+  quality: Quality,
+): boolean {
+  if (originalContainer !== 'mkv' || cut === 'precise') return false;
+  return quality === 'original' || quality.max_short_edge > 1080;
+}
+
+const MAX_DROPPED_TEXT_LEN = 8192;
+const STANDALONE_HTTPS_URL = /^https:\/\/[^\s<>"{}|\\^`[\]]+$/i;
+
+/** Extracts clean standalone https URLs from drag-and-drop or clipboard text (max 10). */
+export function extractDroppedUrls(raw: string, maxUrls = 10): string[] {
+  if (!raw || raw.length > MAX_DROPPED_TEXT_LEN || maxUrls <= 0) return [];
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!STANDALONE_HTTPS_URL.test(trimmed)) continue;
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      urls.push(trimmed);
+      if (urls.length >= maxUrls) break;
+    }
+  }
+  return urls;
+}
+
+/**
+ * Computes `before_clip_id` for a board `move_clip` op after removing `draggedId`.
+ * Returns `undefined` when dropping produces the exact same sequence order.
+ */
+export function reorderBeforeClipId(
+  sequence: readonly string[],
+  draggedId: string,
+  targetId: string,
+  placeAfter: boolean,
+): string | null | undefined {
+  if (!draggedId || !targetId || draggedId === targetId) return undefined;
+  const origIdx = sequence.indexOf(draggedId);
+  if (origIdx < 0) return undefined;
+  const remaining = sequence.filter((id) => id !== draggedId);
+  const targetIdx = remaining.indexOf(targetId);
+  if (targetIdx < 0) return undefined;
+  const insertIdx = placeAfter ? targetIdx + 1 : targetIdx;
+  if (insertIdx === origIdx) return undefined;
+  return remaining[insertIdx] ?? null;
+}
+
+export interface HighlightSegment {
+  offset: number;
+  text: string;
+  matched: boolean;
+}
+
+/** Splits plain text into matched/unmatched spans for safe React highlighting (zero HTML). */
+export function splitHighlightSegments(text: string, query: string): HighlightSegment[] {
+  if (!text) return [];
+  const terms = [...new Set(query.trim().toLowerCase().split(/\s+/).filter(Boolean))];
+  if (terms.length === 0) return [{ offset: 0, text, matched: false }];
+
+  const lower = text.toLowerCase();
+  const spans: Array<[number, number]> = [];
+  for (const term of terms) {
+    let at = 0;
+    while (at < lower.length) {
+      const idx = lower.indexOf(term, at);
+      if (idx < 0) break;
+      spans.push([idx, idx + term.length]);
+      at = idx + term.length;
+    }
+  }
+  if (spans.length === 0) return [{ offset: 0, text, matched: false }];
+
+  spans.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const merged: Array<[number, number]> = [];
+  for (const [start, end] of spans) {
+    const prev = merged[merged.length - 1];
+    if (prev && start <= prev[1]) {
+      prev[1] = Math.max(prev[1], end);
+    } else {
+      merged.push([start, end]);
+    }
+  }
+
+  const out: HighlightSegment[] = [];
+  let cursor = 0;
+  for (const [start, end] of merged) {
+    if (start > cursor)
+      out.push({ offset: cursor, text: text.slice(cursor, start), matched: false });
+    out.push({ offset: start, text: text.slice(start, end), matched: true });
+    cursor = end;
+  }
+  if (cursor < text.length) out.push({ offset: cursor, text: text.slice(cursor), matched: false });
+  return out;
+}
+
+/**
+ * Sets either the start (`in`) or end (`out`) boundary to `targetMs`, repairing missing or
+ * inverted counterpart values while enforcing `[0, durationMs]`, `MIN_CLIP_MS`, and `maxClipMs`.
+ */
+export function adjustRangeBoundary(
+  currentInMs: number | null,
+  currentOutMs: number | null,
+  edge: 'in' | 'out',
+  targetMs: number,
+  durationMs: number,
+  maxClipMs?: number | null,
+): { inMs: number; outMs: number } | null {
+  if (!Number.isFinite(targetMs) || !Number.isFinite(durationMs) || durationMs < MIN_CLIP_MS) {
+    return null;
+  }
+  const total = Math.floor(durationMs);
+  const maxLen =
+    maxClipMs !== undefined && maxClipMs !== null && Number.isFinite(maxClipMs)
+      ? Math.max(MIN_CLIP_MS, Math.min(total, Math.floor(maxClipMs)))
+      : total;
+  const clampedTarget = Math.max(0, Math.min(total, Math.round(targetMs)));
+
+  if (edge === 'in') {
+    const inMs = Math.min(clampedTarget, Math.max(0, total - MIN_CLIP_MS));
+    let outMs =
+      currentOutMs !== null && Number.isFinite(currentOutMs)
+        ? Math.min(total, Math.round(currentOutMs))
+        : total;
+    if (outMs - inMs < MIN_CLIP_MS) {
+      outMs = Math.min(total, inMs + MIN_CLIP_MS);
+    }
+    if (outMs - inMs > maxLen) {
+      outMs = inMs + maxLen;
+    }
+    return { inMs, outMs };
+  }
+
+  const outMs = Math.max(MIN_CLIP_MS, clampedTarget);
+  let inMs =
+    currentInMs !== null && Number.isFinite(currentInMs) ? Math.max(0, Math.round(currentInMs)) : 0;
+  if (outMs - inMs < MIN_CLIP_MS) {
+    inMs = Math.max(0, outMs - MIN_CLIP_MS);
+  }
+  if (outMs - inMs > maxLen) {
+    inMs = outMs - maxLen;
+  }
+  return { inMs, outMs };
 }

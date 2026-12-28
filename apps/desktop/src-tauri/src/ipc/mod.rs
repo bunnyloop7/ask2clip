@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ask2clip_core::ai_runtime::{BackendGateStatus, execute_mode1_blocking};
@@ -8,24 +9,28 @@ use ask2clip_core::board::{BoardApplyResult, BoardOp, BoardView, RecoverAction};
 use ask2clip_core::composite::{CompositeClipInput, CompositeExportParams, run_composite_export};
 use ask2clip_core::doctor::plan::{DoctorAction, DoctorPlanPreview, filtered_manager_env};
 use ask2clip_core::dto::{
-    AiPreview, AiRequestKind, AiResult, AppError, AppStatus, Bootstrap, Candidate, Cue, Cut,
-    ErrorCode, Hit, JobKind, JobState, JobSummary, JsRuntime, LinkId, Platform, Quality,
-    QuickPrefs, Settings, SourceInfo, StoryboardSprite, TargetSize, ToolId, ToolReport,
+    AiPreview, AiRequestKind, AiResult, AppError, AppStatus, Bootstrap, Candidate, Crop, Cue, Cut,
+    ErrorCode, ExportFormat, Hit, JobKind, JobState, JobSummary, JsRuntime, LinkId, Platform,
+    Quality, QuickPrefs, Settings, SourceInfo, StoryboardSprite, TargetSize, ToolId, ToolReport,
 };
 use ask2clip_core::edl::ExportMode;
 use ask2clip_core::engine::failure::{Private, ytdlp_error};
 use ask2clip_core::engine::ytdlp::YtDlp;
 use ask2clip_core::jobs::{
-    ItemOutcome, JobRequest, JobSnapshot, JobSnapshotItem, JobWorkspace, clip_output_name,
-    composite_output_name,
+    ItemContext, ItemOutcome, JobRequest, JobSnapshot, JobSnapshotItem, JobWorkspace,
+    clip_output_name, composite_output_name,
 };
 use ask2clip_core::media_pipeline::{
-    PreviewParams, QuickExportParams, SourceDescriptor, run_prepare_preview, run_quick_export,
+    PreviewParams, QuickExportParams, SavedLookup, SourceDescriptor, ToolRuntime,
+    extract_preview_waveform, run_prepare_preview, run_quick_export,
 };
 use ask2clip_core::net::fetch_pinned_image_blocking;
 use ask2clip_core::nle::{generate_board_fcpxml, generate_board_srt, generate_range_srt};
-use ask2clip_core::process::Running;
-use ask2clip_core::source::{SourceUrl, UrlInputOrigin, normalize_url, parse_probe_json};
+use ask2clip_core::preview::MediaFile;
+use ask2clip_core::process::{CancelToken, Running};
+use ask2clip_core::source::{
+    NormalizedUrl, ProbedSource, SourceUrl, UrlInputOrigin, normalize_url, parse_probe_json,
+};
 use ask2clip_core::storage::cache::CacheKind;
 use ask2clip_core::storage::{now_utc_secs, sha256_hex};
 use ask2clip_core::transcript::{
@@ -498,40 +503,96 @@ fn probe_source_blocking(
 ) -> Result<SourceInfo, AppError> {
     state.require_onboarding()?;
 
-    let (platform, canonical, expected_id, start_hint_ms, needs_short_resolve) =
-        if let Some(raw_url) = url {
-            let norm = normalize_url(&raw_url, UrlInputOrigin::Manual)?;
-            (
-                norm.platform,
-                norm.canonical_url,
-                norm.media_id,
-                norm.start_hint_ms,
-                norm.needs_short_resolve,
-            )
-        } else if let Some(key) = source_key {
-            let Some((platform, known)) = state.source_known_url(&key) else {
-                return Err(AppError {
-                    code: ErrorCode::SourceNotProbed,
-                    retryable: true,
-                    detail_redacted: "source is not in registry".into(),
-                });
-            };
-            let norm = normalize_url(&known, UrlInputOrigin::Manual)?;
-            (
-                platform,
-                norm.canonical_url,
-                norm.media_id,
-                None,
-                norm.needs_short_resolve,
-            )
-        } else {
-            return Err(AppError {
-                code: ErrorCode::UrlUnsupported,
-                retryable: false,
-                detail_redacted: "url or source_key is required".into(),
-            });
-        };
+    let address = if let Some(raw_url) = url {
+        normalize_url(&raw_url, UrlInputOrigin::Manual)?
+    } else if let Some(key) = source_key {
+        known_address(state, &key)?
+    } else {
+        return Err(AppError {
+            code: ErrorCode::UrlUnsupported,
+            retryable: false,
+            detail_redacted: "url or source_key is required".into(),
+        });
+    };
+    if let Some(info) = state.recent_lookup(&address) {
+        return Ok(info);
+    }
 
+    let cancel = state.register_request(request_id.clone());
+    let looked_up = look_up_source(state, &address, &cancel);
+    state.finish_request(&request_id);
+    let mut probed = looked_up?;
+
+    if let Some(ref thumb_url) = probed.thumbnail_url
+        && let Ok(img) = fetch_pinned_image_blocking(thumb_url)
+    {
+        let thumbs_dir = state.storage_paths().cache_root().join("thumbs");
+        if fs::create_dir_all(&thumbs_dir).is_ok() {
+            let ext = match img.mime {
+                "image/png" => "png",
+                "image/webp" => "webp",
+                _ => "jpg",
+            };
+            let file_path = thumbs_dir.join(format!("{}.{ext}", sha256_hex(thumb_url.as_bytes())));
+            if fs::write(&file_path, &img.bytes).is_ok()
+                && let Ok(token) = state.register_media_file(MediaFile::Local(file_path), img.mime)
+            {
+                probed.info.thumb_token = Some(token);
+            }
+        }
+    }
+
+    let info = probed.info.clone();
+    state.cache_probed_source(probed);
+    Ok(info)
+}
+
+fn known_address(state: &AppState, source_key: &str) -> Result<NormalizedUrl, AppError> {
+    let (_, known) = state.source_known_url(source_key).ok_or_else(|| AppError {
+        code: ErrorCode::SourceNotProbed,
+        retryable: true,
+        detail_redacted: "source is not in registry".into(),
+    })?;
+    normalize_url(&known, UrlInputOrigin::Manual)
+}
+
+/// The lookup of a known source with usable media addresses.
+fn recent_raw_lookup(
+    state: &AppState,
+    source_key: &str,
+    cancel: &CancelToken,
+) -> Result<Vec<u8>, AppError> {
+    let _turn = state.wait_renewal_turn(source_key, cancel)?;
+    if let Some(probed) = state.get_fresh_probed_source(source_key) {
+        return Ok(probed.raw_json);
+    }
+    let address = known_address(state, source_key)?;
+    let mut probed = look_up_source(state, &address, cancel)?;
+    if let Some(previous) = state.get_probed_source(source_key) {
+        probed.info.thumb_token = previous.info.thumb_token;
+    }
+    let raw = probed.raw_json.clone();
+    state.cache_probed_source(probed);
+    Ok(raw)
+}
+
+fn describe_source(
+    app: &AppHandle,
+    state: &AppState,
+    source_key: &str,
+) -> Option<SourceDescriptor> {
+    let (app, key) = (app.clone(), source_key.to_owned());
+    let renew = move |cancel: &CancelToken| recent_raw_lookup(&app.state(), &key, cancel);
+    state.source_descriptor(source_key, Arc::new(renew))
+}
+
+fn look_up_source(
+    state: &AppState,
+    address: &NormalizedUrl,
+    cancel: &CancelToken,
+) -> Result<ProbedSource, AppError> {
+    let platform = address.platform;
+    let canonical = &address.canonical_url;
     let scan = match state.cached_scan() {
         Some(existing) => existing,
         None => {
@@ -568,14 +629,14 @@ fn probe_source_blocking(
         bounded_requests: false,
     };
 
-    let source_url = if needs_short_resolve {
-        SourceUrl::tiktok_short(&canonical).ok_or_else(|| AppError {
+    let source_url = if address.needs_short_resolve {
+        SourceUrl::tiktok_short(canonical).ok_or_else(|| AppError {
             code: ErrorCode::UrlUnsupported,
             retryable: false,
             detail_redacted: "short TikTok URL validation failed".into(),
         })?
     } else {
-        let Some(ref id_for_url) = expected_id else {
+        let Some(ref id_for_url) = address.media_id else {
             let _ = ws.cleanup();
             return Err(AppError {
                 code: ErrorCode::UrlUnsupported,
@@ -583,17 +644,16 @@ fn probe_source_blocking(
                 detail_redacted: "missing media id".into(),
             });
         };
-        SourceUrl::new(platform, id_for_url, &canonical).ok_or_else(|| AppError {
+        SourceUrl::new(platform, id_for_url, canonical).ok_or_else(|| AppError {
             code: ErrorCode::UrlUnsupported,
             retryable: false,
             detail_redacted: "canonical URL validation failed".into(),
         })?
     };
     let args = tool.lookup(&source_url, None);
-    let cancel = state.register_request(request_id.clone());
     let mut used_cookies = false;
     let mut result = Running::start(&yt_dlp_path, args, ws.dir())
-        .and_then(|running| running.wait_for_output(&cancel, Some(Duration::from_secs(30))));
+        .and_then(|running| running.wait_for_output(cancel, Some(Duration::from_secs(30))));
 
     if let Ok(ref fin) = result
         && !fin.status.success()
@@ -610,13 +670,11 @@ fn probe_source_blocking(
         {
             used_cookies = true;
             let cookie_args = tool.lookup(&source_url, Some(&job_cookie));
-            result = Running::start(&yt_dlp_path, cookie_args, ws.dir()).and_then(|running| {
-                running.wait_for_output(&cancel, Some(Duration::from_secs(30)))
-            });
+            result = Running::start(&yt_dlp_path, cookie_args, ws.dir())
+                .and_then(|running| running.wait_for_output(cancel, Some(Duration::from_secs(30))));
             let _ = fs::remove_file(&job_cookie);
         }
     }
-    state.finish_request(&request_id);
     let _ = ws.cleanup();
 
     let finished = result?;
@@ -628,36 +686,13 @@ fn probe_source_blocking(
         return Err(ytdlp_error(&finished.log, &private));
     }
 
-    let mut probed = parse_probe_json(
+    parse_probe_json(
         &finished.stdout,
         platform,
-        expected_id.as_deref(),
-        start_hint_ms,
+        address.media_id.as_deref(),
+        address.start_hint_ms,
         used_cookies,
-    )?;
-
-    if let Some(ref thumb_url) = probed.thumbnail_url
-        && let Ok(img) = fetch_pinned_image_blocking(thumb_url)
-    {
-        let thumbs_dir = paths.cache_root().join("thumbs");
-        if fs::create_dir_all(&thumbs_dir).is_ok() {
-            let ext = match img.mime {
-                "image/png" => "png",
-                "image/webp" => "webp",
-                _ => "jpg",
-            };
-            let file_path = thumbs_dir.join(format!("{}.{ext}", sha256_hex(thumb_url.as_bytes())));
-            if fs::write(&file_path, &img.bytes).is_ok()
-                && let Ok(token) = state.register_media_file(file_path, img.mime)
-            {
-                probed.info.thumb_token = Some(token);
-            }
-        }
-    }
-
-    let info = probed.info.clone();
-    state.cache_probed_source(probed);
-    Ok(info)
+    )
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -675,16 +710,15 @@ pub fn prepare_preview(
     source_key: String,
     window_range: Option<TimeRangeArg>,
     force_proxy: Option<bool>,
+    stream: Option<bool>,
 ) -> Result<String, AppError> {
     check_window_allowed(window.label(), WindowScope::Common)?;
     state.require_onboarding()?;
-    let source = state
-        .source_descriptor(&source_key)
-        .ok_or_else(|| AppError {
-            code: ErrorCode::SourceNotProbed,
-            retryable: true,
-            detail_redacted: "source must be probed before previewing".into(),
-        })?;
+    let source = describe_source(&app, &state, &source_key).ok_or_else(|| AppError {
+        code: ErrorCode::SourceNotProbed,
+        retryable: true,
+        detail_redacted: "source must be probed before previewing".into(),
+    })?;
     let tools = state.resolve_tool_runtime()?;
     let paths = state.storage_paths();
     let codec_support = state.codec_support();
@@ -705,7 +739,7 @@ pub fn prepare_preview(
                 output_dir: paths.proxies_cache_dir(),
                 output_name: "preview.mp4".into(),
                 estimated_bytes: None,
-                payload: serde_json::json!({ "window": req_window, "force_proxy": force_proxy.unwrap_or(false) }).to_string(),
+                payload: serde_json::json!({ "window": req_window, "force_proxy": force_proxy.unwrap_or(false), "stream": stream }).to_string(),
             }],
         },
         available_space_override: None,
@@ -713,28 +747,43 @@ pub fn prepare_preview(
     let (job_id, is_new) = engine.register(&request)?;
     if is_new {
         let job_id_bg = job_id.clone();
+        let target_window = window.label().to_owned();
+        state.cancel_window_waveform(&target_window);
+        let ffmpeg_for_wf = tools.ffmpeg.clone();
+        let jobs_dir_for_wf = paths.jobs_dir();
+        let source_key_for_wf = source_key.clone();
         let params = PreviewParams {
             source,
             window: req_window,
             force_proxy: force_proxy.unwrap_or(false),
+            stream_on: (stream == Some(true))
+                .then(|| tauri::async_runtime::handle().inner().clone()),
             codec_support,
             tools,
             paths,
         };
         std::thread::spawn(move || {
-            let _ = engine.execute_registered(&job_id_bg, None, |ctx, _| {
+            let mut prepared_for_wf: Option<(PathBuf, u64)> = None;
+            let exec_res = engine.execute_registered(&job_id_bg, None, |ctx, _| {
                 let prepared = run_prepare_preview(ctx, &cache, &params)?;
                 if let Some(app_state) = app.try_state::<AppState>() {
                     let token = app_state
-                        .register_media_file(prepared.file_path.clone(), prepared.mime)?;
+                        .register_media_file(prepared.file.clone(), prepared.mime)?;
+                    if matches!(prepared.file, MediaFile::Remote(_)) {
+                        app_state.keep_newest_streams(&target_window, &token);
+                    }
                     let payload = serde_json::json!({
+                        "job_id": job_id_bg,
                         "source_key": params.source.source_key,
                         "media_token": token,
                         "path": prepared.ready_path,
                         "window": prepared.window.map(|(in_ms, out_ms)| serde_json::json!({ "in_ms": in_ms, "out_ms": out_ms })),
                         "media_origin_ms": prepared.media_origin_ms,
                     });
-                    let _ = app.emit("preview://ready", payload);
+                    let _ = app.emit_to(&target_window, "preview://ready", payload);
+                    if let MediaFile::Local(path) = &prepared.file {
+                        prepared_for_wf = Some((path.clone(), prepared.media_origin_ms));
+                    }
                 }
                 Ok(ItemOutcome {
                     output_name: None,
@@ -743,6 +792,32 @@ pub fn prepare_preview(
                     qc: None,
                 })
             });
+            if exec_res.state == JobState::Completed
+                && let Some((media_path, origin_ms)) = prepared_for_wf
+                && let Some(app_state) = app.try_state::<AppState>()
+            {
+                let wf_cancel = app_state.replace_window_waveform_token(&target_window);
+                let wf_dir = jobs_dir_for_wf.join(format!("wf_{job_id_bg}"));
+                let _ = fs::create_dir_all(&wf_dir);
+                if let Some(wf) = extract_preview_waveform(
+                    &ffmpeg_for_wf,
+                    &media_path,
+                    origin_ms,
+                    &wf_dir,
+                    &wf_cancel,
+                ) && !wf_cancel.is_cancelled()
+                {
+                    let wf_payload = serde_json::json!({
+                        "job_id": job_id_bg,
+                        "source_key": source_key_for_wf,
+                        "start_ms": wf.start_ms,
+                        "end_ms": wf.end_ms,
+                        "peaks": wf.peaks,
+                    });
+                    let _ = app.emit_to(&target_window, "preview://waveform", wf_payload);
+                }
+                let _ = fs::remove_dir_all(&wf_dir);
+            }
             if let Some(app_state) = app.try_state::<AppState>() {
                 app_state.enforce_cache_limits();
             }
@@ -764,26 +839,27 @@ pub fn quick_export(
     cut: Cut,
     normalize_loudness: Option<bool>,
     target_size: Option<TargetSize>,
+    crop: Option<Crop>,
+    format: Option<ExportFormat>,
 ) -> Result<String, AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
     state.require_onboarding()?;
-    let source = state
-        .source_descriptor(&source_key)
-        .ok_or_else(|| AppError {
-            code: ErrorCode::SourceNotProbed,
-            retryable: true,
-            detail_redacted: "source must be probed before export".into(),
-        })?;
+    let source = describe_source(&app, &state, &source_key).ok_or_else(|| AppError {
+        code: ErrorCode::SourceNotProbed,
+        retryable: true,
+        detail_redacted: "source must be probed before export".into(),
+    })?;
     let tools = state.resolve_tool_runtime()?;
     let paths = state.storage_paths();
     let output_dir = state.resolve_output_dir();
     let range_tuple = range.map(|r| (r.in_ms, r.out_ms));
+    let format = format.unwrap_or_default();
     let output_name = clip_output_name(
         &source.title,
         source.platform,
         &source.media_id,
         range_tuple,
-        "mp4",
+        format.extension(),
     );
 
     let engine = state.job_engine();
@@ -808,6 +884,8 @@ pub fn quick_export(
                     "cut": cut,
                     "normalize_loudness": norm_loudness,
                     "target_size": target_size,
+                    "crop": crop,
+                    "format": format,
                 })
                 .to_string(),
             }],
@@ -823,7 +901,9 @@ pub fn quick_export(
             range: range_tuple,
             cut,
             quality,
+            format,
             target_size,
+            crop,
             normalize_loudness: norm_loudness,
             cookie_file,
             output_dir: output_dir.clone(),
@@ -1274,14 +1354,8 @@ pub async fn fetch_storyboard(
     run_blocking(move || {
         let state = app.state::<AppState>();
         state.require_onboarding()?;
-        let probed = state
-            .get_fresh_probed_source(&source_key)
-            .ok_or_else(|| AppError {
-                code: ErrorCode::SourceNotProbed,
-                retryable: true,
-                detail_redacted: "source must be probed before fetching storyboard".into(),
-            })?;
-        let sheets = parse_storyboard_sheets(&probed.raw_json, 6);
+        let raw = recent_raw_lookup(&state, &source_key, &CancelToken::default())?;
+        let sheets = parse_storyboard_sheets(&raw, 6);
         let paths = state.storage_paths();
         let dir = paths.cache_root().join("thumbs");
         let _ = fs::create_dir_all(&dir);
@@ -1295,7 +1369,8 @@ pub async fn fetch_storyboard(
                 };
                 let file_path = dir.join(format!("sb_{}.{ext}", sha256_hex(sheet.url.as_bytes())));
                 if fs::write(&file_path, &img.bytes).is_ok()
-                    && let Ok(token) = state.register_media_file(file_path, img.mime)
+                    && let Ok(token) =
+                        state.register_media_file(MediaFile::Local(file_path), img.mime)
                 {
                     sprites.push(StoryboardSprite {
                         media_token: token,
@@ -1414,7 +1489,7 @@ pub fn fetch_transcripts(
     let mut resolved_items = Vec::new();
     let mut snap_items = Vec::new();
     for (idx, arg) in items.into_iter().enumerate() {
-        let probed = state.get_fresh_probed_source(&arg.source_key);
+        let probed = state.get_probed_source(&arg.source_key);
         let lang = probed
             .as_ref()
             .and_then(|p| pick_subtitle_lang(&p.info.subtitles, arg.lang.as_deref()));
@@ -1489,43 +1564,33 @@ pub fn fetch_transcripts(
                     paced: resolved_items.len() > 1,
                     bounded_requests: false,
                 };
-                let args = ytdlp.subtitles(&src_url, lang).ok_or_else(|| AppError {
-                    code: ErrorCode::TranscriptUnavailable,
-                    retryable: false,
-                    detail_redacted: "invalid subtitle language tag".into(),
-                })?;
-                let res = ctx.run_process(
-                    &tools.yt_dlp,
-                    args,
-                    Some(Duration::from_secs(60)),
-                    None,
-                    |_| {},
-                )?;
-                if !res.status.success() {
-                    return Err(AppError {
-                        code: ErrorCode::TranscriptUnavailable,
-                        retryable: true,
-                        detail_redacted: "failed downloading subtitles".into(),
+                let saved = app
+                    .try_state::<AppState>()
+                    .and_then(|state| state.get_fresh_probed_source(source_key))
+                    .and_then(|recent| {
+                        let file = ws_dir.join("lookup.info.json");
+                        fs::write(&file, recent.raw_json).ok().map(|()| file)
                     });
+                let fetch = |ctx: &mut ItemContext<'_>, lookup: Option<&Path>| {
+                    download_captions(ctx, &tools, &ytdlp, &src_url, lang, lookup)
+                };
+                let mut downloaded = fetch(ctx, saved.as_deref());
+                if let Some(file) = saved {
+                    let _ = fs::remove_file(file);
+                    if downloaded
+                        .as_ref()
+                        .is_err_and(|error| error.code == ErrorCode::TranscriptUnavailable)
+                    {
+                        downloaded = fetch(ctx, None);
+                    }
                 }
-                let vtt_file = fs::read_dir(&ws_dir)
-                    .ok()
-                    .and_then(|entries| {
-                        entries
-                            .filter_map(Result::ok)
-                            .map(|e| e.path())
-                            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("vtt"))
-                    })
-                    .ok_or_else(|| AppError {
-                        code: ErrorCode::TranscriptUnavailable,
-                        retryable: false,
-                        detail_redacted: "subtitle file was not produced".into(),
-                    })?;
+                let vtt_file = downloaded?;
                 let raw = fs::read_to_string(&vtt_file).map_err(|_| AppError {
                     code: ErrorCode::TranscriptUnavailable,
                     retryable: false,
                     detail_redacted: "failed reading subtitle VTT".into(),
                 })?;
+                let _ = fs::remove_file(&vtt_file);
                 let cues = parse_vtt(&raw);
                 if let Some(app_state) = app.try_state::<AppState>() {
                     app_state.store_transcript(source_key.clone(), lang.clone(), cues);
@@ -1540,6 +1605,51 @@ pub fn fetch_transcripts(
         });
     }
     Ok(job_id)
+}
+
+fn download_captions(
+    ctx: &mut ItemContext<'_>,
+    tools: &ToolRuntime,
+    ytdlp: &YtDlp<'_>,
+    url: &SourceUrl,
+    lang: &str,
+    lookup: Option<&Path>,
+) -> Result<PathBuf, AppError> {
+    let args = ytdlp.subtitles(url, lang, lookup).ok_or_else(|| AppError {
+        code: ErrorCode::TranscriptUnavailable,
+        retryable: false,
+        detail_redacted: "invalid subtitle language tag".into(),
+    })?;
+    let limit = Some(Duration::from_secs(60));
+    let res = ctx.run_process(&tools.yt_dlp, args, limit, None, |_| {})?;
+    if !res.status.success() {
+        let private = Private {
+            home: None,
+            cookies: None,
+        };
+        let cause = ytdlp_error(&res.log, &private);
+        if cause.code == ErrorCode::SourceRateLimited {
+            return Err(cause);
+        }
+        return Err(AppError {
+            code: ErrorCode::TranscriptUnavailable,
+            retryable: true,
+            detail_redacted: "failed downloading subtitles".into(),
+        });
+    }
+    fs::read_dir(ytdlp.job_dir)
+        .ok()
+        .and_then(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("vtt"))
+        })
+        .ok_or_else(|| AppError {
+            code: ErrorCode::TranscriptUnavailable,
+            retryable: false,
+            detail_redacted: "subtitle file was not produced".into(),
+        })
 }
 
 #[tauri::command]
@@ -1634,7 +1744,7 @@ pub fn transcript_search_local(
     check_window_allowed(window.label(), WindowScope::Common)?;
     let cues = state.get_transcript(&source_key, "").unwrap_or_default();
     let chapters = state
-        .get_fresh_probed_source(&source_key)
+        .get_probed_source(&source_key)
         .map(|p| p.info.chapters)
         .unwrap_or_default();
     Ok(search_local_transcript(&cues, &chapters, &terms))
@@ -1703,24 +1813,19 @@ pub fn export_board(
             },
             edl_src.media_id
         );
-        let desc = state
-            .source_descriptor(&source_key)
-            .unwrap_or(SourceDescriptor {
-                source_key: source_key.clone(),
-                platform: edl_src.platform,
-                media_id: edl_src.media_id.clone(),
-                canonical_url: edl_src.url.clone(),
-                title: edl_src.title.clone(),
-                duration_ms: edl_src.duration_ms,
-                duration_precision: ask2clip_core::dto::DurationPrecision::Approx,
-                preview_tier: ask2clip_core::preview::classify_preview_tier(
-                    edl_src.duration_ms,
-                    None,
-                ),
-                login_required: edl_src.login_required,
-                has_hdr: None,
-                raw_lookup_json: None,
-            });
+        let desc = describe_source(&app, &state, &source_key).unwrap_or(SourceDescriptor {
+            source_key: source_key.clone(),
+            platform: edl_src.platform,
+            media_id: edl_src.media_id.clone(),
+            canonical_url: edl_src.url.clone(),
+            title: edl_src.title.clone(),
+            duration_ms: edl_src.duration_ms,
+            duration_precision: ask2clip_core::dto::DurationPrecision::Approx,
+            preview_tier: ask2clip_core::preview::classify_preview_tier(edl_src.duration_ms, None),
+            login_required: edl_src.login_required,
+            has_hdr: None,
+            saved_lookup: SavedLookup::Missing,
+        });
         let cookie_file = state.platform_cookie_path(desc.platform);
         let out_name = clip_output_name(
             &desc.title,
@@ -1751,7 +1856,9 @@ pub fn export_board(
                 range: Some((clip.in_ms, clip.out_ms)),
                 cut: edl.export.cut,
                 quality: edl.export.quality,
+                format: ExportFormat::Video,
                 target_size: None,
+                crop: None,
                 normalize_loudness: edl.export.normalize_loudness.unwrap_or(false),
                 cookie_file: cookie_file.clone(),
                 output_dir: output_dir.clone(),

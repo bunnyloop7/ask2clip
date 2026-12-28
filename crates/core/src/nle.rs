@@ -326,11 +326,13 @@ mod tests {
                     start_ms: 9_000,
                     end_ms: 12_500,
                     text: "First line".into(),
+                    words: None,
                 },
                 Cue {
                     start_ms: 31_000,
                     end_ms: 33_250,
                     text: "Second line".into(),
+                    words: None,
                 },
             ],
         );

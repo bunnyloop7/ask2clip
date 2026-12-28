@@ -10,10 +10,11 @@ use ask2clip_core::dto::ErrorCode;
 use ask2clip_core::edl::Fit;
 use ask2clip_core::engine::Args;
 use ask2clip_core::engine::failure::{Private, Stage, ffmpeg_error};
-use ask2clip_core::engine::ffmpeg::{self, Canvas, ClipLength, Color, Encoder, Source};
+use ask2clip_core::engine::ffmpeg::{self, Canvas, ClipLength, Color, Encoder, Fades, Source};
 use ask2clip_core::engine::ffprobe::{self, MediaInfo, StreamKind, VideoStream};
 use ask2clip_core::engine::progress::{EncodeProgress, Encoded};
 use ask2clip_core::geometry::display_ratio;
+use ask2clip_core::media_pipeline::extract_preview_waveform;
 use ask2clip_core::process::{CancelToken, Finished, Running};
 use ask2clip_core::time::{FrameRate, PreciseCut, precise_cut};
 
@@ -416,6 +417,27 @@ fn copied_sections_start_at_zero() {
     }
 }
 
+#[test]
+fn waveform_extracts_peaks_and_handles_silent_media() {
+    let dir = job("waveform");
+    let ffmpeg = find("ffmpeg");
+    let cancel = CancelToken::default();
+
+    let with_audio = Media::test("cfr.mp4");
+    let wf = extract_preview_waveform(&ffmpeg, &with_audio.file, 1_500, &dir, &cancel)
+        .expect("audio file should yield waveform peaks");
+    assert_eq!(wf.start_ms, 1_500);
+    assert!(wf.end_ms > 2_000, "unexpected end_ms: {}", wf.end_ms);
+    assert!(!wf.peaks.is_empty());
+    assert!(wf.peaks.iter().any(|&p| p >= 900));
+
+    let silent = Media::test("silent.mp4");
+    assert!(
+        extract_preview_waveform(&ffmpeg, &silent.file, 0, &dir, &cancel).is_none(),
+        "video-only file must return None cleanly"
+    );
+}
+
 /// Joins parts of the files and checks the row "composite" of docs/02 §6.3.
 fn check_composite(name: &str, encoder: Encoder, canvas: Canvas, clips: &[(&str, (u64, u64))]) {
     let job = job(name);
@@ -430,6 +452,10 @@ fn check_composite(name: &str, encoder: Encoder, canvas: Canvas, clips: &[(&str,
         let length = ClipLength {
             frames,
             samples: rate.sample_at(total + frames) - rate.sample_at(total),
+            fades: Fades {
+                start: true,
+                end: true,
+            },
         };
         total += frames;
         lengths.push(frames);
@@ -536,6 +562,98 @@ fn composite_of_difficult_sources() {
         ("gaps.mp4", (4000, 5500)),
     ];
     check_composite("composite-difficult", X264, canvas, &clips);
+}
+
+#[test]
+fn a_crop_keeps_the_chosen_part() {
+    let job = job("crop");
+    let (flat, turned) = (job.join("flat.mp4"), job.join("turned.mp4"));
+    let make = |args: &[&str], output: &Path| {
+        let mut ffmpeg = Command::new("ffmpeg");
+        ffmpeg.args(["-v", "error"]).args(args).arg(output);
+        assert!(ffmpeg.status().unwrap().success());
+    };
+    let picture = "testsrc2=size=320x180:rate=30:duration=3,format=yuv420p";
+    make(&["-f", "lavfi", "-i", picture, "-c:v", "libx264"], &flat);
+    let flat_name = flat.to_str().unwrap();
+    let copy = ["-display_rotation", "90", "-i", flat_name, "-c", "copy"];
+    make(&copy, &turned);
+    for (file, ratio, position, size) in [
+        (&flat, (9, 16), 0, (102, 180)),
+        (&flat, (9, 16), 1000, (102, 180)),
+        (&turned, (1, 1), 300, (180, 180)),
+        (&turned, (4, 5), 1000, (180, 226)),
+    ] {
+        let source = Media::open(file.clone());
+        let cut = source.plan((1000, 2000)).unwrap();
+        let cropped = source.source().cropped(&source.info, ratio, position);
+        let cropped = cropped.unwrap();
+        let output = job.join(format!("{}-{position}.mp4", size.1));
+        ffmpeg_run(ffmpeg::precise_cut(&cropped, &cut, X264, &output));
+        let result = Media::open(output.clone());
+        assert_eq!(result.video().size, size, "{file:?} {position}");
+        assert_eq!(result.times.len() as u64, cut.frames);
+
+        let area = cropped.crop.unwrap();
+        let mut compare = Command::new("ffmpeg");
+        compare.args(["-v", "info", "-ss", &format!("{}us", cut.seek_us), "-i"]);
+        compare.arg(&source.file).arg("-i").arg(&output);
+        let kept = format!("{}:{}:{}:{}", area.width, area.height, area.x, area.y);
+        compare.arg("-lavfi").arg(format!(
+            "[0:v]trim=end_frame=5,crop={kept}[a];[1:v]trim=end_frame=5[b];[a][b]psnr"
+        ));
+        let log = compare.args(["-f", "null", "-"]).output().unwrap().stderr;
+        let log = String::from_utf8_lossy(&log);
+        let average = log.split("average:").nth(1).unwrap_or_default();
+        let average = average.split_whitespace().next().unwrap_or_default();
+        let average = average.replace("inf", "99").parse::<f64>().unwrap_or(0.0);
+        assert!(average > 28.0, "{file:?} {position}: {average}");
+    }
+}
+
+#[test]
+fn a_join_in_the_middle_of_a_wave_does_not_click() {
+    let job = job("fades");
+    let source = Media::test("cfr.mp4");
+    let canvas = Canvas {
+        size: (320, 180),
+        fit: Fit::Letterbox,
+        rate: FrameRate::new(30, 1).unwrap(),
+    };
+    let sound = |name: &str, range, has_fades: bool| -> Vec<i32> {
+        let length = ClipLength {
+            frames: 30,
+            samples: 48_000,
+            fades: Fades {
+                start: has_fades,
+                end: has_fades,
+            },
+        };
+        let (cut, output) = (source.plan(range).unwrap(), job.join(name));
+        let args = ffmpeg::composite_clip(&source.source(), &cut, length, &canvas, X264, &output);
+        ffmpeg_run(args.unwrap());
+        let mut decode = Command::new("ffmpeg");
+        decode.args(["-v", "error", "-i"]).arg(&output);
+        decode.args(["-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"]);
+        let bytes = decode.output().unwrap().stdout;
+        let (samples, _) = bytes.as_chunks::<2>();
+        samples
+            .iter()
+            .map(|&two| i16::from_le_bytes(two).into())
+            .collect()
+    };
+    let (left, right) = ((1510, 2510), (3277, 4277));
+    let plain = [sound("a.mov", left, false), sound("b.mov", right, false)];
+    let faded = [sound("c.mov", left, true), sound("d.mov", right, true)];
+    let jump = |clips: &[Vec<i32>; 2]| (clips[1][0] - clips[0][47_999]).abs();
+    let steps = plain[0].windows(2).map(|two| (two[1] - two[0]).abs());
+    let usual = steps.max().unwrap();
+    assert!(jump(&plain) > 2 * usual, "{} {usual}", jump(&plain));
+    assert!(jump(&faded) <= usual, "{} {usual}", jump(&faded));
+    for (plain, faded) in plain.iter().zip(&faded) {
+        assert_eq!(faded.len(), 48_000);
+        assert_eq!(plain[240..47_760], faded[240..47_760]);
+    }
 }
 
 #[test]

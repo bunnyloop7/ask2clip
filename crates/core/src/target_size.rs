@@ -83,6 +83,7 @@ mod tests {
             short_edge,
             color: Color::Tagged,
             has_audio: true,
+            crop: None,
         };
         let cut = PreciseCut {
             seek_us: 0,

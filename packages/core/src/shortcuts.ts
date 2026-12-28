@@ -30,7 +30,8 @@ export type ShortcutAction =
   | { kind: 'delete_clip' }
   | { kind: 'move_clip'; direction: -1 | 1 }
   | { kind: 'undo' }
-  | { kind: 'redo' };
+  | { kind: 'redo' }
+  | { kind: 'toggle_shortcuts_help' };
 
 export function resolveShortcut(
   input: KeyInput,
@@ -107,6 +108,8 @@ export function resolveShortcut(
         return { kind: 'step_playback_rate', delta: -1 };
       case 'Period':
         return { kind: 'step_playback_rate', delta: 1 };
+      case 'Slash':
+        return { kind: 'toggle_shortcuts_help' };
       default:
         return null;
     }
@@ -145,4 +148,62 @@ export function resolveShortcut(
     default:
       return null;
   }
+}
+
+const MODIFIER_CODES = new Set([
+  'ShiftLeft',
+  'ShiftRight',
+  'ControlLeft',
+  'ControlRight',
+  'AltLeft',
+  'AltRight',
+  'MetaLeft',
+  'MetaRight',
+]);
+
+function keyTokenFromCode(code: string): string | null {
+  if (/^Key[A-Z]$/.test(code)) return code.slice(3);
+  if (/^Digit[0-9]$/.test(code)) return code.slice(5);
+  if (/^F(?:[1-9]|1[0-2])$/.test(code)) return code;
+  switch (code) {
+    case 'Space':
+      return 'Space';
+    case 'Minus':
+      return '-';
+    case 'Equal':
+      return '=';
+    case 'BracketLeft':
+      return '[';
+    case 'BracketRight':
+      return ']';
+    case 'Slash':
+      return '/';
+    case 'Period':
+      return '.';
+    case 'Comma':
+      return ',';
+    default:
+      return null;
+  }
+}
+
+/** Converts a physical key combination into a global-shortcut accelerator string. */
+export function recordAcceleratorFromKey(
+  input: Pick<
+    KeyInput,
+    'code' | 'ctrlKey' | 'altKey' | 'shiftKey' | 'metaKey' | 'isComposing' | 'keyCode'
+  >,
+  os: Os,
+): string | null {
+  if (input.isComposing || input.keyCode === 229 || MODIFIER_CODES.has(input.code)) return null;
+  const key = keyTokenFromCode(input.code);
+  if (!key) return null;
+  if (!input.ctrlKey && !input.altKey && !input.metaKey) return null;
+  const parts: string[] = [];
+  if (input.ctrlKey) parts.push('Ctrl');
+  if (input.altKey) parts.push(os === 'macos' ? 'Option' : 'Alt');
+  if (input.metaKey) parts.push(os === 'macos' ? 'Command' : 'Super');
+  if (input.shiftKey) parts.push('Shift');
+  parts.push(key);
+  return parts.join('+');
 }

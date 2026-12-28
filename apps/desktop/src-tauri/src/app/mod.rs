@@ -30,15 +30,21 @@ use ask2clip_core::doctor::{Doctor, ScanReport, SearchEnv};
 use ask2clip_core::dto::{
     AiMode, AiPreview, AiRequestKind, AiResult, AiSettings, AppError, AppStatus, Bootstrap,
     CacheLimits, CookieFiles, Cue, DetectSettings, ErrorCode, FeatureId, FeatureState, JobKind,
-    JobState, JobSummary, JsRuntime, LinkId, Locale, Os, Platform, QuickPrefs, Settings, ToolId,
-    ToolManager, ToolReport, ToolState, ToolStatus,
+    JobState, JobSummary, JsRuntime, LinkId, Locale, Os, Platform, QuickPrefs, Settings,
+    SourceInfo, ToolId, ToolManager, ToolReport, ToolState, ToolStatus,
 };
 use ask2clip_core::edl::ClipEdl;
 use ask2clip_core::jobs::{JobEngine, JobEvent, is_terminal};
-use ask2clip_core::media_pipeline::{QuickExportParams, SourceDescriptor, ToolRuntime};
-use ask2clip_core::preview::{CodecSupport, MediaEntry, MediaTokenStore, generate_media_token};
+use ask2clip_core::media_pipeline::{
+    QuickExportParams, RenewLookup, SavedLookup, SourceDescriptor, ToolRuntime,
+};
+use ask2clip_core::preview::{
+    CodecSupport, MediaEntry, MediaFile, MediaTokenStore, generate_media_token,
+};
 use ask2clip_core::process::CancelToken;
-use ask2clip_core::source::{ProbedSource, SourceRegistry};
+use ask2clip_core::source::{
+    NormalizedUrl, ProbedSource, RenewalTurn, SourceRegistry, SourceRenewals,
+};
 use ask2clip_core::storage::cache::{CacheKind, CacheStore, CacheUsage};
 use ask2clip_core::storage::log::{LogRing, RedactionConfig};
 use ask2clip_core::storage::safe_fs::compute_fingerprint;
@@ -111,6 +117,8 @@ struct AppInner {
     last_painted_show_id: Option<String>,
     session_id: String,
     media_tokens: MediaTokenStore,
+    /// Tokens of streamed videos by window, the newest last.
+    streams: HashMap<String, Vec<String>>,
     sources: SourceRegistry,
     codec_support: CodecSupport,
     quick_drafts: HashMap<String, QuickDraftEntry>,
@@ -127,6 +135,7 @@ struct AppInner {
 
 pub struct AppState {
     inner: Mutex<AppInner>,
+    source_renewals: SourceRenewals,
     job_engine: JobEngine,
     cache: CacheStore,
     vault: OsKeychainVault,
@@ -161,6 +170,7 @@ impl AppState {
                 last_painted_show_id: None,
                 session_id,
                 media_tokens: MediaTokenStore::default(),
+                streams: HashMap::new(),
                 sources: SourceRegistry::default(),
                 codec_support: CodecSupport::default(),
                 quick_drafts: HashMap::new(),
@@ -174,6 +184,7 @@ impl AppState {
                 logs,
                 ai,
             }),
+            source_renewals: SourceRenewals::default(),
             job_engine,
             cache,
             vault: OsKeychainVault,
@@ -249,7 +260,7 @@ impl AppState {
 
     pub fn register_media_file(
         &self,
-        path: PathBuf,
+        file: MediaFile,
         mime: &'static str,
     ) -> Result<String, AppError> {
         let token = generate_media_token()?;
@@ -258,12 +269,24 @@ impl AppState {
         inner.media_tokens.insert(
             token.clone(),
             MediaEntry {
-                path,
+                file,
                 mime,
                 session_id,
             },
         )?;
         Ok(token)
+    }
+
+    /// A streamed video holds its index in memory, so a window keeps only the one it shows and the
+    /// one before.
+    pub fn keep_newest_streams(&self, window_label: &str, token: &str) {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let tokens = inner.streams.entry(window_label.to_owned()).or_default();
+        tokens.push(token.to_owned());
+        while tokens.len() > 2 {
+            inner.media_tokens.remove(&tokens.remove(0));
+        }
     }
 
     pub fn codec_support(&self) -> CodecSupport {
@@ -286,6 +309,24 @@ impl AppState {
 
     pub fn cancel_job(&self, job_id: &str) -> bool {
         self.job_engine.cancel(job_id)
+    }
+
+    pub fn cancel_window_waveform(&self, window_label: &str) {
+        let key = format!("waveform:{window_label}");
+        let old = self.lock().active_requests.remove(&key);
+        if let Some(token) = old {
+            token.cancel();
+        }
+    }
+
+    pub fn replace_window_waveform_token(&self, window_label: &str) -> CancelToken {
+        let key = format!("waveform:{window_label}");
+        let next = CancelToken::default();
+        let old = self.lock().active_requests.insert(key, next.clone());
+        if let Some(token) = old {
+            token.cancel();
+        }
+        next
     }
 
     pub fn cancel_all_jobs(&self) {
@@ -384,20 +425,42 @@ impl AppState {
         self.lock().sources.get_fresh(source_key).cloned()
     }
 
-    pub fn source_descriptor(&self, source_key: &str) -> Option<SourceDescriptor> {
-        let probed = self.get_fresh_probed_source(source_key)?;
+    /// Whatever its age. Its media addresses may have expired.
+    pub fn get_probed_source(&self, source_key: &str) -> Option<ProbedSource> {
+        self.lock().sources.get(source_key).cloned()
+    }
+
+    pub fn recent_lookup(&self, url: &NormalizedUrl) -> Option<SourceInfo> {
+        self.lock().sources.recent_lookup(url)
+    }
+
+    pub fn wait_renewal_turn(
+        &self,
+        source_key: &str,
+        cancel: &CancelToken,
+    ) -> Result<RenewalTurn<'_>, AppError> {
+        self.source_renewals.wait_turn(source_key, cancel)
+    }
+
+    pub fn source_descriptor(
+        &self,
+        source_key: &str,
+        renew: RenewLookup,
+    ) -> Option<SourceDescriptor> {
+        let inner = self.lock();
+        let info = &inner.sources.get(source_key)?.info;
         Some(SourceDescriptor {
-            source_key: probed.info.source_key,
-            platform: probed.info.platform,
-            media_id: probed.info.media_id,
-            canonical_url: probed.info.url,
-            title: probed.info.title,
-            duration_ms: probed.info.duration_ms,
-            duration_precision: probed.info.duration_precision,
-            preview_tier: probed.info.preview_tier,
-            login_required: probed.info.login_required,
-            has_hdr: Some(probed.info.has_hdr),
-            raw_lookup_json: Some(probed.raw_json),
+            source_key: info.source_key.clone(),
+            platform: info.platform,
+            media_id: info.media_id.clone(),
+            canonical_url: info.url.clone(),
+            title: info.title.clone(),
+            duration_ms: info.duration_ms,
+            duration_precision: info.duration_precision,
+            preview_tier: info.preview_tier,
+            login_required: info.login_required,
+            has_hdr: Some(info.has_hdr),
+            saved_lookup: SavedLookup::Known(renew),
         })
     }
 
@@ -562,7 +625,7 @@ impl AppState {
                 _ => None,
             })
             .filter_map(|key| {
-                inner.sources.get_fresh(&key).map(|probed| {
+                inner.sources.get(&key).map(|probed| {
                     (
                         key.clone(),
                         ResolvedSourceInput {
@@ -589,7 +652,7 @@ impl AppState {
                 let props = result.proposals?;
                 let mut verified = Vec::new();
                 for p in props {
-                    if let Some(probed) = inner.sources.get_fresh(&p.source_key) {
+                    if let Some(probed) = inner.sources.get(&p.source_key) {
                         verified.push(VerifiedProposalInput {
                             proposal_id: p.proposal_id,
                             source: ResolvedSourceInput {
@@ -686,7 +749,7 @@ impl AppState {
             }
             if let Some(preferred_lang) = inner
                 .sources
-                .get_fresh(source_key)
+                .get(source_key)
                 .and_then(|p| p.info.subtitles.first())
                 .map(|sub| sub.lang.as_str())
                 && let Some(preferred_cues) = inner
@@ -993,7 +1056,7 @@ impl AppState {
                 }
                 let mut candidates = Vec::new();
                 for (i, key) in source_keys.iter().enumerate() {
-                    let probed = inner.sources.get_fresh(key).ok_or_else(|| AppError {
+                    let probed = inner.sources.get(key).ok_or_else(|| AppError {
                         code: ErrorCode::SourceNotProbed,
                         retryable: true,
                         detail_redacted: "source must be probed before AI analysis".into(),
@@ -1690,6 +1753,11 @@ pub fn show_quick(handle: &AppHandle, reason: &str) {
             "window://shown",
             serde_json::json!({ "show_id": show_id, "reason": reason }),
         );
+        // The window may have started to listen only after the scan at startup.
+        let state = handle.try_state::<AppState>();
+        if let Some(scan) = state.and_then(|state| state.cached_scan()) {
+            let _ = window.emit("doctor://changed", &scan.reports);
+        }
     }
 }
 

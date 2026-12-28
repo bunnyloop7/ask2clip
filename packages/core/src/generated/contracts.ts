@@ -50,6 +50,14 @@ export type Quality = "original" | { "max_short_edge": 2160 | 1440 | 1080 | 720 
 
 export type TargetSize = "mb10" | "mb25" | "mb50";
 
+export type Crop = { aspect: Aspect, 
+/**
+ * From 0 (left or top) to 1000 (right or bottom).
+ */
+position: number, };
+
+export type ExportFormat = "video" | "m4a" | "mp3" | "gif";
+
 export type SourceInfo = { source_key: string, platform: Platform, url: string, media_id: string, title: string, channel: string | null, sibling_count: number, duration_ms: number, duration_precision: DurationPrecision, start_hint_ms: number | null, thumb_token: string | null, has_storyboard: boolean, subtitles: Array<SubtitleTrack>, chapters: Array<Chapter>, heatmap: Array<HeatmapPoint> | null, short_edges: Array<number>, has_sdr: boolean, has_hdr: boolean, has_audio: boolean, est_bytes: number | null, 
 /**
  * Thousandths of a frame per second, as the platform states them.
@@ -78,7 +86,21 @@ export type Candidate = { source_key: string, title: string, channel: string | n
 
 export type CandidateDetail = "none" | "ready" | "failed";
 
-export type Cue = { start_ms: number, end_ms: number, text: string, };
+export type Cue = { start_ms: number, end_ms: number, text: string, 
+/**
+ * Only automatic captions say when each word starts.
+ */
+words?: Array<CueWord>, };
+
+export type CueWord = { start_ms: number, 
+/**
+ * The start of the next word, but at most 1.2 seconds after this one.
+ */
+end_ms: number, 
+/**
+ * With the space in front of it. All words together are the text of the cue.
+ */
+text: string, };
 
 export type EvidenceKind = "transcript" | "chapter";
 
@@ -146,7 +168,7 @@ export type TokenUsage = { input: number, output: number, };
 
 export type AppError = { code: ErrorCode, retryable: boolean, detail_redacted: string, };
 
-export type ErrorCode = "TOOL_NOT_FOUND" | "TOOL_UNSUPPORTED_VERSION" | "TOOL_REJECTED_SHIM" | "JS_RUNTIME_MISSING" | "DOCTOR_PLAN_EXPIRED" | "DOCTOR_BUSY" | "DOCTOR_COMMAND_FAILED" | "URL_UNSUPPORTED" | "URL_NOT_DETECTED" | "SOURCE_NOT_PROBED" | "SOURCE_UNAVAILABLE" | "SOURCE_FORMAT_UNAVAILABLE" | "SOURCE_RATE_LIMITED" | "SOURCE_BOT_CHECK" | "SOURCE_LOGIN_REQUIRED" | "SOURCE_LIVE_UNSUPPORTED" | "SOURCE_DRM_PROTECTED" | "SOURCE_GEO_BLOCKED" | "EXTRACTOR_FAILED" | "NETWORK_UNAVAILABLE" | "REQUEST_TIMED_OUT" | "REQUEST_CANCELLED" | "TOOL_OUTPUT_INVALID" | "TRANSCRIPT_UNAVAILABLE" | "RANGE_INVALID" | "DISK_SPACE_LOW" | "ENCODER_UNAVAILABLE" | "HDR_CONVERSION_UNAVAILABLE" | "PREVIEW_CODEC_UNSUPPORTED" | "JOB_CANCELLED" | "JOB_STALLED" | "INPUT_CHANGED_DURING_JOB" | "IDEMPOTENCY_KEY_CONFLICT" | "PROCESS_KILL_FAILED" | "ROLLBACK_INCOMPLETE" | "OUTPUT_VERIFY_FAILED" | "OUTPUT_WRITE_FAILED" | "EDL_INVALID" | "EDL_CORRUPTED" | "EDL_VERSION_UNSUPPORTED" | "EDL_REVISION_CONFLICT" | "AI_GATE_LOCKED" | "AI_CONSENT_REQUIRED" | "AI_DLP_BLOCKED" | "AI_PREVIEW_EXPIRED" | "AI_SCHEMA_REJECTED" | "AI_TRUNCATED" | "AI_PROPOSAL_STALE" | "AI_CONTEXT_TOO_SMALL" | "AI_PROVIDER_ERROR" | "KEYCHAIN_UNAVAILABLE" | "COOKIE_FILE_INVALID" | "SETTINGS_UNREADABLE" | "ONBOARDING_REQUIRED" | "SHORTCUT_REGISTRATION_FAILED" | "WINDOW_NOT_ALLOWED" | "INTERNAL_STATE_ERROR";
+export type ErrorCode = "TOOL_NOT_FOUND" | "TOOL_UNSUPPORTED_VERSION" | "TOOL_REJECTED_SHIM" | "JS_RUNTIME_MISSING" | "DOCTOR_PLAN_EXPIRED" | "DOCTOR_BUSY" | "DOCTOR_COMMAND_FAILED" | "URL_UNSUPPORTED" | "URL_NOT_DETECTED" | "SOURCE_NOT_PROBED" | "SOURCE_UNAVAILABLE" | "SOURCE_FORMAT_UNAVAILABLE" | "SOURCE_RATE_LIMITED" | "SOURCE_BOT_CHECK" | "SOURCE_LOGIN_REQUIRED" | "SOURCE_LIVE_UNSUPPORTED" | "SOURCE_DRM_PROTECTED" | "SOURCE_GEO_BLOCKED" | "EXTRACTOR_FAILED" | "NETWORK_UNAVAILABLE" | "REQUEST_TIMED_OUT" | "REQUEST_CANCELLED" | "TOOL_OUTPUT_INVALID" | "TRANSCRIPT_UNAVAILABLE" | "AUDIO_UNAVAILABLE" | "RANGE_INVALID" | "DISK_SPACE_LOW" | "ENCODER_UNAVAILABLE" | "HDR_CONVERSION_UNAVAILABLE" | "PREVIEW_CODEC_UNSUPPORTED" | "JOB_CANCELLED" | "JOB_STALLED" | "INPUT_CHANGED_DURING_JOB" | "IDEMPOTENCY_KEY_CONFLICT" | "PROCESS_KILL_FAILED" | "ROLLBACK_INCOMPLETE" | "OUTPUT_VERIFY_FAILED" | "OUTPUT_WRITE_FAILED" | "EDL_INVALID" | "EDL_CORRUPTED" | "EDL_VERSION_UNSUPPORTED" | "EDL_REVISION_CONFLICT" | "AI_GATE_LOCKED" | "AI_CONSENT_REQUIRED" | "AI_DLP_BLOCKED" | "AI_PREVIEW_EXPIRED" | "AI_SCHEMA_REJECTED" | "AI_TRUNCATED" | "AI_PROPOSAL_STALE" | "AI_CONTEXT_TOO_SMALL" | "AI_PROVIDER_ERROR" | "KEYCHAIN_UNAVAILABLE" | "COOKIE_FILE_INVALID" | "SETTINGS_UNREADABLE" | "ONBOARDING_REQUIRED" | "SHORTCUT_REGISTRATION_FAILED" | "WINDOW_NOT_ALLOWED" | "INTERNAL_STATE_ERROR";
 
 export type ClipEdl = { schema: "ask2clip/clip-edl", schema_version: 1, edl_id: string, rev: number, sources: Array<Source>, clips: Array<Clip>, 
 /**

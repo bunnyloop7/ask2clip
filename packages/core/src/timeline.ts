@@ -59,6 +59,22 @@ export function followTimelinePosition(
   return fitView(currentMs - span * 0.1, span, durationMs);
 }
 
+/** Moves a selected range while keeping its exact duration inside the video. */
+export function slipTimelineRange(
+  inMs: number,
+  outMs: number,
+  deltaMs: number,
+  durationMs: number,
+): { inMs: number; outMs: number } {
+  const total = Math.max(1, Math.floor(durationMs));
+  const clampedIn = Math.max(0, Math.min(total, Math.round(inMs)));
+  const clampedOut = Math.max(clampedIn, Math.min(total, Math.round(outMs)));
+  const span = clampedOut - clampedIn;
+  const maxStart = Math.max(0, total - span);
+  const nextIn = Math.max(0, Math.min(maxStart, Math.round(clampedIn + deltaMs)));
+  return { inMs: nextIn, outMs: nextIn + span };
+}
+
 /** The time of the next or previous frame, in whole milliseconds that lie inside this frame. */
 export function stepFrameMs(
   currentMs: number,

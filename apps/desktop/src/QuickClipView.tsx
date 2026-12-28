@@ -3,61 +3,81 @@ import {
   type AiResult,
   type AppError,
   type AppStatus,
+  adjustRangeBoundary,
   type Bootstrap,
+  CROP_ASPECTS,
+  type Crop,
   type Cue,
   type Cut,
   chapterToRange,
-  errorGuidance,
+  type ExportFormat,
+  extractDroppedUrls,
   formatCitation,
   formatTime,
+  GIF_MAX_MS,
   type Hit,
   isTargetInPreviewWindow,
+  isYtDlpOutdated,
   type JobSummary,
   loopPositionMs,
+  MAX_BOARD_CLIP_MS,
+  matchQuickExportPreset,
   messagesFor,
+  NEXT_PREVIEW_LEAD_MS,
   nextHeatmapPeak,
+  nextPlaybackJump,
   nudgeRangeEdge,
   PLAYBACK_RATES,
   type PlaybackRate,
   type PreviewWindow,
   parseTime,
   previewWindowForTarget,
+  QUICK_EXPORT_PRESETS,
   type Quality,
+  type QuickExportPreset,
+  type QuickExportPresetId,
   resolveShortcut,
   SHORT_EDGE_PRESETS,
   type ShortcutTargetKind,
   type SourceInfo,
   type StoryboardSprite,
+  savesAsMkv,
   snapRangeToCues,
   stepFrameMs,
   stepPlaybackRate,
   TARGET_SIZES,
   type TargetSize,
+  type ToolReport,
   targetSizeMaxMs,
+  upsertJob,
 } from '@ask2clip/core';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { type JobProgressView, JobStatusCard } from './components/JobStatusCard';
+import { CropFrame } from './components/CropFrame';
+import { ErrorAlert } from './components/ErrorAlert';
+import { JobList } from './components/JobList';
+import type { JobProgressView } from './components/JobStatusCard';
+import { ShortcutsModal } from './components/ShortcutsModal';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import {
   mediaUrlForToken,
   type TimelineProposalMarker,
+  type TimelineWaveform,
   TrimTimeline,
 } from './components/TrimTimeline';
+import {
+  type PreviewReadyEvent,
+  type PreviewWaveformEvent,
+  useNextPreview,
+  usePauseOnClose,
+  useStreamWaveform,
+} from './useNextPreview';
 
 interface DetectResult {
   url?: string;
   via: 'clipboard' | 'accessibility' | 'none';
   skipped?: 'protected' | 'denied' | 'busy';
-}
-
-interface PreviewReadyEvent {
-  source_key: string;
-  media_token: string;
-  path: 'native' | 'proxy';
-  window?: { in_ms: number; out_ms: number } | null;
-  media_origin_ms: number;
 }
 
 interface JobProgressEvent {
@@ -107,20 +127,25 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [quality, setQuality] = useState<Quality>(bootstrap.quick_prefs.quality);
   const [normalizeLoudness, setNormalizeLoudness] = useState(false);
   const [targetSize, setTargetSize] = useState<TargetSize | null>(null);
+  const [crop, setCrop] = useState<Crop | null>(null);
+  const [format, setFormat] = useState<ExportFormat>('video');
   const [playbackRate, setPlaybackRate] = useState<PlaybackRate>(1);
   const [abLoop, setAbLoop] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [currentMs, setCurrentMs] = useState(0);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [previewToken, setPreviewToken] = useState<string | null>(null);
-  const [previewPath, setPreviewPath] = useState<'native' | 'proxy' | null>(null);
+  const [previewPath, setPreviewPath] = useState<PreviewReadyEvent['path'] | null>(null);
   const [previewWindow, setPreviewWindow] = useState<PreviewWindow | null>(null);
   const [mediaOriginMs, setMediaOriginMs] = useState(0);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [waveform, setWaveform] = useState<TimelineWaveform | null>(null);
   const [storyboards, setStoryboards] = useState<StoryboardSprite[]>([]);
   const storyboardRequestRef = useRef('');
-  const [activeJob, setActiveJob] = useState<JobSummary | null>(null);
-  const [jobProgress, setJobProgress] = useState<JobProgressView | null>(null);
+  const [jobs, setJobs] = useState<JobSummary[]>([]);
+  const [jobProgressById, setJobProgressById] = useState<Record<string, JobProgressView>>({});
+  const [jobLabels, setJobLabels] = useState<Record<string, string>>({});
+  const [isYtDlpOld, setIsYtDlpOld] = useState(false);
   const [showTranscript, setShowTranscript] = useState(false);
   const [transcriptLang, setTranscriptLang] = useState('');
   const [cues, setCues] = useState<Cue[]>([]);
@@ -132,17 +157,35 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [aiResult, setAiResult] = useState<AiResult | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showChapters, setShowChapters] = useState(false);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [showShortcuts, setShowShortcuts] = useState(false);
 
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const sourceRef = useRef<SourceInfo | null>(null);
   const transcriptLangRef = useRef('');
-  const activeJobIdRef = useRef<string | null>(null);
   const pendingSeekMsRef = useRef<number | null>(null);
   const isScrubbingRef = useRef(false);
   const requestedWindowRef = useRef<PreviewWindow | null>(null);
   const activePreviewJobIdRef = useRef<string | null>(null);
+  const activeWaveformJobIdRef = useRef<string | null>(null);
   const previewPendingRef = useRef(false);
+  /** Play as soon as the requested part is there. */
+  const playWhenLoadedRef = useRef(false);
+  /** Unlike `paused`, still true when playback has just reached the end of the file. */
+  const wasPlayingRef = useRef(false);
+  /** The long video that has to be downloaded in parts, because streaming it failed. */
+  const notStreamableRef = useRef<string | null>(null);
+  const nextPreview = useNextPreview();
+  usePauseOnClose(videoRef, playWhenLoadedRef);
+  useStreamWaveform(
+    source,
+    previewPath === 'stream' && !playing,
+    currentMs,
+    activeWaveformJobIdRef,
+  );
   const pendingTranscriptJobIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -162,10 +205,17 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     outMs > inMs &&
     outMs <= source.duration_ms &&
     outMs - inMs >= 500;
-  const activeTargetSize = cut === 'precise' ? targetSize : null;
+  const isVideo = format === 'video';
+  const isSound = format === 'm4a' || format === 'mp3';
+  const activeTargetSize = isVideo && cut === 'precise' ? targetSize : null;
+  const activeCrop = isVideo && cut === 'precise' ? crop : null;
+  const canNormalize = isSound || (isVideo && cut === 'precise');
   const isTooLongForTarget =
     rangeValid && activeTargetSize !== null && outMs - inMs > targetSizeMaxMs(activeTargetSize);
-  const canExportClip = rangeValid && !isTooLongForTarget;
+  const isTooLongForGif = rangeValid && format === 'gif' && outMs - inMs > GIF_MAX_MS;
+  const canExportClip = rangeValid && !isTooLongForTarget && !isTooLongForGif;
+  const isTooLongForWorkbench = rangeValid && outMs - inMs > MAX_BOARD_CLIP_MS;
+  const canSendToWorkbench = rangeValid && !isTooLongForWorkbench;
 
   const persistPrefs = useCallback((nextCut: Cut, nextQuality: Quality) => {
     setCut(nextCut);
@@ -183,11 +233,30 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     if (prevJobId) {
       void invoke('job_cancel', { jobId: prevJobId });
     }
-  }, []);
+    nextPreview.drop();
+  }, [nextPreview]);
+
+  const showPreview = useCallback(
+    (ready: PreviewReadyEvent, nextWaveform: PreviewWaveformEvent | null) => {
+      activePreviewJobIdRef.current = null;
+      activeWaveformJobIdRef.current = ready.job_id ?? null;
+      previewPendingRef.current = false;
+      requestedWindowRef.current = null;
+      setPreviewToken(ready.media_token);
+      setPreviewPath(ready.path);
+      if (ready.window && ready.path !== 'stream') notStreamableRef.current = ready.source_key;
+      setPreviewWindow(ready.window ?? null);
+      setMediaOriginMs(ready.media_origin_ms);
+      setWaveform(nextWaveform);
+      setPreviewLoading(false);
+    },
+    [],
+  );
 
   const requestPreview = useCallback(
     async (info: SourceInfo, windowRange: PreviewWindow | null, forceProxy: boolean) => {
       cancelPendingPreview();
+      activeWaveformJobIdRef.current = null;
       previewPendingRef.current = true;
       requestedWindowRef.current = windowRange;
       setPreviewLoading(true);
@@ -196,6 +265,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           sourceKey: info.source_key,
           windowRange,
           forceProxy,
+          stream: notStreamableRef.current !== info.source_key,
         });
         if (previewPendingRef.current) {
           activePreviewJobIdRef.current = jobId;
@@ -215,8 +285,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   );
 
   const seekTo = useCallback(
-    (targetMs: number) => {
+    (targetMs: number, shouldPlay?: boolean) => {
       if (!source) return;
+      const video = videoRef.current;
+      const isPlaying = shouldPlay ?? (video !== null && !video.paused);
       const clamped = Math.max(0, Math.min(source.duration_ms, Math.round(targetMs)));
       isScrubbingRef.current = false;
       setCurrentMs(clamped);
@@ -224,7 +296,25 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         source.preview_tier === 'L' &&
         !isTargetInPreviewWindow(clamped, previewWindow, source.duration_ms)
       ) {
+        // A second jump, before the first one has arrived, must not end the playback.
+        playWhenLoadedRef.current =
+          isPlaying ||
+          (shouldPlay === undefined && previewPendingRef.current && playWhenLoadedRef.current);
+        video?.pause();
         pendingSeekMsRef.current = clamped;
+        const next = nextPreview.take(source.source_key, clamped, source.duration_ms);
+        if (next) {
+          cancelPendingPreview();
+          if (next.ready) {
+            showPreview(next.ready, next.waveform);
+          } else {
+            activePreviewJobIdRef.current = next.jobId;
+            previewPendingRef.current = true;
+            requestedWindowRef.current = next.window;
+            setPreviewLoading(true);
+          }
+          return;
+        }
         if (
           !previewPendingRef.current ||
           !isTargetInPreviewWindow(clamped, requestedWindowRef.current, source.duration_ms)
@@ -241,11 +331,22 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         setPreviewLoading(false);
       }
       pendingSeekMsRef.current = null;
-      if (videoRef.current) {
-        videoRef.current.currentTime = Math.max(0, (clamped - mediaOriginMs) / 1000);
+      playWhenLoadedRef.current = false;
+      if (video) {
+        video.currentTime = Math.max(0, (clamped - mediaOriginMs) / 1000);
+        if (isPlaying && video.paused) void video.play();
       }
     },
-    [cancelPendingPreview, mediaOriginMs, previewPath, previewWindow, requestPreview, source],
+    [
+      cancelPendingPreview,
+      mediaOriginMs,
+      nextPreview,
+      previewPath,
+      previewWindow,
+      requestPreview,
+      showPreview,
+      source,
+    ],
   );
 
   /** For a handle that is still moving: outside the loaded part, only the time follows. */
@@ -277,7 +378,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       const isPlaying = video !== null && !video.paused;
       const fromMs = isPlaying ? mediaOriginMs + video.currentTime * 1000 : currentMs;
       video?.pause();
-      seekTo(stepFrameMs(fromMs, info.fps_milli, delta, info.duration_ms));
+      seekTo(stepFrameMs(fromMs, info.fps_milli, delta, info.duration_ms), false);
     },
     [currentMs, mediaOriginMs, seekTo, source],
   );
@@ -318,15 +419,19 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       setNotice(null);
       setPendingSwitchUrl(null);
       setPreviewToken(null);
+      notStreamableRef.current = null;
       setPreviewPath(null);
       setPreviewWindow(null);
       setMediaOriginMs(0);
+      activeWaveformJobIdRef.current = null;
+      setWaveform(null);
       setStoryboards([]);
       setCues([]);
       setTranscriptHits([]);
       setAiPreview(null);
       setAiResult(null);
       pendingSeekMsRef.current = null;
+      playWhenLoadedRef.current = false;
       cancelPendingPreview();
       try {
         const info = await invoke<SourceInfo>('probe_source', {
@@ -335,6 +440,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           sourceKey: null,
         });
         setSource(info);
+        setCrop((prev) => prev && { ...prev, position: 500 });
         setTranscriptLang(info.subtitles[0]?.lang ?? '');
         const draft = await invoke<{ in_ms?: number; out_ms?: number } | null>('quick_draft_get', {
           sourceKey: info.source_key,
@@ -367,11 +473,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const restoreQuickJobs = useCallback(async () => {
     try {
       const list = await invoke<JobSummary[]>('job_list');
-      const latestQuick = [...list].reverse().find((j) => j.kind === 'quick_export');
-      if (latestQuick) {
-        activeJobIdRef.current = latestQuick.job_id;
-        setActiveJob(latestQuick);
-      }
+      setJobs(list.filter((job) => job.kind === 'quick_export'));
     } catch {
       // Non-fatal on startup.
     }
@@ -407,7 +509,6 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       if (!fullVideo && (!rangeValid || inMs === null || outMs === null)) return;
       setErrorCode(null);
       setNotice(null);
-      setJobProgress(null);
       const idempotencyKey = `qe_${source.source_key}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       try {
         const jobId = await invoke<string>('quick_export', {
@@ -416,16 +517,36 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           range: fullVideo ? null : { in_ms: inMs, out_ms: outMs },
           quality,
           cut,
-          normalizeLoudness: !fullVideo && cut === 'precise' && normalizeLoudness,
+          normalizeLoudness: !fullVideo && canNormalize && normalizeLoudness,
           targetSize: fullVideo ? null : activeTargetSize,
+          crop: fullVideo ? null : activeCrop,
+          format: fullVideo ? 'video' : format,
         });
-        activeJobIdRef.current = jobId;
+        const range = fullVideo
+          ? t.exportFull
+          : `${formatTime(inMs ?? 0)}–${formatTime(outMs ?? 0)}`;
+        setJobLabels((prev) => ({ ...prev, [jobId]: `${source.title} · ${range}` }));
       } catch (err: unknown) {
         setErrorCode(parseAppError(err));
       }
     },
-    [activeTargetSize, cut, inMs, normalizeLoudness, outMs, quality, rangeValid, source],
+    [
+      activeCrop,
+      activeTargetSize,
+      canNormalize,
+      cut,
+      format,
+      inMs,
+      normalizeLoudness,
+      outMs,
+      quality,
+      rangeValid,
+      source,
+      t.exportFull,
+    ],
   );
+
+  const openDoctor = () => void invoke('window_open_workbench', { route: 'doctor' });
 
   const runDetect = useCallback(
     async (preserveActiveWork: boolean) => {
@@ -463,6 +584,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         draft: { in_ms: inMs, out_ms: outMs },
       });
     }
+    playWhenLoadedRef.current = false;
+    videoRef.current?.pause();
     void invoke('window_hide_quick');
   }, [source, inMs, outMs]);
 
@@ -499,6 +622,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       const current = sourceRef.current;
       if (current && event.payload.source_key !== current.source_key) return;
       if (!previewPendingRef.current) return;
+      const expectedJobId = activePreviewJobIdRef.current;
+      if (expectedJobId && event.payload.job_id !== expectedJobId) return;
       const pending = pendingSeekMsRef.current;
       if (
         current?.preview_tier === 'L' &&
@@ -508,19 +633,23 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       ) {
         return;
       }
-      activePreviewJobIdRef.current = null;
-      previewPendingRef.current = false;
-      requestedWindowRef.current = null;
-      setPreviewToken(event.payload.media_token);
-      setPreviewPath(event.payload.path);
-      setPreviewWindow(event.payload.window ?? null);
-      setMediaOriginMs(event.payload.media_origin_ms);
-      setPreviewLoading(false);
+      showPreview(event.payload, null);
+    });
+    const unlistenWaveform = listen<PreviewWaveformEvent>('preview://waveform', (event) => {
+      const current = sourceRef.current;
+      if (!current || event.payload.source_key !== current.source_key) return;
+      if (event.payload.job_id && event.payload.job_id !== activeWaveformJobIdRef.current) {
+        return;
+      }
+      setWaveform({
+        start_ms: event.payload.start_ms,
+        end_ms: event.payload.end_ms,
+        peaks: event.payload.peaks,
+      });
     });
     const unlistenJob = listen<JobSummary>('job://state', (event) => {
       if (event.payload.kind === 'quick_export') {
-        activeJobIdRef.current = event.payload.job_id;
-        setActiveJob(event.payload);
+        setJobs((prev) => upsertJob(prev, event.payload));
         if (event.payload.error) {
           setErrorCode(event.payload.error.code);
         }
@@ -556,14 +685,19 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       }
     });
     const unlistenProg = listen<JobProgressEvent>('job://progress', (event) => {
-      if (activeJobIdRef.current && event.payload.job_id === activeJobIdRef.current) {
-        setJobProgress({
+      setJobProgressById((prev) => ({
+        ...prev,
+        [event.payload.job_id]: {
           stage: event.payload.stage,
           pct: event.payload.pct ?? null,
           bytes: event.payload.bytes ?? null,
           eta_s: event.payload.eta_s ?? null,
-        });
-      }
+        },
+      }));
+    });
+    const unlistenDoctor = listen<ToolReport[]>('doctor://changed', (event) => {
+      const ytDlp = event.payload.find((report) => report.tool === 'yt_dlp');
+      setIsYtDlpOld(isYtDlpOutdated(ytDlp?.version));
     });
     const unlistenAi = listen<{ request_id: string; state: string }>('ai://state', (event) => {
       if (event.payload.state === 'completed') {
@@ -578,11 +712,13 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     return () => {
       void unlistenShown.then((fn) => fn());
       void unlistenPreview.then((fn) => fn());
+      void unlistenWaveform.then((fn) => fn());
       void unlistenJob.then((fn) => fn());
       void unlistenProg.then((fn) => fn());
+      void unlistenDoctor.then((fn) => fn());
       void unlistenAi.then((fn) => fn());
     };
-  }, [restoreQuickJobs, runDetect]);
+  }, [restoreQuickJobs, runDetect, showPreview]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -592,6 +728,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (showShortcuts) return;
       const action = resolveShortcut(
         {
           code: event.code,
@@ -610,7 +747,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       event.preventDefault();
       switch (action.kind) {
         case 'close_quick':
-          hideQuick();
+          if (showShortcuts) {
+            setShowShortcuts(false);
+          } else {
+            hideQuick();
+          }
+          break;
+        case 'toggle_shortcuts_help':
+          setShowShortcuts((prev) => !prev);
           break;
         case 'toggle_ab_loop':
           setAbLoop((prev) => !prev);
@@ -619,7 +763,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           setPlaybackRate((prev) => stepPlaybackRate(prev, action.delta));
           break;
         case 'toggle_cut_mode':
-          persistPrefs(cut === 'fast' ? 'precise' : 'fast', quality);
+          if (isVideo) persistPrefs(cut === 'fast' ? 'precise' : 'fast', quality);
           break;
         case 'set_in':
           setActiveHandle('in');
@@ -646,7 +790,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         case 'toggle_play': {
           const el = videoRef.current;
           if (!el) break;
-          if (el.paused) void el.play();
+          if (previewPendingRef.current && pendingSeekMsRef.current !== null) {
+            playWhenLoadedRef.current = !playWhenLoadedRef.current;
+          } else if (el.paused) void el.play();
           else el.pause();
           break;
         }
@@ -660,7 +806,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           if (canExportClip) void startExport(false);
           break;
         case 'send_to_workbench':
-          if (rangeValid) void sendToWorkbench();
+          if (canSendToWorkbench) void sendToWorkbench();
           break;
         default:
           break;
@@ -672,16 +818,18 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     activeHandle,
     bootstrap.os,
     canExportClip,
+    canSendToWorkbench,
     currentMs,
     cut,
     hideQuick,
     inMs,
+    isVideo,
     outMs,
     persistPrefs,
     quality,
-    rangeValid,
     seekTo,
     sendToWorkbench,
+    showShortcuts,
     source,
     startExport,
     stepFrame,
@@ -715,18 +863,156 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     [aiResult, source],
   );
 
-  const guidance = errorCode ? errorGuidance(errorCode, bootstrap.locale) : null;
-  const showMkvWarning = cut === 'fast' && source?.original_container === 'mkv';
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), 3500);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const isMkv = source !== null && savesAsMkv(source.original_container, cut, quality);
+  const showMkvWarning = isVideo && isMkv;
   const qualityValue = quality === 'original' ? 'original' : String(quality.max_short_edge);
   const quickCoverage = aiResult?.coverage?.[0];
+  const hasAdvancedActive = activeTargetSize !== null || (canNormalize && normalizeLoudness);
+  const activePresetId = isVideo ? matchQuickExportPreset(cut, quality, targetSize) : null;
+  const presetLabel = (id: QuickExportPresetId): string => {
+    switch (id) {
+      case 'fast_original':
+        return t.presetFastOriginal;
+      case 'precise_1080':
+        return t.presetPrecise1080;
+      case 'share_10mb':
+        return t.presetShare10Mb;
+      case 'share_25mb':
+        return t.presetShare25Mb;
+    }
+  };
+  const applyPreset = (preset: QuickExportPreset) => {
+    persistPrefs(preset.cut, preset.quality);
+    setTargetSize(preset.targetSize);
+    setFormat('video');
+  };
+  const detectLabel =
+    detectVia === 'clipboard'
+      ? t.detectViaClipboard
+      : detectVia === 'accessibility'
+        ? t.detectViaAddressBar
+        : detectVia === 'none'
+          ? t.detectViaManual
+          : null;
+
+  const handleDropUrl = (event: React.DragEvent<HTMLElement>) => {
+    event.preventDefault();
+    setIsDragOver(false);
+    const raw =
+      event.dataTransfer.getData('text/uri-list') || event.dataTransfer.getData('text/plain');
+    const urls = extractDroppedUrls(raw, 1);
+    const dropped = urls[0];
+    if (!dropped) return;
+    if (sourceRef.current && sourceRef.current.url !== dropped.replace(/[?&]t=\d+$/i, '')) {
+      setPendingSwitchUrl(dropped);
+      return;
+    }
+    setUrlInput(dropped);
+    void loadSource(dropped);
+  };
+
+  /** Keeps the shown time, the loop and the parts of a long video in step with the player. */
+  const followPlayback = (video: HTMLVideoElement, hasEnded = false) => {
+    if (!source || pendingSeekMsRef.current !== null || isScrubbingRef.current) return;
+    const ms = mediaOriginMs + Math.round(video.currentTime * 1000);
+    setCurrentMs(ms);
+    const loop = abLoop && inMs !== null && outMs !== null ? { in_ms: inMs, out_ms: outMs } : null;
+    // `onEnded` follows and knows whether the video was playing.
+    if (video.ended && !hasEnded) return;
+    if (!hasEnded && loop) {
+      const target = loopPositionMs(ms, loop.in_ms, loop.out_ms);
+      if (target !== null) {
+        seekTo(target);
+        return;
+      }
+    }
+    const jump = nextPlaybackJump(ms, previewWindow, source.duration_ms, loop);
+    if (!jump) return;
+    if (hasEnded || (ms >= jump.atMs && !video.paused)) {
+      seekTo(jump.targetMs, true);
+    } else if (
+      !video.paused &&
+      jump.window &&
+      jump.atMs - ms <= NEXT_PREVIEW_LEAD_MS * playbackRate
+    ) {
+      nextPreview.prepare(source.source_key, jump.window, previewPath === 'proxy');
+    }
+  };
 
   return (
-    <main className="shell" data-window="quick">
+    <main
+      className="shell drop-shell"
+      data-window="quick"
+      onDragOver={(event) => {
+        if (
+          event.dataTransfer.types.includes('text/uri-list') ||
+          event.dataTransfer.types.includes('text/plain')
+        ) {
+          event.preventDefault();
+          if (!isDragOver) setIsDragOver(true);
+        }
+      }}
+      onDragLeave={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+        setIsDragOver(false);
+      }}
+      onDrop={handleDropUrl}
+    >
+      {isDragOver && <div className="drop-overlay">{t.dropUrlOverlay}</div>}
       <header className="header-row">
-        <h1>{t.quickTitle}</h1>
         <div className="row">
-          <span className="badge">{bootstrap.ai_destination ?? t.aiOff}</span>
-          {detectVia && <span className="badge">{detectVia}</span>}
+          <h1>{t.quickTitle}</h1>
+          {detectLabel && <span className="badge">{detectLabel}</span>}
+        </div>
+        <div className="row row-tight">
+          {isYtDlpOld && (
+            <button
+              type="button"
+              className="badge badge-btn badge-warn"
+              title={t.ytDlpOutdated}
+              onClick={openDoctor}
+            >
+              {t.ytDlpOutdatedBadge}
+            </button>
+          )}
+          <button
+            type="button"
+            className={`badge badge-btn ${bootstrap.ai_destination ? 'badge-accent' : ''}`}
+            onClick={() => void invoke('window_open_workbench', { route: 'settings' })}
+            title={t.aiOpenSettings}
+          >
+            {bootstrap.ai_destination ?? t.aiOff}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            title={`${t.shortcutsTitle} (?)`}
+            aria-label={t.shortcutsTitle}
+            onClick={() => setShowShortcuts(true)}
+          >
+            ?
+          </button>
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            onClick={() => void invoke('window_open_workbench', { route: 'settings' })}
+          >
+            {t.openSettings}
+          </button>
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            title={`${t.close} (Esc)`}
+            onClick={hideQuick}
+          >
+            {t.close}
+          </button>
         </div>
       </header>
 
@@ -738,6 +1024,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           <div className="row">
             <button
               type="button"
+              className="btn-primary btn-sm"
               onClick={() => {
                 const nextUrl = pendingSwitchUrl;
                 setPendingSwitchUrl(null);
@@ -747,7 +1034,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             >
               {t.replaceSourceAction}
             </button>
-            <button type="button" onClick={() => setPendingSwitchUrl(null)}>
+            <button type="button" className="btn-sm" onClick={() => setPendingSwitchUrl(null)}>
               {t.dismissBanner}
             </button>
           </div>
@@ -767,6 +1054,26 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           type="url"
           value={urlInput}
           onChange={(event) => setUrlInput(event.target.value)}
+          onPaste={(event) => {
+            const input = event.currentTarget;
+            const replacesAll =
+              input.value.trim() === '' ||
+              (input.selectionStart === 0 && input.selectionEnd === input.value.length);
+            if (!replacesAll) return;
+            const pasted = event.clipboardData.getData('text/plain');
+            const urls = extractDroppedUrls(pasted, 1);
+            const single = urls[0];
+            if (!single) return;
+            event.preventDefault();
+            setUrlInput(single);
+            if (probingId) return;
+            const cleanSingle = single.replace(/[?&]t=\d+$/i, '');
+            if (sourceRef.current) {
+              if (sourceRef.current.url !== cleanSingle) setPendingSwitchUrl(single);
+            } else {
+              void loadSource(single);
+            }
+          }}
           placeholder={t.urlPlaceholder}
           aria-label={t.urlPlaceholder}
         />
@@ -776,83 +1083,169 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         {probingId ? (
           <button
             type="button"
+            className="btn-danger"
             onClick={() => void invoke('request_cancel', { requestId: probingId })}
           >
             {t.cancel}
           </button>
         ) : (
-          <button type="submit">{t.probeSource}</button>
+          <button type="submit" className="btn-primary" disabled={!urlInput.trim()}>
+            {t.probeSource}
+          </button>
         )}
       </form>
 
-      {guidance && (
-        <section className="alert" role="alert">
-          <strong>{guidance.cause}</strong>
-          <span>{guidance.nextAction}</span>
+      {errorCode && (
+        <ErrorAlert
+          code={errorCode}
+          locale={bootstrap.locale}
+          isYtDlpOld={isYtDlpOld}
+          t={t}
+          onOpenDoctor={openDoctor}
+        />
+      )}
+      {notice && (
+        <div className="toast-bar" role="status">
+          <span>{notice}</span>
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            aria-label={t.dismissNotice}
+            onClick={() => setNotice(null)}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {probingId && (
+        <section className="loading-card" aria-busy="true">
+          <div className="header-row">
+            <span className="muted">{t.probingSource}</span>
+            <button
+              type="button"
+              className="btn-sm btn-danger"
+              onClick={() => void invoke('request_cancel', { requestId: probingId })}
+            >
+              {t.cancel}
+            </button>
+          </div>
+          <div className="progress-bar-track">
+            <div className="progress-bar-fill progress-indeterminate" />
+          </div>
         </section>
       )}
-      {notice && <p className="notice">{notice}</p>}
+
+      {!source && !probingId && (
+        <section className="empty-state">
+          <h2>{t.quickEmptyTitle}</h2>
+          <p className="muted">{t.quickEmptyHint}</p>
+          <div className="row wrap">
+            <kbd>{bootstrap.shortcut_global}</kbd>
+            <button
+              type="button"
+              className="btn-sm"
+              onClick={() => void invoke('window_open_workbench', { route: 'board' })}
+            >
+              {t.quickOpenWorkbench}
+            </button>
+          </div>
+        </section>
+      )}
 
       {source && (
         <section className="card">
           <div className="header-row">
-            <strong className="ellipsis" title={source.title}>
-              {source.title}
-            </strong>
-            <span className="mono">{formatTime(source.duration_ms)}</span>
+            <div className="grow" style={{ minWidth: 0 }}>
+              <div className="ellipsis" style={{ fontWeight: 600 }} title={source.title}>
+                {source.title}
+              </div>
+              {source.channel && <p className="muted ellipsis">{source.channel}</p>}
+            </div>
+            <div className="row row-tight">
+              {previewPath === 'proxy' && <span className="badge">{t.previewProxyActive}</span>}
+              <span className="badge mono">{formatTime(source.duration_ms)}</span>
+            </div>
           </div>
-          {source.channel && <p className="muted ellipsis">{source.channel}</p>}
 
           {previewLoading && <p className="muted">{t.previewLoading}</p>}
-          {previewPath === 'proxy' && <span className="badge">{t.previewProxyActive}</span>}
 
-          <video
-            ref={videoRef}
-            className="player"
-            controls
-            src={previewToken ? mediaUrlForToken(bootstrap.os, previewToken) : undefined}
-            poster={
-              source.thumb_token ? mediaUrlForToken(bootstrap.os, source.thumb_token) : undefined
-            }
-            onPlay={() => setPlaying(true)}
-            onPause={() => setPlaying(false)}
-            onLoadedMetadata={(event) => {
-              const target = pendingSeekMsRef.current;
-              if (target === null) return;
-              if (
-                source.preview_tier !== 'L' ||
-                isTargetInPreviewWindow(target, previewWindow, source.duration_ms)
-              ) {
-                event.currentTarget.currentTime = Math.max(0, (target - mediaOriginMs) / 1000);
-                pendingSeekMsRef.current = null;
+          <div className="crop-stage">
+            <video
+              ref={videoRef}
+              className="player"
+              controls
+              src={previewToken ? mediaUrlForToken(bootstrap.os, previewToken) : undefined}
+              poster={
+                source.thumb_token ? mediaUrlForToken(bootstrap.os, source.thumb_token) : undefined
               }
-            }}
-            onError={() => {
-              if (source && previewToken && previewPath !== 'proxy') {
-                pendingSeekMsRef.current ??= currentMs;
-                void requestPreview(
-                  source,
-                  source.preview_tier === 'L'
-                    ? (previewWindow ?? previewWindowForTarget(mediaOriginMs, source.duration_ms))
-                    : null,
-                  true,
-                );
-              }
-            }}
-            onTimeUpdate={(event) => {
-              if (pendingSeekMsRef.current !== null || isScrubbingRef.current) return;
-              const ms = mediaOriginMs + Math.round(event.currentTarget.currentTime * 1000);
-              setCurrentMs(ms);
-              if (abLoop && inMs !== null && outMs !== null) {
-                const target = loopPositionMs(ms, inMs, outMs);
-                if (target !== null) {
-                  seekTo(target);
+              onPlay={() => {
+                wasPlayingRef.current = true;
+                setPlaying(true);
+              }}
+              onPause={(event) => {
+                if (!event.currentTarget.ended) wasPlayingRef.current = false;
+                setPlaying(false);
+              }}
+              onEnded={(event) => {
+                if (!wasPlayingRef.current) return;
+                wasPlayingRef.current = false;
+                followPlayback(event.currentTarget, true);
+              }}
+              onLoadedMetadata={(event) => {
+                // A new file starts at normal speed.
+                event.currentTarget.playbackRate = playbackRate;
+                const target = pendingSeekMsRef.current;
+                if (target === null) return;
+                if (
+                  source.preview_tier !== 'L' ||
+                  isTargetInPreviewWindow(target, previewWindow, source.duration_ms)
+                ) {
+                  event.currentTarget.currentTime = Math.max(0, (target - mediaOriginMs) / 1000);
+                  pendingSeekMsRef.current = null;
+                  if (playWhenLoadedRef.current) {
+                    playWhenLoadedRef.current = false;
+                    void event.currentTarget.play();
+                  }
                 }
-              }
-            }}
-          >
-            <track kind="captions" />
-          </video>
+              }}
+              onError={() => {
+                if (source && previewPath === 'stream') {
+                  notStreamableRef.current = source.source_key;
+                  pendingSeekMsRef.current ??= currentMs;
+                  playWhenLoadedRef.current ||= wasPlayingRef.current;
+                  const target = pendingSeekMsRef.current;
+                  void requestPreview(
+                    source,
+                    previewWindowForTarget(target, source.duration_ms),
+                    false,
+                  );
+                  return;
+                }
+                if (source && previewToken && previewPath !== 'proxy') {
+                  pendingSeekMsRef.current ??= currentMs;
+                  void requestPreview(
+                    source,
+                    source.preview_tier === 'L'
+                      ? (previewWindow ?? previewWindowForTarget(mediaOriginMs, source.duration_ms))
+                      : null,
+                    true,
+                  );
+                }
+              }}
+              onTimeUpdate={(event) => followPlayback(event.currentTarget)}
+            >
+              <track kind="captions" />
+            </video>
+            {activeCrop && (
+              <CropFrame
+                videoRef={videoRef}
+                crop={activeCrop}
+                t={t}
+                onMove={(position) => setCrop({ ...activeCrop, position })}
+              />
+            )}
+          </div>
 
           <TrimTimeline
             key={source.source_key}
@@ -863,8 +1256,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             outMs={outMs ?? source.duration_ms}
             activeHandle={activeHandle}
             heatmap={source.heatmap}
+            waveform={waveform}
             chapters={source.chapters}
-            previewWindow={previewWindow}
+            previewWindow={previewPath === 'stream' ? null : previewWindow}
             storyboards={storyboards}
             markers={timelineMarkers}
             t={t}
@@ -875,6 +1269,19 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               setStartText(formatTime(nextIn));
               setEndText(formatTime(nextOut));
             }}
+            onSetIn={() => {
+              setActiveHandle('in');
+              setStartText(formatTime(Math.round(currentMs)));
+            }}
+            onSetOut={() => {
+              setActiveHandle('out');
+              setEndText(formatTime(Math.round(currentMs)));
+            }}
+            onStepFrame={stepFrame}
+            onPlaySelection={() => {
+              if (inMs === null) return;
+              seekTo(inMs, true);
+            }}
             onMarkerClick={(marker) => {
               setStartText(formatTime(marker.in_ms));
               setEndText(formatTime(marker.out_ms));
@@ -883,19 +1290,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           />
 
           <div className="row wrap">
-            {source.heatmap && source.heatmap.length > 0 && (
-              <>
-                <button type="button" onClick={() => jumpPeak(-1)}>
-                  {t.prevPeak}
-                </button>
-                <button type="button" onClick={() => jumpPeak(1)}>
-                  {t.nextPeak}
-                </button>
-              </>
-            )}
-            <label className="row">
-              <span>{t.playbackRate}</span>
+            <label className="row row-tight">
+              <span className="field-label">{t.playbackRate}</span>
               <select
+                className="select-sm"
                 value={playbackRate}
                 onChange={(event) => setPlaybackRate(Number(event.target.value) as PlaybackRate)}
               >
@@ -906,15 +1304,37 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 ))}
               </select>
             </label>
-            <button type="button" onClick={() => setAbLoop((prev) => !prev)}>
+            <button
+              type="button"
+              className={`pill-btn ${abLoop ? 'pill-active' : ''}`}
+              title={`${t.abLoop} (L)`}
+              onClick={() => setAbLoop((prev) => !prev)}
+            >
               {abLoop ? t.abLoopOn : t.abLoopOff}
             </button>
-            <button type="button" onClick={() => void copyCitation()}>
-              {t.copyCitation}
-            </button>
+            {source.heatmap && source.heatmap.length > 0 && (
+              <>
+                <button type="button" className="pill-btn" onClick={() => jumpPeak(-1)}>
+                  {t.prevPeak}
+                </button>
+                <button type="button" className="pill-btn" onClick={() => jumpPeak(1)}>
+                  {t.nextPeak}
+                </button>
+              </>
+            )}
+            {source.chapters.length > 0 && (
+              <button
+                type="button"
+                className={`pill-btn ${showChapters ? 'pill-active' : ''}`}
+                onClick={() => setShowChapters((prev) => !prev)}
+              >
+                {t.chapters} ({source.chapters.length})
+              </button>
+            )}
             {source.subtitles.length > 0 && (
               <button
                 type="button"
+                className={`pill-btn ${showTranscript ? 'pill-active' : ''}`}
                 onClick={() => {
                   const nextOpen = !showTranscript;
                   setShowTranscript(nextOpen);
@@ -926,17 +1346,243 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 {t.transcriptSection}
               </button>
             )}
+            <button type="button" className="pill-btn" onClick={() => void copyCitation()}>
+              {t.copyCitation}
+            </button>
           </div>
 
-          {source.chapters.length > 0 && (
-            <div className="chapters">
-              <span className="muted">{t.chapters}</span>
+          <div className="dock">
+            <div className="row wrap row-tight">
+              {QUICK_EXPORT_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={`pill-btn ${activePresetId === preset.id ? 'pill-active' : ''}`}
+                  onClick={() => applyPreset(preset)}
+                >
+                  {presetLabel(preset.id)}
+                </button>
+              ))}
+            </div>
+
+            <div className="header-row wrap">
+              <div className="row wrap">
+                <label className="row row-tight">
+                  <span className="field-label">{t.startTime}</span>
+                  <input
+                    className="mono time-input"
+                    value={startText}
+                    onFocus={() => setActiveHandle('in')}
+                    onChange={(e) => setStartText(e.target.value)}
+                  />
+                </label>
+                <span className="muted">–</span>
+                <label className="row row-tight">
+                  <span className="field-label">{t.endTime}</span>
+                  <input
+                    className="mono time-input"
+                    value={endText}
+                    onFocus={() => setActiveHandle('out')}
+                    onChange={(e) => setEndText(e.target.value)}
+                  />
+                </label>
+              </div>
+              <div className="row row-tight">
+                <select
+                  aria-label={t.exportFormat}
+                  value={format}
+                  onChange={(event) => setFormat(event.target.value as ExportFormat)}
+                >
+                  <option value="video">
+                    {t.formatVideo} · {isMkv ? 'MKV' : 'MP4'}
+                  </option>
+                  <option value="m4a">{t.formatSound} · M4A</option>
+                  <option value="mp3">{t.formatSound} · MP3</option>
+                  <option value="gif">GIF</option>
+                </select>
+                {format !== 'gif' && (
+                  <button
+                    type="button"
+                    className={`pill-btn ${showAdvanced ? 'pill-active' : ''}`}
+                    onClick={() => setShowAdvanced((prev) => !prev)}
+                  >
+                    {t.quickOptionsToggle}
+                    {hasAdvancedActive && <span className="dot-indicator" />}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {!rangeValid && <p className="warn">{t.invalidRange}</p>}
+
+            <div className="header-row wrap">
+              {isVideo ? (
+                <div className="row wrap">
+                  <fieldset
+                    className="segmented"
+                    aria-label={t.cutMode}
+                    title={`${t.shortcutToggleCut} (C)`}
+                  >
+                    <button
+                      type="button"
+                      className={`segmented-btn ${cut === 'fast' ? 'segmented-active' : ''}`}
+                      onClick={() => persistPrefs('fast', quality)}
+                    >
+                      {t.cutFast}
+                    </button>
+                    <button
+                      type="button"
+                      className={`segmented-btn ${cut === 'precise' ? 'segmented-active' : ''}`}
+                      onClick={() => persistPrefs('precise', quality)}
+                    >
+                      {t.cutPrecise}
+                    </button>
+                  </fieldset>
+                  <select
+                    aria-label={t.quality}
+                    value={qualityValue}
+                    onChange={(event) => {
+                      const raw = event.target.value;
+                      const next: Quality =
+                        raw === 'original'
+                          ? 'original'
+                          : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
+                      persistPrefs(cut, next);
+                    }}
+                  >
+                    <option value="original">{t.qualityOriginal}</option>
+                    {SHORT_EDGE_PRESETS.map((edge) => (
+                      <option key={edge} value={String(edge)}>
+                        {edge}p
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label={t.crop}
+                    title={cut === 'precise' ? t.crop : t.cropNeedsPrecise}
+                    disabled={cut !== 'precise'}
+                    value={activeCrop?.aspect ?? 'none'}
+                    onChange={(event) => {
+                      const aspect = CROP_ASPECTS.find((name) => name === event.target.value);
+                      setCrop(aspect ? { aspect, position: crop?.position ?? 500 } : null);
+                    }}
+                  >
+                    <option value="none">{t.cropNone}</option>
+                    {CROP_ASPECTS.map((aspect) => (
+                      <option key={aspect} value={aspect}>
+                        {aspect}
+                      </option>
+                    ))}
+                  </select>
+                  {activeCrop && (
+                    <input
+                      type="range"
+                      min={0}
+                      max={1000}
+                      step={10}
+                      aria-label={t.cropPosition}
+                      title={t.cropPosition}
+                      value={activeCrop.position}
+                      onChange={(event) =>
+                        setCrop({ ...activeCrop, position: Number(event.target.value) })
+                      }
+                    />
+                  )}
+                </div>
+              ) : (
+                <p className="muted">{isSound ? t.formatSoundHint : t.formatGifHint}</p>
+              )}
+
+              <div className="row wrap">
+                <button
+                  type="button"
+                  className="btn-primary"
+                  disabled={!canExportClip}
+                  title={`${t.exportClip} (${bootstrap.os === 'macos' ? '⌘' : 'Ctrl'}+Enter)`}
+                  onClick={() => void startExport(false)}
+                >
+                  {t.exportClip}
+                </button>
+                <button
+                  type="button"
+                  disabled={!canSendToWorkbench}
+                  title={isTooLongForWorkbench ? t.boardClipTooLong : `${t.sendToWorkbench} (W)`}
+                  onClick={() => void sendToWorkbench()}
+                >
+                  {t.sendToWorkbench}
+                </button>
+                {isVideo && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => void startExport(true)}
+                  >
+                    {t.exportFull}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {isTooLongForWorkbench && <p className="muted">{t.boardClipTooLong}</p>}
+
+            {isTooLongForTarget && activeTargetSize && (
+              <p className="warn">
+                {t.targetSizeTooLong} {formatTime(targetSizeMaxMs(activeTargetSize))}
+              </p>
+            )}
+            {isTooLongForGif && <p className="warn">{t.gifTooLong}</p>}
+            {showMkvWarning && <p className="warn">{t.mkvWarning}</p>}
+
+            {showAdvanced && format !== 'gif' && (
+              <div className="disclosure-body">
+                {isVideo && cut === 'fast' && <p className="muted">{t.cutFastHint}</p>}
+                {canNormalize && (
+                  <div className="row wrap">
+                    {isVideo && (
+                      <div className="row row-tight" title={t.targetSizeHint}>
+                        <span className="field-label">{t.targetSize}</span>
+                        <button
+                          type="button"
+                          className={`pill-btn ${targetSize === null ? 'pill-active' : ''}`}
+                          onClick={() => setTargetSize(null)}
+                        >
+                          {t.targetSizeNone}
+                        </button>
+                        {TARGET_SIZES.map((size) => (
+                          <button
+                            key={size.value}
+                            type="button"
+                            className={`pill-btn mono ${targetSize === size.value ? 'pill-active' : ''}`}
+                            onClick={() => setTargetSize(size.value)}
+                          >
+                            {size.megabytes} MB
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                    <label className="row" title={t.normalizeLoudnessHint}>
+                      <input
+                        type="checkbox"
+                        checked={normalizeLoudness}
+                        onChange={(e) => setNormalizeLoudness(e.target.checked)}
+                      />
+                      <span>{t.normalizeLoudnessLabel}</span>
+                    </label>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {showChapters && source.chapters.length > 0 && (
+            <div className="chapters disclosure-body">
               <div className="row wrap">
                 {source.chapters.map((chapter) => (
                   <button
                     key={`${chapter.start_ms}-${chapter.end_ms}`}
                     type="button"
-                    className="chip"
+                    className="pill-btn chip"
+                    title={chapter.title || formatTime(chapter.start_ms)}
                     onClick={() => {
                       const clamped = chapterToRange(chapter, source.duration_ms);
                       if (!clamped) return;
@@ -952,110 +1598,6 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             </div>
           )}
 
-          <div className="row wrap">
-            <label className="row">
-              <span>{t.startTime}</span>
-              <input
-                className="mono"
-                value={startText}
-                onFocus={() => setActiveHandle('in')}
-                onChange={(e) => setStartText(e.target.value)}
-              />
-            </label>
-            <label className="row">
-              <span>{t.endTime}</span>
-              <input
-                className="mono"
-                value={endText}
-                onFocus={() => setActiveHandle('out')}
-                onChange={(e) => setEndText(e.target.value)}
-              />
-            </label>
-          </div>
-          {!rangeValid && <p className="muted">{t.invalidRange}</p>}
-
-          <div className="row wrap">
-            <label className="row">
-              <span>{t.cutMode}</span>
-              <select
-                value={cut}
-                onChange={(event) => persistPrefs(event.target.value as Cut, quality)}
-              >
-                <option value="fast">{t.cutFast}</option>
-                <option value="precise">{t.cutPrecise}</option>
-              </select>
-            </label>
-            <label className="row">
-              <span>{t.quality}</span>
-              <select
-                value={qualityValue}
-                onChange={(event) => {
-                  const raw = event.target.value;
-                  const next: Quality =
-                    raw === 'original'
-                      ? 'original'
-                      : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
-                  persistPrefs(cut, next);
-                }}
-              >
-                <option value="original">{t.qualityOriginal}</option>
-                {SHORT_EDGE_PRESETS.map((edge) => (
-                  <option key={edge} value={String(edge)}>
-                    {edge}p
-                  </option>
-                ))}
-              </select>
-            </label>
-            {cut === 'precise' && (
-              <label className="row" title={t.targetSizeHint}>
-                <span>{t.targetSize}</span>
-                <select
-                  value={targetSize ?? 'none'}
-                  onChange={(event) => {
-                    const raw = event.target.value;
-                    setTargetSize(raw === 'none' ? null : (raw as TargetSize));
-                  }}
-                >
-                  <option value="none">{t.targetSizeNone}</option>
-                  {TARGET_SIZES.map((size) => (
-                    <option key={size.value} value={size.value}>
-                      {size.megabytes} MB
-                    </option>
-                  ))}
-                </select>
-              </label>
-            )}
-            {cut === 'precise' && (
-              <label className="row" title={t.normalizeLoudnessHint}>
-                <input
-                  type="checkbox"
-                  checked={normalizeLoudness}
-                  onChange={(e) => setNormalizeLoudness(e.target.checked)}
-                />
-                <span>{t.normalizeLoudnessLabel}</span>
-              </label>
-            )}
-          </div>
-          {cut === 'fast' && <p className="muted">{t.cutFastHint}</p>}
-          {isTooLongForTarget && activeTargetSize && (
-            <p className="warn">
-              {t.targetSizeTooLong} {formatTime(targetSizeMaxMs(activeTargetSize))}
-            </p>
-          )}
-          {showMkvWarning && <p className="warn">{t.mkvWarning}</p>}
-
-          <div className="row wrap">
-            <button type="button" disabled={!canExportClip} onClick={() => void startExport(false)}>
-              {t.exportClip}
-            </button>
-            <button type="button" onClick={() => void startExport(true)}>
-              {t.exportFull}
-            </button>
-            <button type="button" disabled={!rangeValid} onClick={() => void sendToWorkbench()}>
-              {t.sendToWorkbench}
-            </button>
-          </div>
-
           {showTranscript && (
             <TranscriptPanel
               cues={cues}
@@ -1064,8 +1606,11 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               currentMs={currentMs}
               playing={playing}
               durationMs={source.duration_ms}
+              inMs={inMs}
+              outMs={outMs}
               searchQuery={transcriptQuery}
               hits={transcriptHits}
+              rangeActionLabel={t.transcriptSelectRange}
               t={t}
               onSearchQueryChange={setTranscriptQuery}
               onRunLocalSearch={() => {
@@ -1086,6 +1631,28 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 setStartText(formatTime(nextIn));
                 setEndText(formatTime(nextOut));
                 seekTo(nextIn);
+              }}
+              onSetRangeStart={(nextIn) => {
+                const adjusted = adjustRangeBoundary(inMs, outMs, 'in', nextIn, source.duration_ms);
+                if (!adjusted) return;
+                setActiveHandle('in');
+                setStartText(formatTime(adjusted.inMs));
+                setEndText(formatTime(adjusted.outMs));
+                seekTo(adjusted.inMs);
+              }}
+              onSetRangeEnd={(nextOut) => {
+                const adjusted = adjustRangeBoundary(
+                  inMs,
+                  outMs,
+                  'out',
+                  nextOut,
+                  source.duration_ms,
+                );
+                if (!adjusted) return;
+                setActiveHandle('out');
+                setStartText(formatTime(adjusted.inMs));
+                setEndText(formatTime(adjusted.outMs));
+                seekTo(adjusted.outMs);
               }}
               onSnapCurrentRange={() => {
                 if (inMs === null || outMs === null) return;
@@ -1108,178 +1675,172 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             />
           )}
 
-          <div className="transcript-panel">
-            {bootstrap.ai_destination === null ? (
-              <div className="row">
-                <span className="muted">{t.aiOff}</span>
-                <button
-                  type="button"
-                  onClick={() => void invoke('window_open_workbench', { route: 'settings' })}
-                >
-                  {t.aiOpenSettings}
-                </button>
-              </div>
-            ) : (
-              <>
-                <form
-                  className="row"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    void requestQuickAiPreview(false);
-                  }}
-                >
-                  <input
-                    className="grow"
-                    value={aiIntent}
-                    onChange={(e) => setAiIntent(e.target.value)}
-                    placeholder={t.aiQuickPlaceholder}
-                    aria-label={t.aiQuickPlaceholder}
-                  />
-                  {aiRequestId ? (
-                    <button
-                      type="button"
-                      onClick={() => void invoke('ai_cancel', { requestId: aiRequestId })}
-                    >
-                      {t.aiCancelBtn}
-                    </button>
-                  ) : (
-                    <button type="submit" disabled={!aiIntent.trim()}>
-                      {t.aiPreviewBtn}
-                    </button>
-                  )}
-                </form>
-
-                {aiPreview && (
-                  <div className="job-card">
-                    <div className="row wrap">
-                      <span className="badge">
-                        {aiPreview.destination.provider}/{aiPreview.destination.model}
-                      </span>
-                      <span className="muted mono">~{aiPreview.est_tokens} tok</span>
-                      {aiPreview.redaction_count > 0 && (
-                        <span className="badge">redacted: {aiPreview.redaction_count}</span>
-                      )}
-                      {aiPreview.coverage[0] && (
-                        <span className="muted mono">
-                          {t.aiCoverageLabel}: {Math.round(aiPreview.coverage[0].cumulative_pct)}%
-                        </span>
-                      )}
-                    </div>
-                    <pre className="preview-payload mono">
-                      {aiPreview.payload_preview.slice(0, 500)}
-                    </pre>
-                    <div className="row">
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          try {
-                            const reqId = await invoke<string>('ai_submit', {
-                              previewId: aiPreview.preview_id,
-                            });
-                            setAiRequestId(reqId);
-                            setAiPreview(null);
-                            setErrorCode(null);
-                          } catch (err: unknown) {
-                            setErrorCode(parseAppError(err));
-                          }
-                        }}
-                      >
-                        {t.aiSubmitBtn}
-                      </button>
-                      <button type="button" onClick={() => setAiPreview(null)}>
-                        {t.cancel}
-                      </button>
-                    </div>
-                  </div>
+          {bootstrap.ai_destination !== null && (
+            <div className="transcript-panel">
+              <form
+                className="row"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void requestQuickAiPreview(false);
+                }}
+              >
+                <input
+                  className="grow"
+                  value={aiIntent}
+                  onChange={(e) => setAiIntent(e.target.value)}
+                  placeholder={t.aiQuickPlaceholder}
+                  aria-label={t.aiQuickPlaceholder}
+                />
+                {aiRequestId ? (
+                  <button
+                    type="button"
+                    className="btn-danger"
+                    onClick={() => void invoke('ai_cancel', { requestId: aiRequestId })}
+                  >
+                    {t.aiCancelBtn}
+                  </button>
+                ) : (
+                  <button type="submit" disabled={!aiIntent.trim()}>
+                    {t.aiPreviewBtn}
+                  </button>
                 )}
+              </form>
 
-                {aiResult && (
-                  <div className="tool-list">
-                    <div className="row wrap muted mono">
-                      {quickCoverage && (
-                        <span>
-                          {t.aiCoverageLabel}: {Math.round(quickCoverage.cumulative_pct)}%
-                        </span>
-                      )}
-                      {aiResult.actual_usage && (
-                        <span>
-                          {t.aiActualUsage}: {aiResult.actual_usage.input}/
-                          {aiResult.actual_usage.output}
-                        </span>
-                      )}
-                      {quickCoverage && quickCoverage.cumulative_pct < 99 && (
-                        <button type="button" onClick={() => void requestQuickAiPreview(true)}>
-                          {t.aiCheckMoreTranscript}
-                        </button>
-                      )}
-                    </div>
-                    {!aiResult.proposals || aiResult.proposals.length === 0 ? (
-                      <p className="muted">{t.aiNoProposals}</p>
-                    ) : (
-                      aiResult.proposals.map((prop) => (
-                        <div key={prop.proposal_id} className="hit-row wrap">
-                          <button
-                            type="button"
-                            className="pill-btn mono"
-                            onClick={() => {
-                              setStartText(formatTime(prop.in_ms));
-                              setEndText(formatTime(prop.out_ms));
-                              seekTo(prop.in_ms);
-                            }}
-                          >
-                            {formatTime(prop.in_ms)} – {formatTime(prop.out_ms)}
-                          </button>
-                          <strong className="ellipsis">{prop.label}</strong>
-                          <span className="muted">
-                            {t.aiConfidenceLabel}: {Math.round(prop.confidence * 100)}%
-                          </span>
-                          {prop.weak_evidence && <span className="warn">{t.aiWeakEvidence}</span>}
-                        </div>
-                      ))
+              {aiPreview && (
+                <div className="job-card">
+                  <div className="row wrap">
+                    <span className="badge badge-accent">
+                      {aiPreview.destination.provider}/{aiPreview.destination.model}
+                    </span>
+                    <span className="muted mono">~{aiPreview.est_tokens} tok</span>
+                    {aiPreview.redaction_count > 0 && (
+                      <span className="badge">redacted: {aiPreview.redaction_count}</span>
+                    )}
+                    {aiPreview.coverage[0] && (
+                      <span className="muted mono">
+                        {t.aiCoverageLabel}: {Math.round(aiPreview.coverage[0].cumulative_pct)}%
+                      </span>
                     )}
                   </div>
-                )}
-              </>
-            )}
-          </div>
+                  <pre className="preview-payload mono">
+                    {aiPreview.payload_preview.slice(0, 500)}
+                  </pre>
+                  <div className="row">
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      onClick={async () => {
+                        try {
+                          const reqId = await invoke<string>('ai_submit', {
+                            previewId: aiPreview.preview_id,
+                          });
+                          setAiRequestId(reqId);
+                          setAiPreview(null);
+                          setErrorCode(null);
+                        } catch (err: unknown) {
+                          setErrorCode(parseAppError(err));
+                        }
+                      }}
+                    >
+                      {t.aiSubmitBtn}
+                    </button>
+                    <button type="button" className="btn-sm" onClick={() => setAiPreview(null)}>
+                      {t.cancel}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {aiResult && (
+                <div className="tool-list">
+                  <div className="row wrap muted mono">
+                    {quickCoverage && (
+                      <span>
+                        {t.aiCoverageLabel}: {Math.round(quickCoverage.cumulative_pct)}%
+                      </span>
+                    )}
+                    {aiResult.actual_usage && (
+                      <span>
+                        {t.aiActualUsage}: {aiResult.actual_usage.input}/
+                        {aiResult.actual_usage.output}
+                      </span>
+                    )}
+                    {quickCoverage && quickCoverage.cumulative_pct < 99 && (
+                      <button
+                        type="button"
+                        className="btn-sm"
+                        onClick={() => void requestQuickAiPreview(true)}
+                      >
+                        {t.aiCheckMoreTranscript}
+                      </button>
+                    )}
+                  </div>
+                  {!aiResult.proposals || aiResult.proposals.length === 0 ? (
+                    <p className="muted">{t.aiNoProposals}</p>
+                  ) : (
+                    aiResult.proposals.map((prop) => (
+                      <div key={prop.proposal_id} className="hit-row wrap">
+                        <button
+                          type="button"
+                          className="pill-btn mono"
+                          onClick={() => {
+                            setStartText(formatTime(prop.in_ms));
+                            setEndText(formatTime(prop.out_ms));
+                            seekTo(prop.in_ms);
+                          }}
+                        >
+                          {formatTime(prop.in_ms)} – {formatTime(prop.out_ms)}
+                        </button>
+                        <strong className="ellipsis">{prop.label}</strong>
+                        <span className="muted">
+                          {t.aiConfidenceLabel}: {Math.round(prop.confidence * 100)}%
+                        </span>
+                        {prop.weak_evidence && <span className="warn">{t.aiWeakEvidence}</span>}
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          )}
         </section>
       )}
 
-      {activeJob && (
-        <JobStatusCard
-          job={activeJob}
-          progress={jobProgress}
-          t={t}
-          onCancel={(jobId) => void invoke('job_cancel', { jobId })}
-          onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
-          onCopy={(jobId) =>
-            invoke('job_copy_output', { jobId }).then(
-              () => true,
-              (err: unknown) => {
-                setErrorCode(parseAppError(err));
-                return false;
-              },
-            )
-          }
-        />
+      <JobList
+        jobs={jobs}
+        progressById={jobProgressById}
+        labels={jobLabels}
+        locale={bootstrap.locale}
+        t={t}
+        onCancel={(jobId) => void invoke('job_cancel', { jobId })}
+        onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
+        onCopy={(jobId) =>
+          invoke('job_copy_output', { jobId }).then(
+            () => true,
+            (err: unknown) => {
+              setErrorCode(parseAppError(err));
+              return false;
+            },
+          )
+        }
+      />
+
+      {(status?.active_jobs ?? 0) > 0 && (
+        <footer className="header-row">
+          <span className="muted mono">
+            {t.activeJobs}: {status?.active_jobs ?? 0}
+          </span>
+        </footer>
       )}
 
-      <footer className="header-row">
-        <span className="muted">
-          {t.activeJobs}: {status?.active_jobs ?? 0}
-        </span>
-        <div className="row">
-          <button
-            type="button"
-            onClick={() => void invoke('window_open_workbench', { route: 'settings' })}
-          >
-            {t.openSettings}
-          </button>
-          <button type="button" onClick={hideQuick}>
-            {t.close}
-          </button>
-        </div>
-      </footer>
+      <ShortcutsModal
+        open={showShortcuts}
+        scope="quick"
+        os={bootstrap.os}
+        globalShortcut={bootstrap.shortcut_global}
+        t={t}
+        onClose={() => setShowShortcuts(false)}
+      />
     </main>
   );
 }

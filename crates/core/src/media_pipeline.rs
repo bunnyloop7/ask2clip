@@ -1,28 +1,37 @@
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::runtime::Handle;
 
 use crate::dto::{
-    AppError, Cut, DurationPrecision, ErrorCode, JobState, Platform, PreviewTier, QcCheck,
-    QcCheckId, QcReceipt, QcResult, Quality, TargetSize,
+    AppError, Crop, Cut, DurationPrecision, ErrorCode, ExportFormat, JobState, Platform,
+    PreviewTier, QcCheck, QcCheckId, QcReceipt, QcResult, Quality, TargetSize,
 };
 use crate::engine::Args;
 use crate::engine::failure::{Private, Stage, ffmpeg_error, is_address_refused, ytdlp_error};
 use crate::engine::ffmpeg::{self, BudgetPass, Color, Encoder};
 use crate::engine::ffprobe::{self, MediaInfo, StreamKind};
-use crate::engine::progress::{DownloadLine, DownloadProgress, EncodeProgress, Encoded};
+use crate::engine::progress::{
+    DownloadLine, DownloadProgress, EncodeProgress, Encoded, ExpectedSize,
+};
 use crate::engine::ytdlp::{Fetch, Pick, YtDlp};
 use crate::jobs::engine::DEFAULT_STALL_TIMEOUT;
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind};
 use crate::loudness;
-use crate::preview::{CodecSupport, PreviewPath, decide_preview_path, preview_mime_for_ext};
+use crate::preview::{
+    CodecSupport, MediaFile, PreviewPath, decide_preview_path, preview_mime_for_ext,
+};
 use crate::process::{CancelToken, Finished, Running, STALL_SAMPLE, StallMonitor};
 use crate::qc::{ExtendedQcInput, evaluate_stream_start, run_extended_qc};
+use crate::remote_media::{RemoteMedia, single_file_address};
+use crate::sound_and_gif;
 use crate::source::SourceUrl;
 use crate::storage::cache::{CacheKey, CacheKind, CacheLease, CacheLookup, CacheStore};
 use crate::storage::{StoragePaths, now_utc_secs};
@@ -31,6 +40,11 @@ use crate::time::{PreciseCut, SourceFrame, TimeBase, precise_cut};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const LOUDNESS_MEASURE_TIMEOUT: Duration = Duration::from_secs(60);
+const WAVEFORM_TIMEOUT: Duration = Duration::from_secs(8);
+const WAVEFORM_SAMPLE_RATE: u32 = 1_000;
+const WAVEFORM_MAX_SECS: u32 = 600;
+const WAVEFORM_BUCKETS: usize = 200;
+const WAVEFORM_SILENCE_FLOOR: u16 = 64;
 /// Also has to cover the start of a file and the last pass over it, which show no progress.
 const FFMPEG_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// About one minute of libx264 on a common desktop processor.
@@ -44,6 +58,10 @@ const PRECISE_CUT_MARGIN_MS: u64 = 2_000;
 const L_PREVIEW_WINDOW_MS: u64 = 60_000;
 const AUDIO_COVERAGE_TOLERANCE_MS: u64 = 100;
 const APPROX_EOF_TOLERANCE_MS: u64 = 1_000;
+/// Metadata may round the length up, so only a larger gap means that a section was cut off.
+const SECTION_END_TOLERANCE_MS: u64 = 1_000;
+const MIN_PREVIEW_MS: u64 = 1_000;
+const NETWORK_RETRY_PAUSE: Duration = Duration::from_secs(2);
 
 static DOWNLOAD_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -127,17 +145,61 @@ pub(crate) fn run_ffmpeg(
     })
 }
 
-/// The bytes that a download has written so far.
+/// The bytes that a download has written so far. The saved lookup next to them does not count.
 fn written_bytes(folder: &Path) -> u64 {
     // The folder listing of Windows shows old sizes of open files, so every file is asked itself.
     fs::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
-        .filter_map(|entry| fs::metadata(entry.path()).ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_none_or(|extension| extension != "json"))
+        .filter_map(|path| fs::metadata(path).ok())
         .filter(fs::Metadata::is_file)
         .map(|file| file.len())
         .sum()
+}
+
+pub type RenewLookup = Arc<dyn Fn(&CancelToken) -> Result<Vec<u8>, AppError> + Send + Sync>;
+
+/// The output of an earlier lookup, which spares a download its own.
+#[derive(Clone, Default)]
+pub enum SavedLookup {
+    #[default]
+    Missing,
+    /// Read, and renewed if it has expired, only when something has to be downloaded. A job may
+    /// have waited in the queue until then.
+    Known(RenewLookup),
+}
+
+impl fmt::Debug for SavedLookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "Missing",
+            Self::Known(_) => "Known",
+        })
+    }
+}
+
+impl SavedLookup {
+    /// Without a result the download looks the video up itself.
+    fn load(&self, cancel: &CancelToken) -> Result<Option<Vec<u8>>, AppError> {
+        match self {
+            Self::Missing => Ok(None),
+            Self::Known(renew) => match renew(cancel) {
+                Ok(raw) => Ok(Some(raw)),
+                Err(error)
+                    if cancel.is_cancelled() || error.code == ErrorCode::SourceRateLimited =>
+                {
+                    Err(error)
+                }
+                Err(error) => {
+                    tracing::warn!(code = ?error.code, "could not renew the lookup");
+                    Ok(None)
+                }
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -152,7 +214,7 @@ pub struct SourceDescriptor {
     pub preview_tier: PreviewTier,
     pub login_required: bool,
     pub has_hdr: Option<bool>,
-    pub raw_lookup_json: Option<Vec<u8>>,
+    pub saved_lookup: SavedLookup,
 }
 
 #[derive(Debug, Clone)]
@@ -161,8 +223,12 @@ pub struct QuickExportParams {
     pub range: Option<(u64, u64)>,
     pub cut: Cut,
     pub quality: Quality,
+    /// `cut`, `quality` and `target_size` only matter for `Video`.
+    pub format: ExportFormat,
     /// Only for precise cuts.
     pub target_size: Option<TargetSize>,
+    /// Only for precise cuts.
+    pub crop: Option<Crop>,
     pub normalize_loudness: bool,
     pub cookie_file: Option<PathBuf>,
     pub output_dir: PathBuf,
@@ -176,6 +242,8 @@ pub struct QuickExportParams {
 pub enum PreviewReadyPath {
     Native,
     Proxy,
+    /// All of a long video, fetched as it plays.
+    Stream,
 }
 
 #[derive(Debug, Clone)]
@@ -183,6 +251,8 @@ pub struct PreviewParams {
     pub source: SourceDescriptor,
     pub window: Option<(u64, u64)>,
     pub force_proxy: bool,
+    /// Set if a long video may be shown without a download. Fetches its parts.
+    pub stream_on: Option<Handle>,
     pub codec_support: CodecSupport,
     pub tools: ToolRuntime,
     pub paths: StoragePaths,
@@ -190,16 +260,102 @@ pub struct PreviewParams {
 
 #[derive(Debug, Clone)]
 pub struct PreparedPreview {
-    pub file_path: PathBuf,
+    pub file: MediaFile,
     pub mime: &'static str,
     pub ready_path: PreviewReadyPath,
     pub media_origin_ms: u64,
     pub window: Option<(u64, u64)>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WaveformData {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub peaks: Vec<u16>,
+}
+
+/// Downsamples signed 16-bit little-endian mono PCM into normalized `0..=1000` peaks.
+pub fn bucket_pcm_s16le(pcm: &[u8], buckets: usize) -> Vec<u16> {
+    let sample_count = pcm.len() / 2;
+    if sample_count == 0 || buckets == 0 {
+        return Vec::new();
+    }
+    let count = buckets.min(sample_count);
+    let mut raw = Vec::with_capacity(count);
+    let mut max_peak = 0u16;
+    for i in 0..count {
+        let start = i * sample_count / count;
+        let end = ((i + 1) * sample_count / count).max(start + 1);
+        let mut bucket_peak = 0u16;
+        for idx in start..end {
+            let offset = idx * 2;
+            let sample = i16::from_le_bytes([pcm[offset], pcm[offset + 1]]);
+            let amp = sample.unsigned_abs();
+            if amp > bucket_peak {
+                bucket_peak = amp;
+            }
+        }
+        if bucket_peak > max_peak {
+            max_peak = bucket_peak;
+        }
+        raw.push(bucket_peak);
+    }
+    if max_peak < WAVEFORM_SILENCE_FLOOR {
+        return Vec::new();
+    }
+    raw.into_iter()
+        .map(|peak| ((u32::from(peak) * 1000) / u32::from(max_peak)).min(1000) as u16)
+        .collect()
+}
+
+/// Extracts normalized audio amplitude peaks from a prepared local preview file.
+/// Returns `None` cleanly on silent/video-only media, cancellation, or decode error.
+pub fn extract_preview_waveform(
+    ffmpeg_path: &Path,
+    media_path: &Path,
+    start_ms: u64,
+    workspace_dir: &Path,
+    cancel: &CancelToken,
+) -> Option<WaveformData> {
+    if cancel.is_cancelled() {
+        return None;
+    }
+    let running = Running::start(
+        ffmpeg_path,
+        ffmpeg::waveform_pcm(media_path, WAVEFORM_SAMPLE_RATE, WAVEFORM_MAX_SECS),
+        workspace_dir,
+    )
+    .ok()?;
+    let finished = running
+        .wait_for_output(cancel, Some(WAVEFORM_TIMEOUT))
+        .ok()?;
+    if !finished.status.success() {
+        return None;
+    }
+    let sample_count = (finished.stdout.len() / 2) as u64;
+    if sample_count == 0 {
+        return None;
+    }
+    let peaks = bucket_pcm_s16le(&finished.stdout, WAVEFORM_BUCKETS);
+    if peaks.is_empty() {
+        return None;
+    }
+    let audio_ms = sample_count
+        .saturating_mul(1_000)
+        .div_ceil(u64::from(WAVEFORM_SAMPLE_RATE));
+    Some(WaveformData {
+        start_ms,
+        end_ms: start_ms.saturating_add(audio_ms),
+        peaks,
+    })
+}
+
 pub fn quality_format_key(pick: Pick) -> String {
     match pick {
         Pick::Copy(Quality::Original) => "copy:original".into(),
+        Pick::Copy(quality @ Quality::MaxShortEdge(edge)) if quality.prefers_mp4() => {
+            format!("copy:{}:mp4", u32::from(edge))
+        }
         Pick::Copy(Quality::MaxShortEdge(edge)) => format!("copy:{}", u32::from(edge)),
         Pick::Encode(Quality::Original) => "encode:original".into(),
         Pick::Encode(Quality::MaxShortEdge(edge)) => format!("encode:{}", u32::from(edge)),
@@ -249,6 +405,10 @@ pub fn run_quick_export(
             retryable: false,
             detail_redacted: "export range is outside valid bounds".into(),
         });
+    }
+
+    if params.format != ExportFormat::Video {
+        return sound_and_gif::run(ctx, cache, params, params.format);
     }
 
     let precise_range = params.range.filter(|_| params.cut == Cut::Precise);
@@ -357,15 +517,8 @@ pub fn run_quick_export(
                     measured: Some(eff_out_ms as f64),
                 });
             }
-            if let Some(gap_ms) = cov.audio_lead_gap_ms
-                && gap_ms > AUDIO_COVERAGE_TOLERANCE_MS
-            {
-                checks.push(QcCheck {
-                    id: QcCheckId::AudioLeadGap,
-                    result: QcResult::Warn,
-                    reason: Some("audio starts after video keyframe".into()),
-                    measured: Some(gap_ms as f64 / 1000.0),
-                });
+            if params.cut == Cut::Precise {
+                checks.extend(audio_lead_gap(cov.audio_start_ms, in_ms));
             }
 
             match params.cut {
@@ -400,6 +553,7 @@ pub fn run_quick_export(
                         )
                     });
                     let real_in_ms = kf_ms.map_or(in_ms, |kf| kf.min(in_ms));
+                    checks.extend(audio_lead_gap(cov.audio_start_ms, real_in_ms));
                     let shift_ms = in_ms.saturating_sub(real_in_ms);
                     if shift_ms > 50 {
                         checks.push(QcCheck {
@@ -443,6 +597,10 @@ pub fn run_quick_export(
                             detail_redacted: "source color metadata cannot be safely converted"
                                 .into(),
                         })?;
+                    let src = params
+                        .crop
+                        .and_then(|crop| src.cropped(&info, crop.aspect.ratio(), crop.position))
+                        .unwrap_or(src);
                     if src.color == Color::Hdr && !params.tools.hdr_available {
                         return Err(AppError {
                             code: ErrorCode::HdrConversionUnavailable,
@@ -682,7 +840,7 @@ fn encode_and_check(
     Ok(())
 }
 
-fn run_encoder(
+pub(crate) fn run_encoder(
     ctx: &mut ItemContext<'_>,
     ffmpeg_path: &Path,
     args: Args,
@@ -774,6 +932,7 @@ pub fn run_prepare_preview(
                     }
                     CacheLookup::Changed(err) => return Err(err),
                     CacheLookup::Miss => {
+                        let saved = params.source.saved_lookup.load(ctx.cancel_token())?;
                         let (dl_path, fmt_id, ext) = download_source(
                             ctx,
                             &params.tools,
@@ -781,7 +940,8 @@ pub fn run_prepare_preview(
                             &source_url,
                             Pick::Copy(Quality::Original),
                             DownloadRange::Whole,
-                            params.source.raw_lookup_json.as_deref(),
+                            saved.as_deref(),
+                            &mut false,
                         )?;
                         let _ = cache.put(
                             CacheKind::Sources,
@@ -805,6 +965,9 @@ pub fn run_prepare_preview(
             prepare_playable_file(ctx, cache, &source_path, &ext, params, None, 0, &private)
         }
         PreviewTier::L => {
+            if let Some(whole) = open_stream(ctx, params)? {
+                return Ok(whole);
+            }
             let window = clamp_l_preview_window(params.window, params.source.duration_ms)
                 .ok_or_else(|| AppError {
                     code: ErrorCode::RangeInvalid,
@@ -839,16 +1002,30 @@ pub fn run_prepare_preview(
                 CacheLookup::Miss => {
                     ctx.set_stage(JobState::Fetching)?;
                     let _net = ctx.acquire_slot(SlotKind::Download)?;
-                    let (dl_path, fmt_id, ext) = download_source(
+                    let saved = params.source.saved_lookup.load(ctx.cancel_token())?;
+                    let (dl_path, fmt_id, ext, end_ms) = download_section(
                         ctx,
                         &params.tools,
                         &params.paths,
                         &source_url,
                         Pick::Preview,
-                        DownloadRange::Section(window.0, window.1),
-                        params.source.raw_lookup_json.as_deref(),
+                        window,
+                        saved.as_deref(),
                     )?;
                     drop(_net);
+                    // What is not there must be neither shown nor cached as a part of the window.
+                    let window = (window.0, end_ms.unwrap_or(window.1));
+                    if window.1 < window.0.saturating_add(MIN_PREVIEW_MS) {
+                        return Err(AppError {
+                            code: ErrorCode::NetworkUnavailable,
+                            retryable: true,
+                            detail_redacted: "preview section arrived empty".into(),
+                        });
+                    }
+                    let raw_key = CacheKey {
+                        range_ms: Some(window),
+                        ..raw_key
+                    };
 
                     let _ = cache.put(
                         CacheKind::Proxies,
@@ -892,6 +1069,44 @@ pub fn run_prepare_preview(
     }
 }
 
+/// `None` if the video cannot be played this way. Then a part of it is downloaded as usual.
+fn open_stream(
+    ctx: &ItemContext<'_>,
+    params: &PreviewParams,
+) -> Result<Option<PreparedPreview>, AppError> {
+    let source = &params.source;
+    let codecs = &params.codec_support;
+    let Some(runtime) = &params.stream_on else {
+        return Ok(None);
+    };
+    if source.platform != Platform::Youtube
+        || source.login_required
+        || params.force_proxy
+        || !(codecs.mp4_h264 && codecs.mp4_aac)
+    {
+        return Ok(None);
+    }
+    let saved = source.saved_lookup.load(ctx.cancel_token())?;
+    let Some(address) = saved.as_deref().and_then(single_file_address) else {
+        return Ok(None);
+    };
+    let media = match RemoteMedia::open(runtime, address) {
+        Ok(media) => media,
+        Err(error) => {
+            tracing::warn!(detail = %error.detail_redacted, "could not play without a download");
+            return Ok(None);
+        }
+    };
+    ctx.check_cancelled()?;
+    Ok(Some(PreparedPreview {
+        file: MediaFile::Remote(Arc::new(media)),
+        mime: "video/mp4",
+        ready_path: PreviewReadyPath::Stream,
+        media_origin_ms: 0,
+        window: Some((0, source.duration_ms)),
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_playable_file(
     ctx: &mut ItemContext<'_>,
@@ -929,7 +1144,7 @@ fn prepare_playable_file(
                 detail_redacted: "unsupported native preview container".into(),
             })?;
             Ok(PreparedPreview {
-                file_path: input_path.to_path_buf(),
+                file: MediaFile::Local(input_path.to_path_buf()),
                 mime,
                 ready_path: PreviewReadyPath::Native,
                 media_origin_ms,
@@ -949,7 +1164,7 @@ fn prepare_playable_file(
             };
             if let CacheLookup::Hit(hit) = cache.lookup(CacheKind::Proxies, &key, now_utc_secs()) {
                 return Ok(PreparedPreview {
-                    file_path: hit.lease.path().to_path_buf(),
+                    file: MediaFile::Local(hit.lease.path().to_path_buf()),
                     mime,
                     ready_path: PreviewReadyPath::Native,
                     media_origin_ms,
@@ -979,7 +1194,7 @@ fn prepare_playable_file(
                 _ => staged,
             };
             Ok(PreparedPreview {
-                file_path: final_path,
+                file: MediaFile::Local(final_path),
                 mime,
                 ready_path: PreviewReadyPath::Native,
                 media_origin_ms,
@@ -1008,7 +1223,7 @@ fn prepare_playable_file(
             };
             if let CacheLookup::Hit(hit) = proxy_lookup {
                 return Ok(PreparedPreview {
-                    file_path: hit.lease.path().to_path_buf(),
+                    file: MediaFile::Local(hit.lease.path().to_path_buf()),
                     mime: "video/mp4",
                     ready_path: PreviewReadyPath::Proxy,
                     media_origin_ms,
@@ -1052,7 +1267,7 @@ fn prepare_playable_file(
                 _ => staged,
             };
             Ok(PreparedPreview {
-                file_path: final_path,
+                file: MediaFile::Local(final_path),
                 mime: "video/mp4",
                 ready_path: PreviewReadyPath::Proxy,
                 media_origin_ms,
@@ -1104,6 +1319,7 @@ pub fn acquire_source_for_cut(
             pick,
             DownloadRange::WithCookies(&job_cookie),
             None,
+            &mut false,
         )?;
         let _ = fs::remove_file(&job_cookie);
         return Ok((dl_path, None));
@@ -1140,6 +1356,7 @@ pub fn acquire_source_for_cut(
                 CacheLookup::Hit(hit) => Ok((hit.lease.path().to_path_buf(), Some(hit.lease))),
                 CacheLookup::Changed(err) => Err(err),
                 CacheLookup::Miss => {
+                    let saved = source.saved_lookup.load(ctx.cancel_token())?;
                     let (dl_path, fmt_id, ext) = download_source(
                         ctx,
                         tools,
@@ -1147,7 +1364,8 @@ pub fn acquire_source_for_cut(
                         &source_url,
                         pick,
                         DownloadRange::Whole,
-                        source.raw_lookup_json.as_deref(),
+                        saved.as_deref(),
+                        &mut false,
                     )?;
                     if source.preview_tier == PreviewTier::S {
                         let _ = cache.put(
@@ -1218,14 +1436,15 @@ pub fn acquire_source_for_cut(
                 return Ok((hit.lease.path().to_path_buf(), Some(hit.lease)));
             }
 
-            let (dl_path, fmt_id, ext) = download_source(
+            let saved = source.saved_lookup.load(ctx.cancel_token())?;
+            let (dl_path, fmt_id, ext, _) = download_section(
                 ctx,
                 tools,
                 paths,
                 &source_url,
                 pick,
-                DownloadRange::Section(sec_from, sec_to),
-                source.raw_lookup_json.as_deref(),
+                (sec_from, sec_to),
+                saved.as_deref(),
             )?;
             let is_small =
                 fs::metadata(&dl_path).is_ok_and(|file| file.len() <= CACHED_SECTION_MAX_BYTES);
@@ -1259,6 +1478,72 @@ pub fn acquire_source_for_cut(
     }
 }
 
+/// Downloads a section again, once, if the connection broke off and left only a part of it. The
+/// last value is where the section ends when even then a part is missing.
+fn download_section(
+    ctx: &mut ItemContext<'_>,
+    tools: &ToolRuntime,
+    paths: &StoragePaths,
+    source_url: &SourceUrl,
+    pick: Pick,
+    (from_ms, to_ms): (u64, u64),
+    raw_lookup_json: Option<&[u8]>,
+) -> Result<(PathBuf, String, String, Option<u64>), AppError> {
+    let range = DownloadRange::Section(from_ms, to_ms);
+    let mut has_reconnected = false;
+    loop {
+        let (file, format_id, extension) = download_source(
+            ctx,
+            tools,
+            paths,
+            source_url,
+            pick,
+            range,
+            raw_lookup_json,
+            &mut has_reconnected,
+        )?;
+        let end_ms = section_end_ms(ctx, tools, &file)
+            .filter(|end| end.saturating_add(SECTION_END_TOLERANCE_MS) < to_ms);
+        if end_ms.is_none() || has_reconnected {
+            return Ok((file, format_id, extension, end_ms));
+        }
+        tracing::warn!(to_ms, end_ms, "section broke off");
+        let _ = fs::remove_file(&file);
+        has_reconnected = true;
+    }
+}
+
+/// `None` if the file does not tell. A video stream without any picture ends at 0.
+fn section_end_ms(ctx: &ItemContext<'_>, tools: &ToolRuntime, file: &Path) -> Option<u64> {
+    let (workspace, cancel) = (ctx.workspace_dir(), ctx.cancel_token());
+    let info = probe_media_info(&tools.ffprobe, file, workspace, cancel).ok()?;
+    let video = info.video.first()?;
+    let bounds = stream_bounds_ms(
+        video.start_us.or(info.start_us),
+        video.duration_us.or(info.duration_us),
+        &tools.ffprobe,
+        file,
+        StreamKind::Video,
+        video.time_base,
+        workspace,
+        cancel,
+    );
+    Some(bounds.map_or(0, |(_, end)| end))
+}
+
+fn pause(ctx: &ItemContext<'_>, length: Duration) -> Result<(), AppError> {
+    let began = Instant::now();
+    while began.elapsed() < length {
+        ctx.check_cancelled()?;
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+/// Tries again once with a fresh media address if the old one is refused, and once after a lost
+/// connection, unless `has_reconnected` says that this has happened before. Nothing else is
+/// repeated, above all not what the platform limits.
+#[allow(clippy::too_many_arguments)]
 fn download_source(
     ctx: &mut ItemContext<'_>,
     tools: &ToolRuntime,
@@ -1267,6 +1552,7 @@ fn download_source(
     pick: Pick,
     range: DownloadRange<'_>,
     raw_lookup_json: Option<&[u8]>,
+    has_reconnected: &mut bool,
 ) -> Result<(PathBuf, String, String), AppError> {
     let private = Private::default();
     let ytdlp_cache = paths.ytdlp_cache_dir();
@@ -1276,8 +1562,9 @@ fn download_source(
         .map(|(kind, path)| (*kind, path.as_path()));
     let ffmpeg_dir = tools.ffmpeg.parent();
 
-    for attempt in 0..2 {
-        let dl_dir = allocate_download_dir(ctx.workspace_dir())?;
+    let mut has_fresh_address = false;
+    let mut dl_dir = allocate_download_dir(ctx.workspace_dir())?;
+    loop {
         let ytdlp = YtDlp {
             js_runtime: js_ref,
             allow_remote_components: tools.allow_remote_components,
@@ -1287,7 +1574,7 @@ fn download_source(
             paced: false,
             bounded_requests: tools.bounded_requests,
         };
-        let lookup_file = if attempt == 0 {
+        let lookup_file = if !has_fresh_address {
             raw_lookup_json.and_then(|raw| {
                 let p = dl_dir.join("lookup.info.json");
                 fs::write(&p, raw).ok().map(|()| p)
@@ -1307,23 +1594,45 @@ fn download_source(
             DownloadRange::WithCookies(cookie) => Fetch::WithCookies(cookie),
         };
         let args = ytdlp.download(source_url, pick, fetch);
-        let is_section = matches!(range, DownloadRange::Section(_, _));
+        let section_ms = match range {
+            DownloadRange::Section(from_ms, to_ms) => Some(to_ms.saturating_sub(from_ms)),
+            _ => None,
+        };
         let finished_line: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
         let fin_clone = Arc::clone(&finished_line);
         let progress_tracker = Arc::new(Mutex::new(DownloadProgress::new(vec![None, None])));
         let prog_clone = Arc::clone(&progress_tracker);
         let reporter = ctx.progress_reporter();
-        // Sections come without any line until they are complete.
+        // Sections come without any line until they are complete, so their file tells how far they
+        // are.
         let watched = dl_dir.clone();
+        let expected: Arc<Mutex<Option<ExpectedSize>>> = Arc::default();
+        let watched_size = Arc::clone(&expected);
+        let watcher = ctx.progress_reporter();
+        let has_received = Arc::new(AtomicBool::new(false));
+        let is_received = Arc::clone(&has_received);
         let stall = StallMonitor::with_probe(DEFAULT_STALL_TIMEOUT, STALL_SAMPLE, move || {
-            written_bytes(&watched)
+            let bytes = written_bytes(&watched);
+            let is_complete = is_received.load(Ordering::Relaxed);
+            if let Some(length) = section_ms.filter(|_| bytes > 0 && !is_complete) {
+                let size = watched_size.lock().ok().and_then(|size| *size);
+                let share = size.map(|size| size.section_share(bytes, length));
+                watcher.report(JobState::Fetching, share, Some(bytes), None);
+            }
+            bytes
         });
         let res = ctx.run_process(&tools.yt_dlp, args, None, Some(stall), move |line| {
             if let Some(parsed) = DownloadLine::parse(line) {
                 match parsed {
+                    DownloadLine::Expected(size) => {
+                        if let Ok(mut guard) = expected.lock() {
+                            *guard = Some(size);
+                        }
+                    }
                     DownloadLine::Received(rec) => {
-                        if is_section {
-                            reporter.report(JobState::Fetching, None, Some(rec.bytes), None);
+                        if section_ms.is_some() {
+                            has_received.store(true, Ordering::Relaxed);
+                            reporter.report(JobState::Fetching, Some(1.0), Some(rec.bytes), None);
                         } else if let Ok(mut guard) = prog_clone.lock() {
                             let pct = guard.update(&rec);
                             let eta = rec
@@ -1349,11 +1658,25 @@ fn download_source(
         }
 
         if !res.status.success() {
-            if attempt == 0 && is_address_refused(&res.log) {
+            if !has_fresh_address && is_address_refused(&res.log) {
+                has_fresh_address = true;
                 let _ = fs::remove_dir_all(&dl_dir);
+                dl_dir = allocate_download_dir(ctx.workspace_dir())?;
                 continue;
             }
-            return Err(ytdlp_error(&res.log, &private));
+            let error = ytdlp_error(&res.log, &private);
+            if !*has_reconnected && error.code == ErrorCode::NetworkUnavailable {
+                *has_reconnected = true;
+                // A whole video goes on where it stopped. A section starts again.
+                if section_ms.is_some() {
+                    let _ = fs::remove_dir_all(&dl_dir);
+                    dl_dir = allocate_download_dir(ctx.workspace_dir())?;
+                }
+                tracing::warn!("connection lost, trying once more");
+                pause(ctx, NETWORK_RETRY_PAUSE)?;
+                continue;
+            }
+            return Err(error);
         }
 
         let marker = finished_line
@@ -1375,19 +1698,25 @@ fn download_source(
         }
         return Ok((candidate, marker.0, marker.1));
     }
-
-    Err(AppError {
-        code: ErrorCode::ExtractorFailed,
-        retryable: true,
-        detail_redacted: "download failed after refused-address retry".into(),
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoverageCheck {
     pub effective_out_ms: u64,
     pub eof_adjusted: bool,
-    pub audio_lead_gap_ms: Option<u64>,
+    pub audio_start_ms: Option<u64>,
+}
+
+/// A section may start with a picture that is older than its sound. That only matters if the cut
+/// starts there too.
+fn audio_lead_gap(audio_start_ms: Option<u64>, cut_start_ms: u64) -> Option<QcCheck> {
+    let gap_ms = audio_start_ms?.saturating_sub(cut_start_ms);
+    (gap_ms > AUDIO_COVERAGE_TOLERANCE_MS).then(|| QcCheck {
+        id: QcCheckId::AudioLeadGap,
+        result: QcResult::Warn,
+        reason: Some("audio starts after the picture".into()),
+        measured: Some(gap_ms as f64 / 1000.0),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1454,20 +1783,16 @@ pub fn verify_stream_coverage(
         }
     }
 
-    let audio_lead_gap_ms = if let Some(audio) = info.audio.first() {
-        let a_start_ms = audio
-            .start_us
-            .or(info.start_us)
-            .map(|us| u64::try_from(us.max(0)).unwrap_or(0) / 1000);
-        a_start_ms.map(|a_s| a_s.saturating_sub(v_start_ms))
-    } else {
-        None
-    };
+    let audio_start_ms = info
+        .audio
+        .first()
+        .and_then(|audio| audio.start_us.or(info.start_us))
+        .map(|us| u64::try_from(us.max(0)).unwrap_or(0) / 1000);
 
     Ok(CoverageCheck {
         effective_out_ms,
         eof_adjusted,
-        audio_lead_gap_ms,
+        audio_start_ms,
     })
 }
 
@@ -1675,7 +2000,7 @@ pub fn probe_keyframe_before_ms(
     run(Some((in_ms, in_ms.saturating_add(1_000)))).or_else(|| run(None))
 }
 
-fn replace_extension(name: &str, ext: &str) -> String {
+pub(crate) fn replace_extension(name: &str, ext: &str) -> String {
     match name.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => format!("{stem}.{ext}"),
         _ => format!("{name}.{ext}"),
@@ -1683,7 +2008,7 @@ fn replace_extension(name: &str, ext: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn find_tool(name: &str) -> PathBuf {
@@ -1698,7 +2023,7 @@ mod tests {
     }
 
     /// `yt-dlp` does not exist here, so whatever needs a download fails.
-    fn offline_tools() -> ToolRuntime {
+    pub(crate) fn offline_tools() -> ToolRuntime {
         ToolRuntime {
             yt_dlp: std::env::temp_dir().join("ask2clip_no_yt_dlp.exe"),
             ffmpeg: find_tool("ffmpeg"),
@@ -1714,7 +2039,34 @@ mod tests {
         }
     }
 
-    fn long_source() -> SourceDescriptor {
+    #[test]
+    fn only_a_rate_limit_keeps_a_failed_renewal_from_trying_the_address() {
+        let failing = |code| {
+            SavedLookup::Known(Arc::new(move |_: &CancelToken| {
+                Err(AppError {
+                    code,
+                    retryable: true,
+                    detail_redacted: "renewal failed".into(),
+                })
+            }))
+        };
+        let cancel = CancelToken::default();
+        let other = failing(ErrorCode::ExtractorFailed).load(&cancel);
+        assert_eq!(other.unwrap(), None);
+        let limited = failing(ErrorCode::SourceRateLimited).load(&cancel);
+        assert_eq!(limited.unwrap_err().code, ErrorCode::SourceRateLimited);
+    }
+
+    #[test]
+    fn sound_is_missing_only_if_it_starts_after_the_cut() {
+        assert_eq!(audio_lead_gap(Some(20_409), 24_500), None);
+        assert_eq!(audio_lead_gap(Some(24_590), 24_500), None);
+        assert_eq!(audio_lead_gap(None, 24_500), None);
+        let gap = audio_lead_gap(Some(27_500), 24_500).unwrap();
+        assert_eq!((gap.id, gap.measured), (QcCheckId::AudioLeadGap, Some(3.0)));
+    }
+
+    pub(crate) fn long_source() -> SourceDescriptor {
         SourceDescriptor {
             source_key: "youtube:aaaaaaaaaaa".into(),
             platform: Platform::Youtube,
@@ -1726,7 +2078,7 @@ mod tests {
             preview_tier: PreviewTier::L,
             login_required: false,
             has_hdr: Some(false),
-            raw_lookup_json: None,
+            saved_lookup: SavedLookup::Missing,
         }
     }
 
@@ -1746,7 +2098,7 @@ mod tests {
         assert!(status.success());
     }
 
-    fn run_job(
+    pub(crate) fn run_job(
         name: &str,
         mut work: impl FnMut(&mut ItemContext<'_>, &CacheStore, &StoragePaths) -> Result<(), AppError>,
     ) -> JobState {
@@ -1934,6 +2286,140 @@ mod tests {
         assert_eq!(state, JobState::Completed);
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Reply {
+        Whole,
+        /// Half of the answer, then the connection breaks.
+        Broken,
+        TooManyRequests,
+    }
+
+    /// Serves one file. `reply` gets the number of the request, from 1.
+    fn serve(file: Vec<u8>, reply: fn(usize) -> Reply) -> (u16, Arc<AtomicU64>) {
+        use std::io::{BufRead, BufReader, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let requests = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&requests);
+        let file = Arc::new(file);
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let (file, counter) = (Arc::clone(&file), Arc::clone(&counter));
+                thread::spawn(move || {
+                    let mut range = None;
+                    let mut lines = BufReader::new(stream.try_clone().unwrap()).lines();
+                    while let Some(Ok(line)) = lines
+                        .next()
+                        .filter(|line| line.as_ref().is_ok_and(|line| !line.is_empty()))
+                    {
+                        if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=")
+                        {
+                            let (from, to) = value.split_once('-').unwrap();
+                            range = Some((from.parse().unwrap(), to.parse().ok()));
+                        }
+                    }
+                    let number = counter.fetch_add(1, Ordering::Relaxed) + 1;
+                    let reply = reply(number as usize);
+                    let (from, to): (usize, Option<usize>) = range.unwrap_or((0, None));
+                    let to = to.unwrap_or(usize::MAX).min(file.len() - 1);
+                    let body = file.get(from..=to).unwrap_or_default();
+                    let head = match reply {
+                        Reply::TooManyRequests => "HTTP/1.1 429 Too Many Requests\r\n\
+                            Content-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_owned(),
+                        _ => format!(
+                            "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\n\
+                             Content-Length: {}\r\nContent-Range: bytes {from}-{to}/{}\r\n\
+                             Connection: close\r\n\r\n",
+                            body.len(),
+                            file.len()
+                        ),
+                    };
+                    let sent = match reply {
+                        Reply::Whole => body,
+                        Reply::Broken => &body[..body.len() / 2],
+                        Reply::TooManyRequests => &[],
+                    };
+                    let mut stream = stream;
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(sent);
+                });
+            }
+        });
+        (port, requests)
+    }
+
+    #[test]
+    #[ignore = "needs yt-dlp"]
+    fn sections_survive_a_lost_connection_but_do_not_press_a_limit() {
+        let mut tools = offline_tools();
+        tools.yt_dlp = find_tool("yt-dlp");
+        tools.bounded_requests = true;
+        for (name, reply, expected) in [
+            ("whole", (|_| Reply::Whole) as fn(usize) -> Reply, None),
+            (
+                "broken_once",
+                |number| match number {
+                    2 => Reply::Broken,
+                    _ => Reply::Whole,
+                },
+                None,
+            ),
+            (
+                "limited",
+                |_| Reply::TooManyRequests,
+                Some(ErrorCode::SourceRateLimited),
+            ),
+        ] {
+            let state = run_job(&format!("section_{name}"), |ctx, _, paths| {
+                let file = ctx.workspace_dir().join("served.mp4");
+                make_video(&tools.ffmpeg, &file, 20);
+                let bytes = fs::read(&file).unwrap();
+                let size = bytes.len();
+                let (port, requests) = serve(bytes, reply);
+                let lookup = serde_json::json!({
+                    "id": "aaaaaaaaaaa", "title": "Test", "extractor": "youtube",
+                    "extractor_key": "Youtube", "duration": 20,
+                    "webpage_url": format!("http://127.0.0.1:{port}/page"),
+                    "formats": [{
+                        "format_id": "1", "ext": "mp4", "protocol": "http", "filesize": size,
+                        "url": format!("http://127.0.0.1:{port}/served.mp4"),
+                        "vcodec": "avc1", "acodec": "mp4a", "width": 1280, "height": 720,
+                    }],
+                });
+                let source = long_source();
+                let url = SourceUrl::new(source.platform, &source.media_id, &source.canonical_url)
+                    .unwrap();
+                let result = download_section(
+                    ctx,
+                    &tools,
+                    paths,
+                    &url,
+                    Pick::Copy(Quality::Original),
+                    (4_000, 16_000),
+                    Some(lookup.to_string().as_bytes()),
+                );
+                match expected {
+                    None => {
+                        let (file, _, _, end_ms) = result?;
+                        assert_eq!(end_ms, None, "{name}");
+                        assert!(
+                            section_end_ms(ctx, &tools, &file).unwrap() >= 15_900,
+                            "{name}"
+                        );
+                    }
+                    Some(code) => {
+                        assert_eq!(result.unwrap_err().code, code, "{name}");
+                        assert_eq!(requests.load(Ordering::Relaxed), 1, "{name}");
+                    }
+                }
+                Ok(())
+            });
+            assert_eq!(state, JobState::Completed, "{name}");
+        }
+    }
+
     #[test]
     fn target_size_is_kept_with_sound_and_every_frame() {
         let tools = offline_tools();
@@ -2016,6 +2502,7 @@ mod tests {
         let mut file = fs::File::create(folder.join("source.mp4.part")).unwrap();
         assert_eq!(written_bytes(&folder), 0);
         file.write_all(&[0; 5000]).unwrap();
+        fs::write(folder.join("lookup.info.json"), [0; 700]).unwrap();
         assert_eq!(written_bytes(&folder), 5000);
         drop(file);
         fs::remove_dir_all(&folder).unwrap();
@@ -2198,10 +2685,11 @@ mod tests {
                 preview_tier: PreviewTier::L,
                 login_required: false,
                 has_hdr: Some(false),
-                raw_lookup_json: None,
+                saved_lookup: SavedLookup::Missing,
             },
             window: Some(window),
             force_proxy: true,
+            stream_on: None,
             codec_support: CodecSupport::default(),
             tools: ToolRuntime {
                 yt_dlp: PathBuf::from("yt-dlp-unused"),
@@ -2261,15 +2749,13 @@ mod tests {
         let prepared = result_holder.lock().unwrap().take().unwrap();
         assert_eq!(prepared.ready_path, PreviewReadyPath::Proxy);
         assert_eq!(prepared.mime, "video/mp4");
-        assert_ne!(prepared.file_path, cached_raw_path);
+        let MediaFile::Local(prepared_path) = &prepared.file else {
+            panic!("a forced proxy is a local file");
+        };
+        assert_ne!(*prepared_path, cached_raw_path);
 
-        let info = probe_media_info(
-            &ffprobe,
-            &prepared.file_path,
-            &root,
-            &CancelToken::default(),
-        )
-        .unwrap();
+        let info =
+            probe_media_info(&ffprobe, prepared_path, &root, &CancelToken::default()).unwrap();
         assert_eq!(info.video[0].codec, "h264");
 
         let _ = fs::remove_dir_all(&root);
@@ -2474,5 +2960,16 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bucket_pcm_s16le_normalizes_peaks_and_filters_silence() {
+        let silent = vec![0u8; 400];
+        assert!(bucket_pcm_s16le(&silent, 20).is_empty());
+
+        let samples: Vec<i16> = vec![0, 500, 0, -1000, 2000, 0, -4000, 0];
+        let pcm: Vec<u8> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+        let peaks = bucket_pcm_s16le(&pcm, 4);
+        assert_eq!(peaks, vec![125, 250, 500, 1000]);
     }
 }

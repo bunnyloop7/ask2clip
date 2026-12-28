@@ -1,8 +1,11 @@
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
 use ask2clip_core::preview::{
-    MAX_RANGE_CHUNK_BYTES, MediaTokenStore, parse_range_header, validate_media_request,
+    ByteRange, MAX_RANGE_CHUNK_BYTES, MediaFile, MediaTokenStore, parse_range_header,
+    validate_media_request,
 };
+use ask2clip_core::remote_media::RemoteMedia;
 use ask2clip_core::storage::safe_fs::open_file_no_follow;
 use tauri::http::{Request, Response, StatusCode, header};
 
@@ -12,6 +15,39 @@ const ALLOWED_ORIGINS: &[&str] = &[
     "https://tauri.localhost",
     "http://localhost:1420",
 ];
+
+enum Body<'a> {
+    Local(File),
+    Remote(&'a RemoteMedia),
+}
+
+impl Body<'_> {
+    fn length(&self) -> Option<u64> {
+        match self {
+            Self::Local(file) => file.metadata().ok().map(|meta| meta.len()),
+            Self::Remote(media) => Some(media.length()),
+        }
+    }
+
+    fn end_of_part(&self, first: u64, last: u64) -> u64 {
+        match self {
+            Self::Local(_) => last,
+            Self::Remote(media) => media.end_of_part(first, last),
+        }
+    }
+
+    fn read(&mut self, first: u64, last: u64) -> Option<Vec<u8>> {
+        match self {
+            Self::Local(file) => {
+                file.seek(SeekFrom::Start(first)).ok()?;
+                let mut bytes = vec![0; usize::try_from(last - first + 1).ok()?];
+                file.read_exact(&mut bytes).ok()?;
+                Some(bytes)
+            }
+            Self::Remote(media) => media.read(first, last).ok(),
+        }
+    }
+}
 
 pub fn handle_media_request(
     store: &MediaTokenStore,
@@ -78,13 +114,16 @@ pub fn serve_resolved_media_entry(
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok());
 
-    let Ok(mut file) = open_file_no_follow(&entry.path) else {
+    let mut body = match &entry.file {
+        MediaFile::Local(path) => match open_file_no_follow(path) {
+            Ok(file) => Body::Local(file),
+            Err(_) => return empty_response(404),
+        },
+        MediaFile::Remote(media) => Body::Remote(media),
+    };
+    let Some(total_len) = body.length() else {
         return empty_response(404);
     };
-    let Ok(meta) = file.metadata() else {
-        return empty_response(404);
-    };
-    let total_len = meta.len();
 
     let range_header = request
         .headers()
@@ -104,18 +143,18 @@ pub fn serve_resolved_media_entry(
         }
     };
 
+    let range = ByteRange {
+        end_inclusive: body.end_of_part(range.start, range.end_inclusive),
+        ..range
+    };
     let len = (range.end_inclusive - range.start + 1) as usize;
-    let body = if method == "HEAD" {
+    let bytes = if method == "HEAD" {
         Vec::new()
     } else {
-        if file.seek(SeekFrom::Start(range.start)).is_err() {
-            return empty_response(500);
+        match body.read(range.start, range.end_inclusive) {
+            Some(bytes) => bytes,
+            None => return empty_response(502),
         }
-        let mut buf = vec![0u8; len];
-        if file.read_exact(&mut buf).is_err() {
-            return empty_response(500);
-        }
-        buf
     };
 
     let mut builder = Response::builder()
@@ -140,7 +179,7 @@ pub fn serve_resolved_media_entry(
         builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, orig);
     }
 
-    builder.body(body).unwrap_or_else(|_| empty_response(500))
+    builder.body(bytes).unwrap_or_else(|_| empty_response(500))
 }
 
 fn empty_response(code: u16) -> Response<Vec<u8>> {

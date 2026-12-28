@@ -12,15 +12,22 @@ const FORMAT: &str = "bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]";
 const PREVIEW_FORMAT: &str = "b[ext=mp4][vcodec^=avc1][acodec!=none][height<=480]/\
     bv*[protocol^=m3u8][height<=480]+ba[protocol^=m3u8]/\
     b[height<=480]/bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]";
+/// Decides between formats of the same size: those that fit into MP4, and H.264 among them.
+const MP4_FIRST: &str = "vext,aext,vcodec:h264";
 const CONTAINERS: &str = "mp4/mkv";
 /// Read by [`super::progress`].
 const PROGRESS: &str = "download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s \
     %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s";
+/// FFmpeg gets sections and says nothing until the end, so their size has to be known before.
+const EXPECTED: &str = "before_dl:A2CE %(filesize,filesize_approx)s %(duration)s";
 const FINISHED: &str = "after_move:A2CF %(format_id)s %(ext)s";
 const SEARCH_RESULTS: u32 = 10;
 /// YouTube slows down a single long request. `yt-dlp` asks for pieces of this size itself, but
 /// leaves sections to FFmpeg.
-const SECTION_REQUEST: &str = "ffmpeg_i:-request_size 10485760";
+const SECTION_REQUEST: &str = "-request_size 10485760";
+/// FFmpeg gives up on a lost connection, and may even call the part it has a complete file. With
+/// this it goes on where it stopped, but not after an HTTP error.
+const SECTION_RECONNECT: &str = "-reconnect 1 -reconnect_delay_max 5";
 
 /// What all runs of `yt-dlp` have in common.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +69,9 @@ impl Pick {
             Quality::MaxShortEdge(edge) => format!("res:{}", u32::from(edge)),
         };
         match self {
+            Self::Copy(quality) if quality.prefers_mp4() => {
+                format!("{},fps,proto,{MP4_FIRST}", size(quality))
+            }
             Self::Copy(quality) => format!("{},fps,proto", size(quality)),
             Self::Encode(quality) => format!("hdr:SDR,{},fps,proto", size(quality)),
             Self::Preview => "hdr:SDR,res:480,fps,proto".to_owned(),
@@ -115,20 +125,26 @@ impl YtDlp<'_> {
 
     /// Writes `subs.<language>.vtt`. `None` if `language` is not a plain tag: `yt-dlp` reads the
     /// value as a pattern.
-    pub fn subtitles(&self, url: &SourceUrl, language: &str) -> Option<Args> {
+    pub fn subtitles(
+        &self,
+        url: &SourceUrl,
+        language: &str,
+        lookup: Option<&Path>,
+    ) -> Option<Args> {
         let is_tag = language.starts_with(|c: char| c.is_ascii_alphanumeric())
             && language != "all"
             && language
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
         is_tag.then(|| {
-            self.common(extractors(url.platform()))
+            let args = self
+                .common(extractors(url.platform()))
                 .with(["--skip-download", "--write-subs", "--write-auto-subs"])
                 .with(["--sub-langs", language, "--sub-format", "vtt"])
                 .with(["--extractor-args", "youtube:skip=translated_subs"])
                 .option("-P", self.job_dir)
-                .with(["-o", "subs.%(ext)s"])
-                .option("--", url.as_str())
+                .with(["-o", "subs.%(ext)s"]);
+            take_from(args, url, lookup)
         })
     }
 
@@ -150,12 +166,15 @@ impl YtDlp<'_> {
                 lookup,
             } => {
                 let section = format!("*{}-{}", seconds(from_ms), seconds(to_ms));
+                let mut input = format!("ffmpeg_i:{SECTION_RECONNECT}");
+                if self.bounded_requests && url.platform() == Platform::Youtube {
+                    input = format!("{input} {SECTION_REQUEST}");
+                }
                 args = args
                     .option("--download-sections", section)
-                    .with(["--downloader-args", "ffmpeg_o:-copyts"]);
-                if self.bounded_requests && url.platform() == Platform::Youtube {
-                    args = args.with(["--downloader-args", SECTION_REQUEST]);
-                }
+                    .with(["--downloader-args", "ffmpeg_o:-copyts"])
+                    .option("--downloader-args", input)
+                    .with(["--print", EXPECTED]);
                 lookup
             }
             Fetch::WithCookies(file) => {
@@ -165,10 +184,7 @@ impl YtDlp<'_> {
                 None
             }
         };
-        match lookup {
-            Some(file) => args.option("--load-info-json", file),
-            None => args.option("--", url.as_str()),
-        }
+        take_from(args, url, lookup)
     }
 
     fn common(&self, extractors: &str) -> Args {
@@ -206,6 +222,13 @@ impl YtDlp<'_> {
             args = args.with(["--sleep-requests", "1", "--sleep-subtitles", "2"]);
         }
         args
+    }
+}
+
+fn take_from(args: Args, url: &SourceUrl, lookup: Option<&Path>) -> Args {
+    match lookup {
+        Some(file) => args.option("--load-info-json", file),
+        None => args.option("--", url.as_str()),
     }
 }
 

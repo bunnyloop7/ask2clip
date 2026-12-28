@@ -1,11 +1,13 @@
 import * as fc from 'fast-check';
 import { describe, expect, test } from 'vitest';
 import {
+  adjustRangeBoundary,
   buildFixedFrame,
   chapterToRange,
   clampClipRange,
-  cuesToRange,
+  cropArea,
   describeCompositeOutput,
+  extractDroppedUrls,
   findActiveCueIndex,
   findHeatmapPeaks,
   formatCitation,
@@ -14,16 +16,33 @@ import {
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
   MIN_CLIP_MS,
+  matchQuickExportPreset,
   nextHeatmapPeak,
+  nextPlaybackJump,
   nudgeRangeEdge,
   PLAYBACK_RATES,
   previewWindowForTarget,
+  QUICK_EXPORT_PRESETS,
+  recordAcceleratorFromKey,
+  reorderBeforeClipId,
   resolveShortcut,
   sanitizeInlineText,
+  savesAsMkv,
   snapRangeToCues,
+  spansToRange,
+  splitHighlightSegments,
   stepPlaybackRate,
   storyboardTileAt,
 } from '../packages/core/src';
+
+test('says which exports become MKV', () => {
+  const upTo = (edge) => ({ max_short_edge: edge });
+  expect(savesAsMkv('mkv', 'fast', 'original')).toBe(true);
+  expect(savesAsMkv('mkv', 'fast', upTo(1440))).toBe(true);
+  expect(savesAsMkv('mkv', 'fast', upTo(1080))).toBe(false);
+  expect(savesAsMkv('mkv', 'precise', 'original')).toBe(false);
+  expect(savesAsMkv('mp4', 'fast', 'original')).toBe(false);
+});
 
 const baseKey = {
   code: 'KeyL',
@@ -157,20 +176,21 @@ describe('chapter and transcript cue range clamping', () => {
     expect(chapterToRange({ start_ms: 0, end_ms: 400, title: 'Too short' }, 10_000)).toBeNull();
   });
 
-  test('builds range from forward or reversed cue selection', () => {
+  test('builds range from a forward or reversed selection of lines or words', () => {
     const cues = [
       { start_ms: 1000, end_ms: 2500, text: 'first' },
       { start_ms: 2500, end_ms: 4200, text: 'second' },
       { start_ms: 4200, end_ms: 6000, text: 'third' },
     ];
-    expect(cuesToRange(cues, 2, 0, 10_000, MAX_BOARD_CLIP_MS)).toEqual({
+    expect(spansToRange(cues[2], cues[0], 10_000, MAX_BOARD_CLIP_MS)).toEqual({
       inMs: 1000,
       outMs: 6000,
       clamped: false,
       reasons: [],
     });
-    expect(cuesToRange(cues, -1, 1, 10_000)).toBeNull();
-    expect(cuesToRange(cues, 0, 5, 10_000)).toBeNull();
+    const word = { start_ms: 2700, end_ms: 2900 };
+    expect(spansToRange(word, word, 10_000)).toMatchObject({ inMs: 2700, outMs: 3200 });
+    expect(spansToRange(cues[0], word, 10_000)).toMatchObject({ inMs: 1000, outMs: 2900 });
   });
 
   test('clamped ranges always satisfy bounds and minimum length', () => {
@@ -276,6 +296,137 @@ describe('IME-safe shortcuts', () => {
       resolveShortcut({ ...baseKey, code: 'Tab', targetKind: 'none' }, 'workbench', 'macos'),
     ).toBeNull();
   });
+
+  test('resolves Shift+/ (?) to toggle_shortcuts_help and records global accelerators', () => {
+    expect(
+      resolveShortcut({ ...baseKey, code: 'Slash', shiftKey: true }, 'quick', 'macos'),
+    ).toEqual({ kind: 'toggle_shortcuts_help' });
+    expect(
+      resolveShortcut(
+        { ...baseKey, code: 'Slash', shiftKey: true, targetKind: 'text_input' },
+        'workbench',
+        'windows',
+      ),
+    ).toBeNull();
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'KeyC',
+          ctrlKey: true,
+          altKey: true,
+          shiftKey: false,
+          metaKey: false,
+          isComposing: false,
+        },
+        'macos',
+      ),
+    ).toBe('Ctrl+Option+C');
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'KeyC',
+          ctrlKey: true,
+          altKey: true,
+          shiftKey: false,
+          metaKey: false,
+          isComposing: false,
+        },
+        'windows',
+      ),
+    ).toBe('Ctrl+Alt+C');
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'KeyC',
+          ctrlKey: false,
+          altKey: false,
+          shiftKey: true,
+          metaKey: false,
+          isComposing: false,
+        },
+        'macos',
+      ),
+    ).toBeNull();
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'KeyK',
+          ctrlKey: false,
+          altKey: false,
+          shiftKey: true,
+          metaKey: true,
+          isComposing: false,
+        },
+        'macos',
+      ),
+    ).toBe('Command+Shift+K');
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'ControlLeft',
+          ctrlKey: true,
+          altKey: false,
+          shiftKey: false,
+          metaKey: false,
+          isComposing: false,
+        },
+        'macos',
+      ),
+    ).toBeNull();
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'KeyC',
+          ctrlKey: true,
+          altKey: true,
+          shiftKey: false,
+          metaKey: false,
+          isComposing: true,
+        },
+        'macos',
+      ),
+    ).toBeNull();
+    expect(
+      recordAcceleratorFromKey(
+        {
+          code: 'KeyC',
+          ctrlKey: true,
+          altKey: true,
+          shiftKey: false,
+          metaKey: false,
+          isComposing: false,
+          keyCode: 229,
+        },
+        'windows',
+      ),
+    ).toBeNull();
+  });
+});
+
+describe('transcript boundary adjustment helper', () => {
+  test('repairs missing, inverted, and over-length boundaries safely', () => {
+    expect(adjustRangeBoundary(null, null, 'in', 5_000, 60_000)).toEqual({
+      inMs: 5_000,
+      outMs: 60_000,
+    });
+    expect(adjustRangeBoundary(10_000, 12_000, 'in', 15_000, 60_000)).toEqual({
+      inMs: 15_000,
+      outMs: 15_500,
+    });
+    expect(adjustRangeBoundary(20_000, 25_000, 'out', 10_000, 60_000)).toEqual({
+      inMs: 9_500,
+      outMs: 10_000,
+    });
+    expect(adjustRangeBoundary(0, 60_000, 'in', 1_000, 3_600_000, MAX_BOARD_CLIP_MS)).toEqual({
+      inMs: 1_000,
+      outMs: 60_000,
+    });
+    expect(adjustRangeBoundary(0, 3_000_000, 'in', 0, 3_600_000, MAX_BOARD_CLIP_MS)).toEqual({
+      inMs: 0,
+      outMs: MAX_BOARD_CLIP_MS,
+    });
+    expect(adjustRangeBoundary(0, 100, 'in', 0, 400)).toBeNull();
+  });
 });
 
 describe('L-tier preview window navigation', () => {
@@ -310,6 +461,54 @@ describe('L-tier preview window navigation', () => {
     expect(isTargetInPreviewWindow(239_999, tail, 300_000)).toBe(false);
     expect(isTargetInPreviewWindow(300_000, tail, 300_000)).toBe(true);
     expect(isTargetInPreviewWindow(10_000, null, 300_000)).toBe(false);
+  });
+
+  test('plays a long video from one loaded part to the next', () => {
+    const parts = [];
+    let loaded = previewWindowForTarget(20_000, 200_000);
+    for (let jump = nextPlaybackJump(20_000, loaded, 200_000, null); jump; ) {
+      expect(jump.atMs).toBe(loaded.out_ms);
+      expect(isTargetInPreviewWindow(jump.targetMs, jump.window, 200_000)).toBe(true);
+      parts.push(jump.window);
+      loaded = jump.window;
+      jump = nextPlaybackJump(jump.targetMs, loaded, 200_000, null);
+    }
+    expect(parts).toEqual([
+      { in_ms: 65_000, out_ms: 125_000 },
+      { in_ms: 125_000, out_ms: 185_000 },
+      { in_ms: 140_000, out_ms: 200_000 },
+    ]);
+  });
+
+  test('loops over a range that is longer than a loaded part', () => {
+    const loop = { in_ms: 100_000, out_ms: 190_000 };
+    const first = previewWindowForTarget(100_000, 600_000);
+    const forward = nextPlaybackJump(120_000, first, 600_000, loop);
+    expect(forward).toEqual({
+      atMs: 145_000,
+      targetMs: 145_000,
+      window: { in_ms: 145_000, out_ms: 205_000 },
+    });
+    expect(nextPlaybackJump(150_000, forward.window, 600_000, loop)).toEqual({
+      atMs: 190_000,
+      targetMs: 100_000,
+      window: first,
+    });
+    const short = { in_ms: 100_000, out_ms: 110_000 };
+    expect(nextPlaybackJump(105_000, first, 600_000, short)).toEqual({
+      atMs: 110_000,
+      targetMs: 100_000,
+      window: null,
+    });
+  });
+
+  test('stops at the end of the video unless a loop ends there', () => {
+    const tail = { in_ms: 540_000, out_ms: 600_000 };
+    expect(nextPlaybackJump(590_000, tail, 600_000, null)).toBeNull();
+    expect(nextPlaybackJump(590_000, null, 600_000, null)).toBeNull();
+    const all = { in_ms: 0, out_ms: 600_000 };
+    expect(nextPlaybackJump(599_980, null, 600_000, all)?.targetMs).toBe(0);
+    expect(nextPlaybackJump(Number.NaN, tail, 600_000, null)).toBeNull();
   });
 });
 
@@ -386,5 +585,74 @@ describe('transcript sync, snap, handle nudging, storyboards, and composite pres
         container: 'mp4',
       }),
     ).toBe('1080×1350 (4:5) · 29.97fps · blur_pad');
+  });
+});
+
+describe('quick export presets and dropped URL parsing', () => {
+  test('matches every built-in preset and returns null for custom settings', () => {
+    for (const preset of QUICK_EXPORT_PRESETS) {
+      expect(matchQuickExportPreset(preset.cut, preset.quality, preset.targetSize)).toBe(preset.id);
+    }
+    expect(matchQuickExportPreset('precise', { max_short_edge: 720 }, null)).toBeNull();
+    expect(matchQuickExportPreset('fast', 'original', 'mb10')).toBe('fast_original');
+  });
+
+  test('extracts clean standalone https URLs and rejects prose, http, and oversized text', () => {
+    const raw = [
+      '# comment from uri-list',
+      'https://www.youtube.com/watch?v=EXAMPLE0001',
+      'http://insecure.example.com/v',
+      'check out https://www.youtube.com/watch?v=PROSE000001 in text',
+      'https://www.youtube.com/watch?v=EXAMPLE0001',
+      'https://x.com/i/status/1234567890',
+    ].join('\n');
+    expect(extractDroppedUrls(raw)).toEqual([
+      'https://www.youtube.com/watch?v=EXAMPLE0001',
+      'https://x.com/i/status/1234567890',
+    ]);
+    expect(extractDroppedUrls(`https://www.youtube.com/${'a'.repeat(9000)}`)).toEqual([]);
+  });
+
+  test('computes exact move_clip before_clip_id for drag reordering', () => {
+    const seq = ['a', 'b', 'c', 'd'];
+    expect(reorderBeforeClipId(seq, 'a', 'b', true)).toBe('c');
+    expect(reorderBeforeClipId(seq, 'a', 'd', true)).toBeNull();
+    expect(reorderBeforeClipId(seq, 'd', 'a', false)).toBe('a');
+    expect(reorderBeforeClipId(seq, 'a', 'b', false)).toBeUndefined();
+    expect(reorderBeforeClipId(seq, 'b', 'b', true)).toBeUndefined();
+  });
+
+  test('splits plain text highlight segments safely across multiple terms', () => {
+    expect(splitHighlightSegments('Hello World hello', 'hello world')).toEqual([
+      { offset: 0, text: 'Hello', matched: true },
+      { offset: 5, text: ' ', matched: false },
+      { offset: 6, text: 'World', matched: true },
+      { offset: 11, text: ' ', matched: false },
+      { offset: 12, text: 'hello', matched: true },
+    ]);
+    expect(splitHighlightSegments('<script>alert(1)</script>', 'script')).toEqual([
+      { offset: 0, text: '<', matched: false },
+      { offset: 1, text: 'script', matched: true },
+      { offset: 7, text: '>alert(1)</', matched: false },
+      { offset: 18, text: 'script', matched: true },
+      { offset: 24, text: '>', matched: false },
+    ]);
+    expect(splitHighlightSegments('No match here', '   ')).toEqual([
+      { offset: 0, text: 'No match here', matched: false },
+    ]);
+  });
+});
+
+describe('crop', () => {
+  test('keeps the largest part and moves along the free side', () => {
+    const wide = (position) => cropArea(1600, 900, { aspect: '9:16', position });
+    expect(wide(0)).toEqual({ x: 0, y: 0, width: 506.25, height: 900 });
+    expect(wide(1000).x).toBe(1600 - 506.25);
+    expect(cropArea(900, 1600, { aspect: '1:1', position: 500 })).toEqual({
+      x: 0,
+      y: 350,
+      width: 900,
+      height: 900,
+    });
   });
 });

@@ -1,4 +1,14 @@
-import { formatTime, type JobSummary, type MessageCatalog, type QcCheck } from '@ask2clip/core';
+import {
+  errorGuidance,
+  formatTime,
+  isJobFinished,
+  type JobKind,
+  type JobSummary,
+  type Locale,
+  type MessageCatalog,
+  type QcCheck,
+  type QcCheckId,
+} from '@ask2clip/core';
 import { useState } from 'react';
 
 export interface JobProgressView {
@@ -10,6 +20,9 @@ export interface JobProgressView {
 
 export interface JobStatusCardProps {
   job: JobSummary;
+  /** Shown until there is a file name. */
+  label?: string;
+  locale: Locale;
   progress: JobProgressView | null;
   t: MessageCatalog;
   onCancel: (jobId: string) => void;
@@ -18,14 +31,6 @@ export interface JobStatusCardProps {
   onCopy: (jobId: string) => Promise<boolean>;
   onRetryFailed?: (jobId: string) => void;
 }
-
-const TERMINAL_STATES = new Set([
-  'COMPLETED',
-  'PARTIALLY_COMPLETED',
-  'FAILED',
-  'CANCELLED',
-  'ROLLBACK_INCOMPLETE',
-]);
 
 function formatBytesShort(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -40,8 +45,101 @@ function summarizeQc(checks: readonly QcCheck[]): { warnings: QcCheck[]; failure
   };
 }
 
+function labelJobKind(kind: JobKind, t: MessageCatalog): string {
+  switch (kind) {
+    case 'quick_export':
+      return t.jobKindQuickExport;
+    case 'board_individual':
+      return t.jobKindBoardIndividual;
+    case 'board_composite':
+      return t.jobKindBoardComposite;
+    default:
+      return kind;
+  }
+}
+
+function labelJobState(state: string, t: MessageCatalog): string {
+  switch (state.toUpperCase()) {
+    case 'QUEUED':
+    case 'PENDING':
+      return t.jobStateQueued;
+    case 'PREPARING':
+      return t.jobStatePreparing;
+    case 'FETCHING':
+      return t.jobStateFetching;
+    case 'PROCESSING':
+    case 'RUNNING':
+      return t.jobStateProcessing;
+    case 'CONCATENATING':
+      return t.jobStateConcatenating;
+    case 'FINALIZING':
+      return t.jobStateFinalizing;
+    case 'COMPLETED':
+      return t.jobStateCompleted;
+    case 'PARTIALLY_COMPLETED':
+      return t.jobPartiallyCompleted;
+    case 'FAILED':
+      return t.jobStateFailed;
+    case 'CANCELLED':
+      return t.jobStateCancelled;
+    case 'ROLLBACK_INCOMPLETE':
+      return t.jobStateRollbackIncomplete;
+    default:
+      return state;
+  }
+}
+
+function badgeToneForState(state: string): string {
+  switch (state.toUpperCase()) {
+    case 'COMPLETED':
+      return 'badge-success';
+    case 'PARTIALLY_COMPLETED':
+    case 'ROLLBACK_INCOMPLETE':
+      return 'badge-warn';
+    case 'FAILED':
+      return 'badge-danger';
+    case 'CANCELLED':
+      return '';
+    default:
+      return 'badge-accent';
+  }
+}
+
+function labelQcCheck(id: QcCheckId, t: MessageCatalog): string {
+  switch (id) {
+    case 'start_shift':
+      return t.qcCheckStartShift;
+    case 'audio_lead_gap':
+      return t.qcCheckAudioLeadGap;
+    case 'eof_adjusted':
+      return t.qcCheckEofAdjusted;
+    case 'boundary_rms':
+      return t.qcCheckBoundarySpeech;
+    case 'black_or_freeze':
+      return t.qcCheckBlackFrames;
+    case 'silent_output':
+      return t.qcCheckSilentOutput;
+    case 'dead_tail':
+      return t.qcCheckDeadTail;
+    case 'cloned_frames':
+      return t.qcCheckClonedFrames;
+    case 'av_length':
+      return t.qcCheckAvLength;
+    case 'color_tags':
+      return t.qcCheckColorTags;
+    case 'frame_count':
+      return t.qcCheckFrameCount;
+    case 'decode':
+      return t.qcCheckDecode;
+    default:
+      return id;
+  }
+}
+
 export function JobStatusCard({
   job,
+  label,
+  locale,
   progress,
   t,
   onCancel,
@@ -50,7 +148,7 @@ export function JobStatusCard({
   onRetryFailed,
 }: JobStatusCardProps) {
   const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
-  const isTerminal = TERMINAL_STATES.has(job.state);
+  const isTerminal = isJobFinished(job.state);
   const pct = progress?.pct ?? null;
   const completedCount = job.items.filter((item) => item.state === 'completed').length;
   const failedCount = job.items.filter((item) => item.state === 'failed').length;
@@ -61,10 +159,10 @@ export function JobStatusCard({
     <section className="job-card">
       <div className="header-row wrap">
         <div className="row">
-          <span className="badge">{job.kind}</span>
-          <strong className="mono">
-            {job.state === 'PARTIALLY_COMPLETED' ? t.jobPartiallyCompleted : job.state}
-          </strong>
+          <span className="badge">{labelJobKind(job.kind, t)}</span>
+          <span className={`badge ${badgeToneForState(job.state)}`}>
+            {labelJobState(job.state, t)}
+          </span>
           {job.items.length > 1 && (
             <span className="muted mono">
               {completedCount}/{job.items.length}
@@ -73,18 +171,18 @@ export function JobStatusCard({
         </div>
         <div className="row wrap">
           {!isTerminal && (
-            <button type="button" onClick={() => onCancel(job.job_id)}>
+            <button
+              type="button"
+              className="btn-sm btn-danger"
+              onClick={() => onCancel(job.job_id)}
+            >
               {t.jobCancel}
-            </button>
-          )}
-          {hasOutput && (
-            <button type="button" onClick={() => onReveal(job.job_id)}>
-              {t.revealOutput}
             </button>
           )}
           {hasOutput && (
             <button
               type="button"
+              className="btn-sm btn-primary"
               onClick={() =>
                 void onCopy(job.job_id).then((isCopied) =>
                   setCopiedJobId(isCopied ? job.job_id : null),
@@ -94,8 +192,13 @@ export function JobStatusCard({
               {copiedJobId === job.job_id ? t.outputCopied : t.copyOutput}
             </button>
           )}
+          {hasOutput && (
+            <button type="button" className="btn-sm" onClick={() => onReveal(job.job_id)}>
+              {t.revealOutput}
+            </button>
+          )}
           {job.state === 'PARTIALLY_COMPLETED' && failedCount > 0 && onRetryFailed && (
-            <button type="button" onClick={() => onRetryFailed(job.job_id)}>
+            <button type="button" className="btn-sm" onClick={() => onRetryFailed(job.job_id)}>
               {t.jobRetryFailed} ({failedCount})
             </button>
           )}
@@ -111,7 +214,7 @@ export function JobStatusCard({
             />
           </div>
           <div className="row wrap muted mono">
-            <span>{progress?.stage ?? job.state}</span>
+            <span>{labelJobState(progress?.stage ?? job.state, t)}</span>
             {pct !== null && <span>{Math.round(pct * 100)}%</span>}
             {progress?.bytes != null && <span>{formatBytesShort(progress.bytes)}</span>}
             {progress?.eta_s != null && <span>ETA {progress.eta_s}s</span>}
@@ -119,15 +222,21 @@ export function JobStatusCard({
         </div>
       )}
 
+      {job.error && <p className="warn">{errorGuidance(job.error.code, locale).cause}</p>}
+
       {job.items.map((item) => {
         const qcSummary = item.qc ? summarizeQc(item.qc.checks) : null;
         return (
           <div key={`${job.job_id}-${item.index}`} className="job-item-row">
             <div className="header-row wrap">
               <span className="ellipsis">
-                {item.output_name ?? item.clip_id ?? `#${item.index + 1}`}
+                {item.output_name ?? label ?? item.clip_id ?? `#${item.index + 1}`}
               </span>
-              <span className="badge mono">{item.state}</span>
+              {job.items.length > 1 && (
+                <span className={`badge ${badgeToneForState(item.state)}`}>
+                  {labelJobState(item.state, t)}
+                </span>
+              )}
             </div>
             {item.actual_in_ms != null && item.actual_out_ms != null && (
               <p className="muted mono">
@@ -148,8 +257,12 @@ export function JobStatusCard({
                         key={`${item.index}-${check.id}`}
                         className={check.result === 'fail' ? 'qc-fail' : 'warn'}
                       >
-                        <strong className="mono">{check.id}</strong>
-                        {check.reason ? ` — ${check.reason}` : ''}
+                        <strong>{labelQcCheck(check.id, t)}</strong>
+                        {check.measured != null && check.id === 'start_shift'
+                          ? ` (${check.measured}s)`
+                          : check.reason
+                            ? ` — ${check.reason}`
+                            : ''}
                       </li>
                     ))}
                   </ul>

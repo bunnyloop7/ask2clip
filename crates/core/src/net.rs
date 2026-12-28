@@ -140,7 +140,7 @@ pub async fn fetch_pinned_image(raw_url: &str, max_bytes: usize) -> Result<Fetch
     Err(net_err("too many redirects"))
 }
 
-fn net_err(detail: &str) -> AppError {
+pub(crate) fn net_err(detail: &str) -> AppError {
     AppError {
         code: ErrorCode::NetworkUnavailable,
         retryable: true,

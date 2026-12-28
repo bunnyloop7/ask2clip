@@ -5,7 +5,9 @@ use std::path::Path;
 use super::ffprobe::{ColorTags, MediaInfo};
 use super::{Args, from_us as seconds};
 use crate::edl::Fit;
-use crate::geometry::{Ratio, blur_radius, contain, cover, display_ratio, output_size};
+use crate::geometry::{
+    CropArea, Ratio, blur_radius, contain, cover, crop_area, display_ratio, output_size,
+};
 use crate::time::{FrameRate, HeldFrame, PreciseCut};
 
 /// A tick that fits all allowed frame rates.
@@ -75,6 +77,8 @@ pub struct Source<'a> {
     pub short_edge: u32,
     pub color: Color,
     pub has_audio: bool,
+    /// Only for precise cuts. `shape` and `short_edge` are those of this part.
+    pub crop: Option<CropArea>,
 }
 
 impl<'a> Source<'a> {
@@ -88,6 +92,29 @@ impl<'a> Source<'a> {
             short_edge,
             color: Color::of(&video.colors, short_edge)?,
             has_audio: !info.audio.is_empty(),
+            crop: None,
+        })
+    }
+
+    /// The same if the picture has the shape `ratio` already.
+    pub fn cropped(self, info: &MediaInfo, ratio: Ratio, position: u16) -> Option<Self> {
+        let video = info.video.first()?;
+        let turned = |(a, b)| {
+            if video.rotation.rem_euclid(180) == 90 {
+                (b, a)
+            } else {
+                (a, b)
+            }
+        };
+        let pixel_ratio = turned(video.pixel_ratio);
+        let Some(crop) = crop_area(turned(video.size), pixel_ratio, ratio, position) else {
+            return Some(self);
+        };
+        Some(Self {
+            shape: display_ratio((crop.width, crop.height), pixel_ratio, 0)?,
+            short_edge: crop.width.min(crop.height),
+            crop: Some(crop),
+            ..self
         })
     }
 }
@@ -275,15 +302,7 @@ fn precise_cut_filters(
     audio_norm_filter: Option<&str>,
     has_audio: bool,
 ) -> Args {
-    let length = seconds(cut.length_us);
-    let mut audio = match audio_norm_filter {
-        Some(norm) => format!(
-            "aresample=async=1:first_pts=0,{norm},aresample=48000,apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}"
-        ),
-        None => format!(
-            "aresample=async=1:first_pts=0,apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}"
-        ),
-    };
+    let mut audio = exact_audio(cut.length_us, audio_norm_filter);
     let fitted = match size {
         None => format!(
             "scale={},pad=ceil(iw/2)*2:ceil(ih/2)*2",
@@ -293,8 +312,17 @@ fn precise_cut_filters(
             format!("scale={width}:{height}:{},setsar=1", source.color.options())
         }
     };
+    let crop = source.crop.map_or(String::new(), |area| {
+        let CropArea {
+            width,
+            height,
+            x,
+            y,
+        } = area;
+        format!("crop={width}:{height}:{x}:{y},")
+    });
     let mut video = format!(
-        "{}{fitted},format=yuv420p,{BT709_TAGS}",
+        "{crop}{}{fitted},format=yuv420p,{BT709_TAGS}",
         source.color.first(),
     );
     let mut args = first_streams(seek(source.file, cut));
@@ -319,6 +347,91 @@ fn precise_cut_filters(
     args
 }
 
+/// Silence fills what is missing at either end.
+fn exact_audio(length_us: u64, norm_filter: Option<&str>) -> String {
+    let length = seconds(length_us);
+    let norm = norm_filter.map_or(String::new(), |norm| format!("{norm},aresample=48000,"));
+    format!(
+        "aresample=async=1:first_pts=0,{norm}apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundCodec {
+    Aac,
+    Mp3,
+}
+
+impl SoundCodec {
+    /// The name that `ffprobe` uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Aac => "aac",
+            Self::Mp3 => "mp3",
+        }
+    }
+}
+
+/// Only the sound. `from_us` counts from the start of the file.
+pub fn sound(
+    source: &Path,
+    from_us: u64,
+    length_us: u64,
+    codec: SoundCodec,
+    norm_filter: Option<&str>,
+    output: &Path,
+) -> Args {
+    let encoder = match codec {
+        SoundCodec::Aac => "aac",
+        SoundCodec::Mp3 => "libmp3lame",
+    };
+    common()
+        .option("-ss", seconds(from_us))
+        .option("-i", source)
+        .with(["-map", "0:a:0"])
+        .without_tags()
+        .option("-af", exact_audio(length_us, norm_filter))
+        .with(["-c:a", encoder, "-b:a", "192k"])
+        .output(output)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GifSize {
+    pub width: u32,
+    pub height: u32,
+    /// Pictures per second.
+    pub rate: u32,
+}
+
+/// `from_us` counts from the start of the file.
+///
+/// The length limits the input: the palette is made of all pictures that arrive, and none may come
+/// from behind the range. Three pictures per second give the same palette as all of them.
+pub fn gif(source: &Source, from_us: u64, length_us: u64, size: GifSize, output: &Path) -> Args {
+    let GifSize {
+        width,
+        height,
+        rate,
+    } = size;
+    let frames = (length_us * u64::from(rate) + 500_000) / 1_000_000;
+    let video = format!(
+        "{}fps={rate}:start_time=0,{HOLD_END},trim=end_frame={frames},\
+         scale={width}:{height}:{},setsar=1,{BT709_TAGS},format=bgra,split[all][some];\
+         [some]fps=3,palettegen[palette];\
+         [all][palette]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle",
+        source.color.first(),
+        source.color.options(),
+    );
+    common()
+        .option("-ss", seconds(from_us))
+        .option("-t", seconds(length_us))
+        .option("-i", source.file)
+        .with(["-map", "0:v:0"])
+        .without_tags()
+        .option("-vf", video)
+        .output(output)
+}
+
 /// What all clips of a composite have in common.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Canvas {
@@ -333,6 +446,32 @@ pub struct ClipLength {
     pub frames: u64,
     /// At 48 kHz.
     pub samples: u64,
+    pub fades: Fades,
+}
+
+/// Where the sound of a clip rises from or falls to silence, so that a cut in the middle of a wave
+/// does not click. Not where the next clip goes on without a gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fades {
+    pub start: bool,
+    pub end: bool,
+}
+
+/// 5 ms at 48 kHz.
+const FADE_SAMPLES: u64 = 240;
+
+impl Fades {
+    fn filters(self, samples: u64) -> String {
+        let length = FADE_SAMPLES.min(samples / 2);
+        let mut filters = String::new();
+        if self.start {
+            filters += &format!(",afade=t=in:ss=0:ns={length}");
+        }
+        if self.end {
+            filters += &format!(",afade=t=out:ss={}:ns={length}", samples - length);
+        }
+        filters
+    }
 }
 
 /// Stage B: one clip of a composite. All clips must use the same encoder. `None` if the picture
@@ -357,7 +496,12 @@ pub fn composite_clip_with_audio(
     audio_norm_filter: Option<&str>,
     output: &Path,
 ) -> Option<Args> {
-    let ClipLength { frames, samples } = length;
+    let ClipLength {
+        frames,
+        samples,
+        fades,
+    } = length;
+    let fades = fades.filters(samples);
     let (skip_video, skip_audio) = match cut.held {
         None => Default::default(),
         Some(HeldFrame { skip_us, .. }) => {
@@ -380,12 +524,12 @@ pub fn composite_clip_with_audio(
             Some(norm) => format!(
                 "[0:a:0]{skip_audio}aresample=48000:async=1:first_pts=0,{norm},aresample=48000,\
                  aformat=sample_fmts=s16:channel_layouts=stereo,\
-                 apad=whole_len={samples},atrim=end_sample={samples}"
+                 apad=whole_len={samples},atrim=end_sample={samples}{fades}"
             ),
             None => format!(
                 "[0:a:0]{skip_audio}aresample=48000:async=1:first_pts=0,\
                  aformat=sample_fmts=s16:channel_layouts=stereo,\
-                 apad=whole_len={samples},atrim=end_sample={samples}"
+                 apad=whole_len={samples},atrim=end_sample={samples}{fades}"
             ),
         }
     } else {
@@ -446,6 +590,24 @@ pub fn decode_check(file: &Path) -> Args {
         .with(["-xerror"])
         .option("-i", file)
         .with(["-map", "0:v:0", "-map", "0:a:0?", "-f", "null", "-"])
+}
+
+/// [`decode_check`] for a file without a picture.
+pub fn sound_decode_check(file: &Path) -> Args {
+    common()
+        .with(["-xerror"])
+        .option("-i", file)
+        .with(["-map", "0:a:0", "-f", "null", "-"])
+}
+
+/// Extracts low-rate mono 16-bit PCM to stdout for lightweight timeline waveform display.
+pub fn waveform_pcm(source: &Path, sample_rate: u32, max_seconds: u32) -> Args {
+    Args::new(["-nostdin", "-hide_banner", "-v", "error"])
+        .option("-i", source)
+        .option("-t", max_seconds.to_string())
+        .with(["-vn", "-sn", "-dn", "-ac", "1"])
+        .option("-ar", sample_rate.to_string())
+        .with(["-f", "s16le", "pipe:1"])
 }
 
 /// A small copy for the player. `None` if the picture is too narrow.
@@ -543,7 +705,10 @@ impl Args {
 
     /// FFmpeg takes the container from the extension.
     fn output(mut self, file: &Path) -> Self {
-        if file.extension().is_some_and(|extension| extension == "mp4") {
+        if file
+            .extension()
+            .is_some_and(|extension| extension == "mp4" || extension == "m4a")
+        {
             self = self.with(["-movflags", "+faststart"]);
         }
         self.value(file)
@@ -586,5 +751,37 @@ mod tests {
         assert_eq!(color("bt2020nc", "arib-std-b67", "", 2160), None);
         assert_eq!(color("bt2020nc", "", "bt2020", 2160), None);
         assert_eq!(color("", "", "bt2020", 2160), None);
+    }
+
+    #[test]
+    fn waveform_pcm_uses_fixed_argument_array() {
+        let args = waveform_pcm(Path::new("/media/clip & test.mp4"), 1000, 600);
+        let list: Vec<String> = args
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            list,
+            vec![
+                "-nostdin",
+                "-hide_banner",
+                "-v",
+                "error",
+                "-i",
+                "/media/clip & test.mp4",
+                "-t",
+                "600",
+                "-vn",
+                "-sn",
+                "-dn",
+                "-ac",
+                "1",
+                "-ar",
+                "1000",
+                "-f",
+                "s16le",
+                "pipe:1",
+            ]
+        );
     }
 }

@@ -9,10 +9,12 @@ use ask2clip_core::dto::{JsRuntime, Platform, Quality, ShortEdge};
 use ask2clip_core::edl::Fit;
 use ask2clip_core::engine::Args;
 use ask2clip_core::engine::ffmpeg::{
-    self, Budget, BudgetPass, Canvas, ClipLength, Color, Encoder, Source,
+    self, Budget, BudgetPass, Canvas, ClipLength, Color, Encoder, Fades, GifSize, SoundCodec,
+    Source,
 };
 use ask2clip_core::engine::ffprobe::{self, StreamKind};
 use ask2clip_core::engine::ytdlp::{Fetch, Pick, YtDlp};
+use ask2clip_core::geometry::CropArea;
 use ask2clip_core::source::SourceUrl;
 use ask2clip_core::time::{FrameRate, HeldFrame, PreciseCut};
 
@@ -86,8 +88,12 @@ fn ytdlp_cases() -> Cases {
                 paced: true,
                 ..tool
             }
-            .subtitles(&youtube, "zh-Hans")
+            .subtitles(&youtube, "zh-Hans", None)
             .unwrap(),
+        ),
+        case(
+            "subtitles, looked up before",
+            tool.subtitles(&youtube, "en", saved).unwrap(),
         ),
         case(
             "whole video",
@@ -160,6 +166,7 @@ fn ffmpeg_cases() -> Cases {
         short_edge: 1080,
         color: Color::Tagged,
         has_audio: true,
+        crop: None,
     };
     let silent = Source {
         has_audio: false,
@@ -226,6 +233,26 @@ fn ffmpeg_cases() -> Cases {
         ));
     }
 
+    let cropped = Source {
+        shape: (76, 135),
+        short_edge: 608,
+        crop: Some(CropArea {
+            width: 608,
+            height: 1080,
+            x: 1312,
+            y: 0,
+        }),
+        ..source
+    };
+    cases.push(case(
+        "precise cut, cropped",
+        ffmpeg::precise_cut(&cropped, &cut, x264, mp4),
+    ));
+    cases.push(case(
+        "precise cut, cropped, held frame",
+        ffmpeg::precise_cut(&cropped, &held, x264, mp4),
+    ));
+
     let whole = Budget {
         video_bps: 4_000_000,
         audio_bps: 128_000,
@@ -269,9 +296,27 @@ fn ffmpeg_cases() -> Cases {
         let length = ClipLength {
             frames: 150,
             samples: 240_240,
+            fades: Fades {
+                start: true,
+                end: true,
+            },
         };
         let output = PathBuf::from(format!("<job>/{}", ffmpeg::clip_name(0)));
         ffmpeg::composite_clip(source, cut, length, &canvas, x264, &output).unwrap()
+    };
+    let gif = |source| {
+        let size = GifSize {
+            width: 480,
+            height: 270,
+            rate: 15,
+        };
+        ffmpeg::gif(
+            source,
+            10_250_000,
+            5_000_000,
+            size,
+            Path::new("<job>/out.gif"),
+        )
     };
     let ntsc = rate(30_000, 1001);
     let hdr = Source {
@@ -294,6 +339,34 @@ fn ffmpeg_cases() -> Cases {
             ffmpeg::join_clips(Path::new("<job>/list.txt"), mp4),
         ),
         case("decode check", ffmpeg::decode_check(mp4)),
+        case(
+            "sound, M4A",
+            ffmpeg::sound(
+                source.file,
+                10_250_000,
+                5_000_000,
+                SoundCodec::Aac,
+                None,
+                Path::new("<job>/out.m4a"),
+            ),
+        ),
+        case(
+            "sound, MP3, loudness",
+            ffmpeg::sound(
+                source.file,
+                10_250_000,
+                5_000_000,
+                SoundCodec::Mp3,
+                Some("<loudness>"),
+                Path::new("<job>/out.mp3"),
+            ),
+        ),
+        case(
+            "decode check, sound",
+            ffmpeg::sound_decode_check(Path::new("<job>/out.mp3")),
+        ),
+        case("GIF", gif(&source)),
+        case("GIF, HDR", gif(&hdr)),
         case(
             "preview copy, no audio, HDR",
             ffmpeg::proxy(
@@ -393,9 +466,9 @@ fn text_that_is_not_an_argument() {
     let address = "https://x.com/i/status/9";
     let url = SourceUrl::new(Platform::X, "9", address).unwrap();
     for language in ["", "all", "-en", "en.*", "en,ko", "en US", "한국어"] {
-        assert_eq!(tool.subtitles(&url, language), None, "{language}");
+        assert_eq!(tool.subtitles(&url, language, None), None, "{language}");
     }
-    assert!(tool.subtitles(&url, "en-nP7-2PuUl7o").is_some());
+    assert!(tool.subtitles(&url, "en-nP7-2PuUl7o", None).is_some());
 
     for (id, address) in [
         ("9", "--exec=calc"),

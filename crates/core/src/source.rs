@@ -1,6 +1,7 @@
 //! Video addresses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -11,6 +12,7 @@ use crate::dto::{
     OriginalContainer, Platform, SourceInfo, SubtitleKind, SubtitleTrack,
 };
 use crate::preview::classify_preview_tier;
+use crate::process::CancelToken;
 
 pub const MAX_HEATMAP_POINTS: usize = 200;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024;
@@ -492,6 +494,7 @@ pub fn deduplicate_rolling_cues(cues: &[Cue]) -> Vec<Cue> {
                 start_ms: cue.start_ms,
                 end_ms: cue.end_ms,
                 text: novel_text,
+                words: None,
             });
             last_lines = raw_lines;
             continue;
@@ -501,6 +504,7 @@ pub fn deduplicate_rolling_cues(cues: &[Cue]) -> Vec<Cue> {
             start_ms: cue.start_ms,
             end_ms: cue.end_ms,
             text: full_text,
+            words: None,
         });
         last_lines = raw_lines;
     }
@@ -552,7 +556,9 @@ fn strip_rolling_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     None
 }
 
+/// How long the media addresses of a lookup are used. What it says about the video stays valid.
 pub const SOURCE_REGISTRY_TTL: Duration = Duration::from_secs(10 * 60);
+const RENEWAL_WAIT_STEP: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone)]
 pub struct ProbedSource {
@@ -618,14 +624,16 @@ pub fn parse_probe_json(
         })?;
 
     if let Some(expected) = expected_post_id {
-        let actual_post = match expected_platform {
-            Platform::X => obj
-                .get("display_id")
-                .and_then(Value::as_str)
-                .unwrap_or(raw_id),
-            _ => raw_id,
+        // Only the ids of X end in `_<number of the video>`. YouTube ids can contain `_`.
+        let (actual_post, expected_base) = match expected_platform {
+            Platform::X => (
+                obj.get("display_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(raw_id),
+                expected.split('_').next().unwrap_or(expected),
+            ),
+            _ => (raw_id, expected),
         };
-        let expected_base = expected.split('_').next().unwrap_or(expected);
         if actual_post != expected_base {
             return Err(url_unsupported(
                 "metadata post id does not match requested URL",
@@ -811,6 +819,9 @@ pub fn parse_probe_json(
     ] {
         if let Some(map) = obj.get(field).and_then(Value::as_object) {
             let mut langs: Vec<&String> = map.keys().collect();
+            if kind == SubtitleKind::Auto {
+                keep_spoken_languages(&mut langs);
+            }
             langs.sort();
             for lang in langs {
                 if !subtitles
@@ -897,6 +908,19 @@ pub fn parse_probe_json(
     })
 }
 
+/// YouTube lists its automatic captions translated into every language it knows. `yt-dlp` marks the
+/// spoken one with a second entry, `<language>-orig`.
+fn keep_spoken_languages(langs: &mut Vec<&String>) {
+    let spoken: HashSet<String> = langs
+        .iter()
+        .filter_map(|lang| lang.strip_suffix("-orig"))
+        .map(str::to_owned)
+        .collect();
+    if langs.iter().any(|lang| spoken.contains(*lang)) {
+        langs.retain(|lang| spoken.contains(*lang));
+    }
+}
+
 fn sanitize_metadata_text(raw: &str, max_chars: usize) -> String {
     let cleaned: String = raw
         .chars()
@@ -927,7 +951,7 @@ fn sanitize_metadata_text(raw: &str, max_chars: usize) -> String {
 #[derive(Debug, Clone)]
 struct RegistryEntry {
     probed: ProbedSource,
-    inserted_at: Instant,
+    expires_at: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -945,7 +969,7 @@ impl SourceRegistry {
             key,
             RegistryEntry {
                 probed,
-                inserted_at: Instant::now(),
+                expires_at: Instant::now() + SOURCE_REGISTRY_TTL,
             },
         );
     }
@@ -967,13 +991,89 @@ impl SourceRegistry {
 
     pub fn get_fresh(&self, source_key: &str) -> Option<&ProbedSource> {
         let entry = self.entries.get(source_key)?;
-        (entry.inserted_at.elapsed() <= SOURCE_REGISTRY_TTL).then_some(&entry.probed)
+        (Instant::now() < entry.expires_at).then_some(&entry.probed)
+    }
+
+    /// Whatever its age, for everything but media addresses.
+    pub fn get(&self, source_key: &str) -> Option<&ProbedSource> {
+        self.entries.get(source_key).map(|entry| &entry.probed)
+    }
+
+    /// The recent lookup of the same video. The start time belongs to the address, not to the video.
+    pub fn recent_lookup(&self, url: &NormalizedUrl) -> Option<SourceInfo> {
+        let media_id = url.media_id.as_deref()?;
+        let known = self.entries.values().find(|entry| {
+            entry.probed.info.platform == url.platform && entry.probed.info.media_id == media_id
+        })?;
+        (Instant::now() < known.expires_at).then(|| SourceInfo {
+            start_hint_ms: url.start_hint_ms,
+            ..known.probed.info.clone()
+        })
     }
 
     pub fn known_url(&self, source_key: &str) -> Option<(Platform, &str)> {
         self.known_urls
             .get(source_key)
             .map(|(p, u)| (*p, u.as_str()))
+    }
+
+    #[cfg(test)]
+    fn expire(&mut self, source_key: &str) {
+        self.entries.get_mut(source_key).unwrap().expires_at = Instant::now();
+    }
+}
+
+/// Lets only one lookup of a video run at a time, so that the others can use its result.
+#[derive(Debug, Default)]
+pub struct SourceRenewals {
+    active: Mutex<HashSet<String>>,
+    changed: Condvar,
+}
+
+#[derive(Debug)]
+pub struct RenewalTurn<'a> {
+    renewals: &'a SourceRenewals,
+    source_key: String,
+}
+
+impl SourceRenewals {
+    pub fn wait_turn(
+        &self,
+        source_key: &str,
+        cancel: &CancelToken,
+    ) -> Result<RenewalTurn<'_>, AppError> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cancel.is_cancelled() {
+                return Err(AppError {
+                    code: ErrorCode::JobCancelled,
+                    retryable: false,
+                    detail_redacted: "cancelled while waiting for a lookup".into(),
+                });
+            }
+            if active.insert(source_key.to_owned()) {
+                return Ok(RenewalTurn {
+                    renewals: self,
+                    source_key: source_key.to_owned(),
+                });
+            }
+            (active, _) = self
+                .changed
+                .wait_timeout(active, RENEWAL_WAIT_STEP)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for RenewalTurn<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .renewals
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.source_key);
+        self.renewals.changed.notify_all();
     }
 }
 
@@ -1010,6 +1110,25 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_video_is_looked_up_once_at_a_time() {
+        let renewals = SourceRenewals::default();
+        let cancel = CancelToken::default();
+        let first = renewals.wait_turn("youtube:a", &cancel).unwrap();
+        let other = renewals.wait_turn("youtube:b", &cancel).unwrap();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| renewals.wait_turn("youtube:a", &cancel).is_ok());
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!waiting.is_finished());
+            drop(first);
+            assert!(waiting.join().unwrap());
+        });
+        cancel.cancel();
+        let refused = renewals.wait_turn("youtube:b", &cancel).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::JobCancelled);
+        drop(other);
     }
 
     #[test]
@@ -1078,26 +1197,31 @@ mod tests {
                 start_ms: 0,
                 end_ms: 2000,
                 text: "Welcome to the talk".into(),
+                words: None,
             },
             Cue {
                 start_ms: 2000,
                 end_ms: 2010,
                 text: "Welcome to the talk\n".into(),
+                words: None,
             },
             Cue {
                 start_ms: 2010,
                 end_ms: 4000,
                 text: "Welcome to the talk\ntoday we discuss batteries".into(),
+                words: None,
             },
             Cue {
                 start_ms: 4000,
                 end_ms: 6000,
                 text: "today we discuss batteries\nand recycling rates".into(),
+                words: None,
             },
             Cue {
                 start_ms: 15_000,
                 end_ms: 17_000,
                 text: "and recycling rates".into(),
+                words: None,
             },
         ];
 
@@ -1108,21 +1232,25 @@ mod tests {
                     start_ms: 0,
                     end_ms: 2010,
                     text: "Welcome to the talk".into(),
+                    words: None,
                 },
                 Cue {
                     start_ms: 2010,
                     end_ms: 4000,
                     text: "today we discuss batteries".into(),
+                    words: None,
                 },
                 Cue {
                     start_ms: 4000,
                     end_ms: 6000,
                     text: "and recycling rates".into(),
+                    words: None,
                 },
                 Cue {
                     start_ms: 15_000,
                     end_ms: 17_000,
                     text: "and recycling rates".into(),
+                    words: None,
                 },
             ]
         );
@@ -1135,21 +1263,25 @@ mod tests {
                 start_ms: 0,
                 end_ms: 1500,
                 text: "오늘은 배터리".into(),
+                words: None,
             },
             Cue {
                 start_ms: 1500,
                 end_ms: 3000,
                 text: "오늘은 배터리 재활용률을 봅니다".into(),
+                words: None,
             },
             Cue {
                 start_ms: 3000,
                 end_ms: 4000,
                 text: "car".into(),
+                words: None,
             },
             Cue {
                 start_ms: 4000,
                 end_ms: 5000,
                 text: "carpet".into(),
+                words: None,
             },
         ];
 
@@ -1160,21 +1292,25 @@ mod tests {
                     start_ms: 0,
                     end_ms: 1500,
                     text: "오늘은 배터리".into(),
+                    words: None,
                 },
                 Cue {
                     start_ms: 1500,
                     end_ms: 3000,
                     text: "재활용률을 봅니다".into(),
+                    words: None,
                 },
                 Cue {
                     start_ms: 3000,
                     end_ms: 4000,
                     text: "car".into(),
+                    words: None,
                 },
                 Cue {
                     start_ms: 4000,
                     end_ms: 5000,
                     text: "carpet".into(),
+                    words: None,
                 },
             ]
         );
@@ -1373,6 +1509,18 @@ mod tests {
     }
 
     #[test]
+    fn a_youtube_id_with_an_underscore_is_the_requested_video() {
+        let sample = json!({
+            "extractor_key": "Youtube", "id": "EXAMPLE_001", "title": "Talk", "duration": 120.0,
+            "formats": [{ "vcodec": "vp9", "acodec": "opus", "width": 1920, "height": 1080 }],
+        });
+        let raw = serde_json::to_vec(&sample).unwrap();
+        let probe = |id| parse_probe_json(&raw, Platform::Youtube, Some(id), None, false);
+        assert!(probe("EXAMPLE_001").is_ok());
+        assert!(probe("EXAMPLE").is_err());
+    }
+
+    #[test]
     fn parse_probe_json_validates_live_extractor_post_id_and_extracts_metadata() {
         let sample = json!({
             "extractor_key": "Youtube",
@@ -1392,7 +1540,7 @@ mod tests {
                 { "start_time": 0.0, "end_time": 30.0, "title": "Intro" }
             ],
             "subtitles": { "en": [] },
-            "automatic_captions": { "ko": [] },
+            "automatic_captions": { "aa": [], "ab": [], "ko": [], "ko-orig": [] },
             "heatmap": [
                 { "start_time": 0.0, "end_time": 60.0, "value": 0.2 },
                 { "start_time": 60.0, "end_time": 120.0, "value": 1.0 }
@@ -1413,6 +1561,13 @@ mod tests {
         assert_eq!(probed.info.duration_precision, DurationPrecision::Approx);
         assert_eq!(probed.info.start_hint_ms, Some(15_000));
         assert!(probed.info.has_storyboard);
+        let tracks = probed.info.subtitles.iter();
+        assert_eq!(
+            tracks
+                .map(|t| (t.lang.as_str(), t.kind))
+                .collect::<Vec<_>>(),
+            [("en", SubtitleKind::Manual), ("ko", SubtitleKind::Auto)]
+        );
         assert_eq!(probed.info.heatmap.as_ref().map(Vec::len), Some(2));
         assert_eq!(probed.info.short_edges, vec![1080]);
         assert_eq!(probed.info.preview_tier, crate::dto::PreviewTier::S);
@@ -1427,6 +1582,19 @@ mod tests {
                 "https://www.youtube.com/watch?v=EXAMPLE0001"
             ))
         );
+
+        let same = |address: &str| normalize_url(address, UrlInputOrigin::Manual).unwrap();
+        let again = same("https://youtu.be/EXAMPLE0001?t=42");
+        let reused = registry.recent_lookup(&again).unwrap();
+        assert_eq!(reused.start_hint_ms, Some(42_000));
+        assert_eq!(reused.title, "Sample Talk");
+        let other = same("https://youtu.be/EXAMPLE0002");
+        assert!(registry.recent_lookup(&other).is_none());
+
+        registry.expire("youtube:EXAMPLE0001");
+        assert!(registry.get_fresh("youtube:EXAMPLE0001").is_none());
+        assert!(registry.recent_lookup(&again).is_none());
+        assert!(registry.get("youtube:EXAMPLE0001").is_some());
 
         let live = serde_json::to_vec(&json!({ "is_live": true })).unwrap();
         assert_eq!(

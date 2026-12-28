@@ -262,6 +262,49 @@ subs.%(ext)s
 --
 https://www.youtube.com/watch?v=aaaaaaaaaaa
 
+# subtitles, looked up before
+--ignore-config
+--no-plugin-dirs
+--no-exec
+--no-cookies-from-browser
+--no-js-runtimes
+--js-runtimes
+deno:<deno>
+--no-remote-components
+--cache-dir
+<cache>/yt-dlp
+--no-playlist
+--use-extractors
+youtube
+--ffmpeg-location
+<ffmpeg folder>
+--encoding
+utf-8
+--no-mtime
+--socket-timeout
+15
+--retries
+3
+--fragment-retries
+3
+--extractor-retries
+1
+--skip-download
+--write-subs
+--write-auto-subs
+--sub-langs
+en
+--sub-format
+vtt
+--extractor-args
+youtube:skip=translated_subs
+-P
+<job>
+-o
+subs.%(ext)s
+--load-info-json
+<job>/lookup.json
+
 # whole video
 --ignore-config
 --no-plugin-dirs
@@ -338,7 +381,7 @@ utf-8
 -f
 bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]
 -S
-res:1080,fps,proto
+res:1080,fps,proto,vext,aext,vcodec:h264
 -P
 <job>
 -o
@@ -447,6 +490,10 @@ after_move:A2CF %(format_id)s %(ext)s
 *605.250-642.500
 --downloader-args
 ffmpeg_o:-copyts
+--downloader-args
+ffmpeg_i:-reconnect 1 -reconnect_delay_max 5
+--print
+before_dl:A2CE %(filesize,filesize_approx)s %(duration)s
 --
 https://www.youtube.com/watch?v=aaaaaaaaaaa
 
@@ -497,6 +544,10 @@ after_move:A2CF %(format_id)s %(ext)s
 *605.250-642.500
 --downloader-args
 ffmpeg_o:-copyts
+--downloader-args
+ffmpeg_i:-reconnect 1 -reconnect_delay_max 5
+--print
+before_dl:A2CE %(filesize,filesize_approx)s %(duration)s
 --load-info-json
 <job>/lookup.json
 
@@ -547,6 +598,10 @@ after_move:A2CF %(format_id)s %(ext)s
 *605.250-642.500
 --downloader-args
 ffmpeg_o:-copyts
+--downloader-args
+ffmpeg_i:-reconnect 1 -reconnect_delay_max 5
+--print
+before_dl:A2CE %(filesize,filesize_approx)s %(duration)s
 --
 https://www.youtube.com/watch?v=aaaaaaaaaaa
 
@@ -598,7 +653,9 @@ after_move:A2CF %(format_id)s %(ext)s
 --downloader-args
 ffmpeg_o:-copyts
 --downloader-args
-ffmpeg_i:-request_size 10485760
+ffmpeg_i:-reconnect 1 -reconnect_delay_max 5 -request_size 10485760
+--print
+before_dl:A2CE %(filesize,filesize_approx)s %(duration)s
 --
 https://www.youtube.com/watch?v=aaaaaaaaaaa
 
@@ -649,6 +706,10 @@ after_move:A2CF %(format_id)s %(ext)s
 *605.250-642.500
 --downloader-args
 ffmpeg_o:-copyts
+--downloader-args
+ffmpeg_i:-reconnect 1 -reconnect_delay_max 5
+--print
+before_dl:A2CE %(filesize,filesize_approx)s %(duration)s
 --
 https://www.tiktok.com/@user/video/7
 

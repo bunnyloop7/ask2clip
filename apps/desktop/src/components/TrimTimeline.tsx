@@ -10,6 +10,7 @@ import {
   type PreviewWindow,
   panTimeline,
   type StoryboardSprite,
+  slipTimelineRange,
   storyboardTileAt,
   TIMELINE_ZOOM_STEP,
   type TimelineView,
@@ -25,6 +26,12 @@ export interface TimelineProposalMarker {
   label: string;
 }
 
+export interface TimelineWaveform {
+  start_ms: number;
+  end_ms: number;
+  peaks: readonly number[];
+}
+
 export interface TrimTimelineProps {
   os: Os;
   durationMs: number;
@@ -34,6 +41,7 @@ export interface TrimTimelineProps {
   activeHandle: 'in' | 'out';
   maxClipMs?: number | null;
   heatmap?: readonly HeatmapPoint[] | null;
+  waveform?: TimelineWaveform | null;
   chapters?: readonly Chapter[];
   previewWindow?: PreviewWindow | null;
   storyboards?: readonly StoryboardSprite[];
@@ -46,6 +54,10 @@ export interface TrimTimelineProps {
   onRangeChange: (inMs: number, outMs: number) => void;
   onRangeCommit?: (inMs: number, outMs: number) => void;
   onMarkerClick?: (marker: TimelineProposalMarker) => void;
+  onSetIn?: () => void;
+  onSetOut?: () => void;
+  onStepFrame?: (delta: -1 | 1) => void;
+  onPlaySelection?: () => void;
 }
 
 export function mediaUrlForToken(os: Os, token: string): string {
@@ -61,6 +73,7 @@ export function TrimTimeline({
   activeHandle,
   maxClipMs,
   heatmap,
+  waveform,
   chapters,
   previewWindow,
   storyboards,
@@ -72,9 +85,14 @@ export function TrimTimeline({
   onRangeChange,
   onRangeCommit,
   onMarkerClick,
+  onSetIn,
+  onSetOut,
+  onStepFrame,
+  onPlaySelection,
 }: TrimTimelineProps) {
   const trackRef = useRef<HTMLElement | null>(null);
   const isDraggingRef = useRef(false);
+  const [slipping, setSlipping] = useState(false);
   // A drag outlives the render in which it began.
   const seekersRef = useRef({ onSeek, onScrub });
   useEffect(() => {
@@ -89,6 +107,7 @@ export function TrimTimeline({
   const clampedIn = Math.max(0, Math.min(safeDuration, inMs));
   const clampedOut = Math.max(clampedIn, Math.min(safeDuration, outMs));
   const clampedCurrent = Math.max(0, Math.min(safeDuration, currentMs));
+  const clipDurationMs = Math.max(0, clampedOut - clampedIn);
 
   const isInView = (ms: number) => ms >= view.startMs && ms <= view.endMs;
   const pctOf = (ms: number) => Math.max(0, Math.min(100, ((ms - view.startMs) / viewSpan) * 100));
@@ -205,6 +224,55 @@ export function TrimTimeline({
     ],
   );
 
+  const beginSelectionDrag = useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      if (clampedOut - clampedIn >= safeDuration) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const startClientX = event.clientX;
+      const anchorMs = msFromClientX(event.clientX);
+      const origIn = clampedIn;
+      const origOut = clampedOut;
+      let latestIn = origIn;
+      let latestOut = origOut;
+      let hasMoved = false;
+      isDraggingRef.current = true;
+      setSlipping(true);
+
+      const onMove = (ev: PointerEvent) => {
+        if (!hasMoved && Math.abs(ev.clientX - startClientX) < 4) return;
+        const delta = msFromClientX(ev.clientX) - anchorMs;
+        hasMoved = true;
+        const shifted = slipTimelineRange(origIn, origOut, delta, safeDuration);
+        latestIn = shifted.inMs;
+        latestOut = shifted.outMs;
+        onRangeChange(latestIn, latestOut);
+        seekersRef.current.onScrub(latestIn);
+        setHoverMs(latestIn);
+      };
+
+      const onUp = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onUp);
+        isDraggingRef.current = false;
+        setSlipping(false);
+        setHoverMs(null);
+        if (hasMoved) {
+          seekersRef.current.onSeek(latestIn);
+          onRangeCommit?.(latestIn, latestOut);
+        } else {
+          seekersRef.current.onSeek(anchorMs);
+        }
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onUp);
+    },
+    [clampedIn, clampedOut, msFromClientX, onRangeChange, onRangeCommit, safeDuration],
+  );
+
   const onTrackPointerDown = useCallback(
     (event: React.PointerEvent<HTMLElement>) => {
       const targetMs = msFromClientX(event.clientX);
@@ -227,29 +295,94 @@ export function TrimTimeline({
 
   return (
     <div className="timeline-wrap">
-      <div className="header-row timeline-meta">
-        <span className="mono">{formatTime(clampedCurrent)}</span>
-        <div className="row">
-          <button
-            type="button"
-            className={`pill-btn ${activeHandle === 'in' ? 'pill-active' : ''}`}
-            onClick={() => onActiveHandleChange('in')}
-          >
-            {t.activeHandleIn}
-          </button>
-          <button
-            type="button"
-            className={`pill-btn ${activeHandle === 'out' ? 'pill-active' : ''}`}
-            onClick={() => onActiveHandleChange('out')}
-          >
-            {t.activeHandleOut}
-          </button>
+      <div className="header-row wrap timeline-meta">
+        <div className="row wrap row-tight">
+          <span className="mono" title={t.timelineLabel}>
+            {formatTime(clampedCurrent)}
+          </span>
+          <span className="badge badge-accent mono" title={t.clipDuration}>
+            {formatTime(clipDurationMs)}
+          </span>
+          {onSetIn && (
+            <button
+              type="button"
+              className={`pill-btn ${activeHandle === 'in' ? 'pill-active' : ''}`}
+              title={`${t.markInBtn} (I) · ${t.nudgeHint}`}
+              onClick={onSetIn}
+            >
+              {t.markInBtn}
+            </button>
+          )}
+          {onSetOut && (
+            <button
+              type="button"
+              className={`pill-btn ${activeHandle === 'out' ? 'pill-active' : ''}`}
+              title={`${t.markOutBtn} (O) · ${t.nudgeHint}`}
+              onClick={onSetOut}
+            >
+              {t.markOutBtn}
+            </button>
+          )}
+          {!onSetIn && !onSetOut && (
+            <>
+              <button
+                type="button"
+                className={`pill-btn ${activeHandle === 'in' ? 'pill-active' : ''}`}
+                title={t.nudgeHint}
+                onClick={() => onActiveHandleChange('in')}
+              >
+                {t.activeHandleIn}
+              </button>
+              <button
+                type="button"
+                className={`pill-btn ${activeHandle === 'out' ? 'pill-active' : ''}`}
+                title={t.nudgeHint}
+                onClick={() => onActiveHandleChange('out')}
+              >
+                {t.activeHandleOut}
+              </button>
+            </>
+          )}
+          {onStepFrame && (
+            <>
+              <button
+                type="button"
+                className="pill-btn mono"
+                aria-label={t.prevFrameBtn}
+                title={`${t.prevFrameBtn} (,)`}
+                onClick={() => onStepFrame(-1)}
+              >
+                ◀1f
+              </button>
+              <button
+                type="button"
+                className="pill-btn mono"
+                aria-label={t.nextFrameBtn}
+                title={`${t.nextFrameBtn} (.)`}
+                onClick={() => onStepFrame(1)}
+              >
+                1f▶
+              </button>
+            </>
+          )}
+          {onPlaySelection && (
+            <button
+              type="button"
+              className="pill-btn"
+              title={t.playSelectionBtn}
+              onClick={onPlaySelection}
+            >
+              {t.playSelectionBtn}
+            </button>
+          )}
         </div>
-        <span className="muted">{t.nudgeHint}</span>
-      </div>
 
-      <div className="header-row timeline-meta">
-        <div className="row" title={t.timelineZoomHint}>
+        <div className="row row-tight" title={t.timelineZoomHint}>
+          {isZoomed && (
+            <span className="muted mono">
+              {formatTime(Math.round(view.startMs))}–{formatTime(Math.round(view.endMs))}
+            </span>
+          )}
           <button
             type="button"
             className="pill-btn"
@@ -274,20 +407,16 @@ export function TrimTimeline({
           >
             {t.timelineZoomSelection}
           </button>
-          <button
-            type="button"
-            className="pill-btn"
-            disabled={!isZoomed}
-            onClick={() => setView(fullTimelineView(safeDuration))}
-          >
-            {t.timelineZoomAll}
-          </button>
+          {isZoomed && (
+            <button
+              type="button"
+              className="pill-btn"
+              onClick={() => setView(fullTimelineView(safeDuration))}
+            >
+              {t.timelineZoomAll}
+            </button>
+          )}
         </div>
-        <span className="muted mono">
-          {isZoomed
-            ? `${formatTime(Math.round(view.startMs))} – ${formatTime(Math.round(view.endMs))}`
-            : t.timelineZoomHint}
-        </span>
       </div>
 
       <section
@@ -298,6 +427,42 @@ export function TrimTimeline({
         onPointerMove={onTrackPointerMove}
         onPointerLeave={() => setHoverMs(null)}
       >
+        {waveform && waveform.peaks.length > 0 && waveform.end_ms > waveform.start_ms && (
+          <svg
+            viewBox="0 0 200 36"
+            preserveAspectRatio="none"
+            className="timeline-waveform"
+            role="img"
+            aria-label={t.waveformLabel}
+          >
+            {(() => {
+              const wfSpan = waveform.end_ms - waveform.start_ms;
+              const n = waveform.peaks.length;
+              const barStep = (wfSpan / n / viewSpan) * 200;
+              const barW = Math.max(0.5, barStep * 0.72);
+              const rects = [];
+              for (let i = 0; i < n; i += 1) {
+                const peak = waveform.peaks[i] ?? 0;
+                const midMs = waveform.start_ms + ((i + 0.5) / n) * wfSpan;
+                if (midMs < view.startMs || midMs > view.endMs) continue;
+                const x = ((midMs - view.startMs) / viewSpan) * 200 - barW / 2;
+                const h = Math.max(1.5, (Math.min(1000, peak) / 1000) * 28);
+                rects.push(
+                  <rect
+                    key={Math.round(midMs)}
+                    x={x.toFixed(2)}
+                    y={(18 - h / 2).toFixed(2)}
+                    width={barW.toFixed(2)}
+                    height={h.toFixed(2)}
+                    rx="0.4"
+                  />,
+                );
+              }
+              return rects;
+            })()}
+          </svg>
+        )}
+
         {heatmap && heatmap.length > 0 && (
           <svg
             viewBox="0 0 200 36"
@@ -364,11 +529,13 @@ export function TrimTimeline({
           ))}
 
         <div
-          className="timeline-selection"
+          className={`timeline-selection ${slipping ? 'timeline-selection-dragging' : ''}`}
           style={{
             left: toPct(clampedIn),
             width: toWidth(clampedIn, clampedOut),
           }}
+          title={t.dragRangeHint}
+          onPointerDown={beginSelectionDrag}
         />
 
         {isInView(clampedCurrent) && (
