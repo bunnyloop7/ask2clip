@@ -9,7 +9,8 @@ use ask2clip_core::dto::{JsRuntime, Platform, Quality, ShortEdge};
 use ask2clip_core::edl::Fit;
 use ask2clip_core::engine::Args;
 use ask2clip_core::engine::ffmpeg::{
-    self, Budget, BudgetPass, Canvas, ClipLength, Color, Encoder, GifSize, SoundCodec, Source,
+    self, Budget, BudgetPass, Canvas, ClipLength, Color, Encoder, Fades, GifSize, SoundCodec,
+    Source,
 };
 use ask2clip_core::engine::ffprobe::{self, StreamKind};
 use ask2clip_core::engine::ytdlp::{Fetch, Pick, YtDlp};
@@ -273,6 +274,10 @@ fn ffmpeg_cases() -> Cases {
         let length = ClipLength {
             frames: 150,
             samples: 240_240,
+            fades: Fades {
+                start: true,
+                end: true,
+            },
         };
         let output = PathBuf::from(format!("<job>/{}", ffmpeg::clip_name(0)));
         ffmpeg::composite_clip(source, cut, length, &canvas, x264, &output).unwrap()

@@ -8,7 +8,7 @@ use crate::dto::{
 };
 use crate::edl::{ClipEdl, Composite, ExportMode, Fit, Fps, Frame};
 use crate::engine::failure::{Private, Stage, ffmpeg_error};
-use crate::engine::ffmpeg::{self, Canvas, ClipLength, Color};
+use crate::engine::ffmpeg::{self, Canvas, ClipLength, Color, Fades};
 use crate::engine::ffprobe::MediaInfo;
 use crate::engine::ytdlp::Pick;
 use crate::geometry::{display_ratio, output_size};
@@ -319,6 +319,7 @@ pub fn run_composite_export(
                 ClipLength {
                     frames: frame_counts[idx],
                     samples: sample_counts[idx],
+                    fades: fades_of(&params.clips, idx),
                 },
                 &canvas,
                 encoder,
@@ -443,6 +444,20 @@ pub fn run_composite_export(
         actual_out_ms: total_dur_ms,
         qc: Some(qc),
     })
+}
+
+/// Two clips of one source that touch each other sound like one.
+fn fades_of(clips: &[CompositeClipInput], index: usize) -> Fades {
+    let is_cut = |left: Option<&CompositeClipInput>, right: Option<&CompositeClipInput>| {
+        !matches!((left, right), (Some(left), Some(right))
+            if left.source.source_key == right.source.source_key && left.out_ms == right.in_ms)
+    };
+    let before = index.checked_sub(1).and_then(|before| clips.get(before));
+    let clip = clips.get(index);
+    Fades {
+        start: is_cut(before, clip),
+        end: is_cut(clip, clips.get(index + 1)),
+    }
 }
 
 fn missing_frames(rate: FrameRate, cut: &PreciseCut, expected: u64) -> u64 {
@@ -642,6 +657,34 @@ mod tests {
         };
         assert_eq!(missing_frames(rate, &cut(194, 8_083_333), 485), 0);
         assert_eq!(missing_frames(rate, &cut(168, 7_000_000), 480), 60);
+    }
+
+    #[test]
+    fn only_a_real_cut_is_faded() {
+        let clip = |media_id: &str, in_ms, out_ms| CompositeClipInput {
+            clip_id: "clip".into(),
+            source: SourceDescriptor {
+                source_key: format!("youtube:{media_id}"),
+                ..crate::media_pipeline::tests::long_source()
+            },
+            in_ms,
+            out_ms,
+            cookie_file: None,
+        };
+        let clips = [
+            clip("a", 1000, 2000),
+            clip("a", 2000, 3000),
+            clip("a", 3500, 4000),
+            clip("b", 4000, 5000),
+        ];
+        let fades: Vec<_> = (0..clips.len())
+            .map(|index| fades_of(&clips, index))
+            .map(|fades| (fades.start, fades.end))
+            .collect();
+        assert_eq!(
+            fades,
+            [(true, false), (false, true), (true, true), (true, true)]
+        );
     }
 
     #[test]

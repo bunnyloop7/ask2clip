@@ -10,7 +10,7 @@ use ask2clip_core::dto::ErrorCode;
 use ask2clip_core::edl::Fit;
 use ask2clip_core::engine::Args;
 use ask2clip_core::engine::failure::{Private, Stage, ffmpeg_error};
-use ask2clip_core::engine::ffmpeg::{self, Canvas, ClipLength, Color, Encoder, Source};
+use ask2clip_core::engine::ffmpeg::{self, Canvas, ClipLength, Color, Encoder, Fades, Source};
 use ask2clip_core::engine::ffprobe::{self, MediaInfo, StreamKind, VideoStream};
 use ask2clip_core::engine::progress::{EncodeProgress, Encoded};
 use ask2clip_core::geometry::display_ratio;
@@ -452,6 +452,10 @@ fn check_composite(name: &str, encoder: Encoder, canvas: Canvas, clips: &[(&str,
         let length = ClipLength {
             frames,
             samples: rate.sample_at(total + frames) - rate.sample_at(total),
+            fades: Fades {
+                start: true,
+                end: true,
+            },
         };
         total += frames;
         lengths.push(frames);
@@ -558,6 +562,51 @@ fn composite_of_difficult_sources() {
         ("gaps.mp4", (4000, 5500)),
     ];
     check_composite("composite-difficult", X264, canvas, &clips);
+}
+
+#[test]
+fn a_join_in_the_middle_of_a_wave_does_not_click() {
+    let job = job("fades");
+    let source = Media::test("cfr.mp4");
+    let canvas = Canvas {
+        size: (320, 180),
+        fit: Fit::Letterbox,
+        rate: FrameRate::new(30, 1).unwrap(),
+    };
+    let sound = |name: &str, range, has_fades: bool| -> Vec<i32> {
+        let length = ClipLength {
+            frames: 30,
+            samples: 48_000,
+            fades: Fades {
+                start: has_fades,
+                end: has_fades,
+            },
+        };
+        let (cut, output) = (source.plan(range).unwrap(), job.join(name));
+        let args = ffmpeg::composite_clip(&source.source(), &cut, length, &canvas, X264, &output);
+        ffmpeg_run(args.unwrap());
+        let mut decode = Command::new("ffmpeg");
+        decode.args(["-v", "error", "-i"]).arg(&output);
+        decode.args(["-map", "0:a:0", "-ac", "1", "-f", "s16le", "-"]);
+        let bytes = decode.output().unwrap().stdout;
+        let (samples, _) = bytes.as_chunks::<2>();
+        samples
+            .iter()
+            .map(|&two| i16::from_le_bytes(two).into())
+            .collect()
+    };
+    let (left, right) = ((1510, 2510), (3277, 4277));
+    let plain = [sound("a.mov", left, false), sound("b.mov", right, false)];
+    let faded = [sound("c.mov", left, true), sound("d.mov", right, true)];
+    let jump = |clips: &[Vec<i32>; 2]| (clips[1][0] - clips[0][47_999]).abs();
+    let steps = plain[0].windows(2).map(|two| (two[1] - two[0]).abs());
+    let usual = steps.max().unwrap();
+    assert!(jump(&plain) > 2 * usual, "{} {usual}", jump(&plain));
+    assert!(jump(&faded) <= usual, "{} {usual}", jump(&faded));
+    for (plain, faded) in plain.iter().zip(&faded) {
+        assert_eq!(faded.len(), 48_000);
+        assert_eq!(plain[240..47_760], faded[240..47_760]);
+    }
 }
 
 #[test]

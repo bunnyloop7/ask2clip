@@ -410,6 +410,32 @@ pub struct ClipLength {
     pub frames: u64,
     /// At 48 kHz.
     pub samples: u64,
+    pub fades: Fades,
+}
+
+/// Where the sound of a clip rises from or falls to silence, so that a cut in the middle of a wave
+/// does not click. Not where the next clip goes on without a gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fades {
+    pub start: bool,
+    pub end: bool,
+}
+
+/// 5 ms at 48 kHz.
+const FADE_SAMPLES: u64 = 240;
+
+impl Fades {
+    fn filters(self, samples: u64) -> String {
+        let length = FADE_SAMPLES.min(samples / 2);
+        let mut filters = String::new();
+        if self.start {
+            filters += &format!(",afade=t=in:ss=0:ns={length}");
+        }
+        if self.end {
+            filters += &format!(",afade=t=out:ss={}:ns={length}", samples - length);
+        }
+        filters
+    }
 }
 
 /// Stage B: one clip of a composite. All clips must use the same encoder. `None` if the picture
@@ -434,7 +460,12 @@ pub fn composite_clip_with_audio(
     audio_norm_filter: Option<&str>,
     output: &Path,
 ) -> Option<Args> {
-    let ClipLength { frames, samples } = length;
+    let ClipLength {
+        frames,
+        samples,
+        fades,
+    } = length;
+    let fades = fades.filters(samples);
     let (skip_video, skip_audio) = match cut.held {
         None => Default::default(),
         Some(HeldFrame { skip_us, .. }) => {
@@ -457,12 +488,12 @@ pub fn composite_clip_with_audio(
             Some(norm) => format!(
                 "[0:a:0]{skip_audio}aresample=48000:async=1:first_pts=0,{norm},aresample=48000,\
                  aformat=sample_fmts=s16:channel_layouts=stereo,\
-                 apad=whole_len={samples},atrim=end_sample={samples}"
+                 apad=whole_len={samples},atrim=end_sample={samples}{fades}"
             ),
             None => format!(
                 "[0:a:0]{skip_audio}aresample=48000:async=1:first_pts=0,\
                  aformat=sample_fmts=s16:channel_layouts=stereo,\
-                 apad=whole_len={samples},atrim=end_sample={samples}"
+                 apad=whole_len={samples},atrim=end_sample={samples}{fades}"
             ),
         }
     } else {
