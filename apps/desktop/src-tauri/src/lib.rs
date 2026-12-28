@@ -19,21 +19,11 @@ use crate::app::{WorkbenchRoute, show_workbench};
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|handle, argv, _cwd| {
-            let Some(state) = handle.try_state::<AppState>() else {
+            if handle.try_state::<AppState>().is_none() {
                 return;
-            };
+            }
             match parse_second_instance_args(&argv) {
-                SecondInstanceAction::FocusQuick => {
-                    let show_id = state.next_show_id();
-                    if let Some(window) = handle.get_webview_window("quick") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                        let _ = window.emit(
-                            "window://shown",
-                            serde_json::json!({ "show_id": show_id, "reason": "second_instance" }),
-                        );
-                    }
-                }
+                SecondInstanceAction::FocusQuick => app::show_quick(handle, "second_instance"),
                 SecondInstanceAction::OpenWorkbench(route) => {
                     if let Some(window) = handle.get_webview_window("workbench") {
                         let _ = window.show();

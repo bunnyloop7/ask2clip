@@ -430,27 +430,20 @@ impl AppState {
         source_key: &str,
         renew: RenewLookup,
     ) -> Option<SourceDescriptor> {
-        let (probed, is_recent) = {
-            let inner = self.lock();
-            let probed = inner.sources.get(source_key)?.clone();
-            (probed, inner.sources.get_fresh(source_key).is_some())
-        };
+        let inner = self.lock();
+        let info = &inner.sources.get(source_key)?.info;
         Some(SourceDescriptor {
-            source_key: probed.info.source_key,
-            platform: probed.info.platform,
-            media_id: probed.info.media_id,
-            canonical_url: probed.info.url,
-            title: probed.info.title,
-            duration_ms: probed.info.duration_ms,
-            duration_precision: probed.info.duration_precision,
-            preview_tier: probed.info.preview_tier,
-            login_required: probed.info.login_required,
-            has_hdr: Some(probed.info.has_hdr),
-            saved_lookup: if is_recent {
-                SavedLookup::Recent(probed.raw_json)
-            } else {
-                SavedLookup::Expired(renew)
-            },
+            source_key: info.source_key.clone(),
+            platform: info.platform,
+            media_id: info.media_id.clone(),
+            canonical_url: info.url.clone(),
+            title: info.title.clone(),
+            duration_ms: info.duration_ms,
+            duration_precision: info.duration_precision,
+            preview_tier: info.preview_tier,
+            login_required: info.login_required,
+            has_hdr: Some(info.has_hdr),
+            saved_lookup: SavedLookup::Known(renew),
         })
     }
 
@@ -1743,6 +1736,11 @@ pub fn show_quick(handle: &AppHandle, reason: &str) {
             "window://shown",
             serde_json::json!({ "show_id": show_id, "reason": reason }),
         );
+        // The window may have started to listen only after the scan at startup.
+        let state = handle.try_state::<AppState>();
+        if let Some(scan) = state.and_then(|state| state.cached_scan()) {
+            let _ = window.emit("doctor://changed", &scan.reports);
+        }
     }
 }
 

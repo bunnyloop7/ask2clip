@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -164,30 +163,32 @@ pub type RenewLookup = Arc<dyn Fn(&CancelToken) -> Result<Vec<u8>, AppError> + S
 pub enum SavedLookup {
     #[default]
     Missing,
-    Recent(Vec<u8>),
-    /// Renewed only when something has to be downloaded, not for what is in the cache.
-    Expired(RenewLookup),
+    /// Read, and renewed if it has expired, only when something has to be downloaded. A job may
+    /// have waited in the queue until then.
+    Known(RenewLookup),
 }
 
 impl fmt::Debug for SavedLookup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Missing => "Missing",
-            Self::Recent(_) => "Recent",
-            Self::Expired(_) => "Expired",
+            Self::Known(_) => "Known",
         })
     }
 }
 
 impl SavedLookup {
     /// Without a result the download looks the video up itself.
-    fn load(&self, cancel: &CancelToken) -> Result<Option<Cow<'_, [u8]>>, AppError> {
+    fn load(&self, cancel: &CancelToken) -> Result<Option<Vec<u8>>, AppError> {
         match self {
             Self::Missing => Ok(None),
-            Self::Recent(raw) => Ok(Some(Cow::Borrowed(raw))),
-            Self::Expired(renew) => match renew(cancel) {
-                Ok(raw) => Ok(Some(Cow::Owned(raw))),
-                Err(error) if cancel.is_cancelled() => Err(error),
+            Self::Known(renew) => match renew(cancel) {
+                Ok(raw) => Ok(Some(raw)),
+                Err(error)
+                    if cancel.is_cancelled() || error.code == ErrorCode::SourceRateLimited =>
+                {
+                    Err(error)
+                }
                 Err(error) => {
                     tracing::warn!(code = ?error.code, "could not renew the lookup");
                     Ok(None)
@@ -1981,6 +1982,24 @@ pub(crate) mod tests {
             missing_qc_filters: Vec::new(),
             bounded_requests: false,
         }
+    }
+
+    #[test]
+    fn only_a_rate_limit_keeps_a_failed_renewal_from_trying_the_address() {
+        let failing = |code| {
+            SavedLookup::Known(Arc::new(move |_: &CancelToken| {
+                Err(AppError {
+                    code,
+                    retryable: true,
+                    detail_redacted: "renewal failed".into(),
+                })
+            }))
+        };
+        let cancel = CancelToken::default();
+        let other = failing(ErrorCode::ExtractorFailed).load(&cancel);
+        assert_eq!(other.unwrap(), None);
+        let limited = failing(ErrorCode::SourceRateLimited).load(&cancel);
+        assert_eq!(limited.unwrap_err().code, ErrorCode::SourceRateLimited);
     }
 
     #[test]
