@@ -25,6 +25,8 @@ import {
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
   messagesFor,
+  NEXT_PREVIEW_LEAD_MS,
+  nextPlaybackJump,
   nudgeRangeEdge,
   PLAYBACK_RATES,
   type Platform,
@@ -54,6 +56,12 @@ import { ShortcutsModal } from './components/ShortcutsModal';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import { mediaUrlForToken, type TimelineWaveform, TrimTimeline } from './components/TrimTimeline';
 import { THIRD_PARTY_NOTICES } from './notices.generated';
+import {
+  type PreviewReadyEvent,
+  type PreviewWaveformEvent,
+  useNextPreview,
+  usePauseOnClose,
+} from './useNextPreview';
 
 type WorkbenchTab = 'board' | 'onboarding' | 'settings' | 'doctor' | 'about';
 
@@ -75,23 +83,6 @@ interface CacheUsageView {
   transcripts_bytes: number;
   ytdlp_bytes: number;
   total_bytes: number;
-}
-
-interface PreviewReadyEvent {
-  job_id?: string;
-  source_key: string;
-  media_token: string;
-  path: 'native' | 'proxy';
-  window?: { in_ms: number; out_ms: number } | null;
-  media_origin_ms: number;
-}
-
-interface PreviewWaveformEvent {
-  job_id?: string;
-  source_key: string;
-  start_ms: number;
-  end_ms: number;
-  peaks: number[];
 }
 
 interface JobProgressEvent {
@@ -219,6 +210,12 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const activePreviewJobIdRef = useRef<string | null>(null);
   const activeWaveformJobIdRef = useRef<string | null>(null);
   const previewPendingRef = useRef(false);
+  /** Play as soon as the requested part is there. */
+  const playWhenLoadedRef = useRef(false);
+  /** Unlike `paused`, still true when playback has just reached the end of the file. */
+  const wasPlayingRef = useRef(false);
+  const nextPreview = useNextPreview();
+  usePauseOnClose(videoRef);
   const nudgeCommitTimerRef = useRef<number | null>(null);
 
   const selectedSource = selectedSourceKey ? (probedMap[selectedSourceKey] ?? null) : null;
@@ -316,7 +313,24 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     if (prevJobId) {
       void invoke('job_cancel', { jobId: prevJobId });
     }
-  }, []);
+    nextPreview.drop();
+  }, [nextPreview]);
+
+  const showPreview = useCallback(
+    (ready: PreviewReadyEvent, nextWaveform: PreviewWaveformEvent | null) => {
+      activePreviewJobIdRef.current = null;
+      activeWaveformJobIdRef.current = ready.job_id ?? null;
+      previewPendingRef.current = false;
+      requestedWindowRef.current = null;
+      setPreviewToken(ready.media_token);
+      setPreviewPath(ready.path);
+      setPreviewWindow(ready.window ?? null);
+      setMediaOriginMs(ready.media_origin_ms);
+      setWaveform(nextWaveform);
+      setPreviewLoading(false);
+    },
+    [],
+  );
 
   const requestPreview = useCallback(
     async (info: SourceInfo, windowRange: PreviewWindow | null, forceProxy: boolean) => {
@@ -349,9 +363,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   );
 
   const seekTo = useCallback(
-    (targetMs: number) => {
+    (targetMs: number, shouldPlay?: boolean) => {
       const info = selectedSourceRef.current;
       if (!info) return;
+      const video = videoRef.current;
+      const isPlaying = shouldPlay ?? (video !== null && !video.paused);
       const clamped = Math.max(0, Math.min(info.duration_ms, Math.round(targetMs)));
       isScrubbingRef.current = false;
       setCurrentMs(clamped);
@@ -359,7 +375,25 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         info.preview_tier === 'L' &&
         !isTargetInPreviewWindow(clamped, previewWindow, info.duration_ms)
       ) {
+        // A second jump, before the first one has arrived, must not end the playback.
+        playWhenLoadedRef.current =
+          isPlaying ||
+          (shouldPlay === undefined && previewPendingRef.current && playWhenLoadedRef.current);
+        video?.pause();
         pendingSeekMsRef.current = clamped;
+        const next = nextPreview.take(info.source_key, clamped, info.duration_ms);
+        if (next) {
+          cancelPendingPreview();
+          if (next.ready) {
+            showPreview(next.ready, next.waveform);
+          } else {
+            activePreviewJobIdRef.current = next.jobId;
+            previewPendingRef.current = true;
+            requestedWindowRef.current = next.window;
+            setPreviewLoading(true);
+          }
+          return;
+        }
         if (
           !previewPendingRef.current ||
           !isTargetInPreviewWindow(clamped, requestedWindowRef.current, info.duration_ms)
@@ -376,11 +410,21 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         setPreviewLoading(false);
       }
       pendingSeekMsRef.current = null;
-      if (videoRef.current) {
-        videoRef.current.currentTime = Math.max(0, (clamped - mediaOriginMs) / 1000);
+      playWhenLoadedRef.current = false;
+      if (video) {
+        video.currentTime = Math.max(0, (clamped - mediaOriginMs) / 1000);
+        if (isPlaying && video.paused) void video.play();
       }
     },
-    [cancelPendingPreview, mediaOriginMs, previewPath, previewWindow, requestPreview],
+    [
+      cancelPendingPreview,
+      mediaOriginMs,
+      nextPreview,
+      previewPath,
+      previewWindow,
+      requestPreview,
+      showPreview,
+    ],
   );
 
   /** For a handle that is still moving: outside the loaded part, only the time follows. */
@@ -412,7 +456,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       const isPlaying = video !== null && !video.paused;
       const fromMs = isPlaying ? mediaOriginMs + video.currentTime * 1000 : currentMs;
       video?.pause();
-      seekTo(stepFrameMs(fromMs, info.fps_milli, delta, info.duration_ms));
+      seekTo(stepFrameMs(fromMs, info.fps_milli, delta, info.duration_ms), false);
     },
     [currentMs, mediaOriginMs, seekTo],
   );
@@ -452,6 +496,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       setHits([]);
       setCurrentMs(startAtMs);
       pendingSeekMsRef.current = startAtMs > 0 ? startAtMs : null;
+      playWhenLoadedRef.current = false;
 
       const lWindow =
         info.preview_tier === 'L' ? previewWindowForTarget(startAtMs, info.duration_ms) : null;
@@ -653,16 +698,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       ) {
         return;
       }
-      activePreviewJobIdRef.current = null;
-      activeWaveformJobIdRef.current = event.payload.job_id ?? null;
-      previewPendingRef.current = false;
-      requestedWindowRef.current = null;
-      setPreviewToken(event.payload.media_token);
-      setPreviewPath(event.payload.path);
-      setPreviewWindow(event.payload.window ?? null);
-      setMediaOriginMs(event.payload.media_origin_ms);
-      setWaveform(null);
-      setPreviewLoading(false);
+      showPreview(event.payload, null);
     });
     const unlistenWaveform = listen<PreviewWaveformEvent>('preview://waveform', (event) => {
       const current = selectedSourceRef.current;
@@ -757,7 +793,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       void unlistenProg.then((fn) => fn());
       void unlistenAi.then((fn) => fn());
     };
-  }, [loadBoard, loadJobs, loadSettings, runDoctor]);
+  }, [loadBoard, loadJobs, loadSettings, runDoctor, showPreview]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -808,7 +844,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         case 'toggle_play': {
           const el = videoRef.current;
           if (!el) break;
-          if (el.paused) void el.play();
+          if (previewPendingRef.current && pendingSeekMsRef.current !== null) {
+            playWhenLoadedRef.current = !playWhenLoadedRef.current;
+          } else if (el.paused) void el.play();
           else el.pause();
           break;
         }
@@ -1116,6 +1154,37 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         item.ecosystem.toLowerCase().includes(q),
     );
   }, [noticesFilter]);
+
+  /** Keeps the shown time, the loop and the parts of a long video in step with the player. */
+  const followPlayback = (video: HTMLVideoElement, hasEnded = false) => {
+    if (!selectedSource || pendingSeekMsRef.current !== null || isScrubbingRef.current) return;
+    const ms = mediaOriginMs + Math.round(video.currentTime * 1000);
+    setCurrentMs(ms);
+    const loop =
+      abLoop && activeClipRange
+        ? { in_ms: activeClipRange.inMs, out_ms: activeClipRange.outMs }
+        : null;
+    // `onEnded` follows and knows whether the video was playing.
+    if (video.ended && !hasEnded) return;
+    if (!hasEnded && loop) {
+      const target = loopPositionMs(ms, loop.in_ms, loop.out_ms);
+      if (target !== null) {
+        seekTo(target);
+        return;
+      }
+    }
+    const jump = nextPlaybackJump(ms, previewWindow, selectedSource.duration_ms, loop);
+    if (!jump) return;
+    if (hasEnded || (ms >= jump.atMs && !video.paused)) {
+      seekTo(jump.targetMs, true);
+    } else if (
+      !video.paused &&
+      jump.window &&
+      jump.atMs - ms <= NEXT_PREVIEW_LEAD_MS * playbackRate
+    ) {
+      nextPreview.prepare(selectedSource.source_key, jump.window, previewPath === 'proxy');
+    }
+  };
 
   return (
     <main
@@ -1532,9 +1601,22 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                           ? mediaUrlForToken(bootstrap.os, selectedSource.thumb_token)
                           : undefined
                       }
-                      onPlay={() => setPlaying(true)}
-                      onPause={() => setPlaying(false)}
+                      onPlay={() => {
+                        wasPlayingRef.current = true;
+                        setPlaying(true);
+                      }}
+                      onPause={(event) => {
+                        if (!event.currentTarget.ended) wasPlayingRef.current = false;
+                        setPlaying(false);
+                      }}
+                      onEnded={(event) => {
+                        if (!wasPlayingRef.current) return;
+                        wasPlayingRef.current = false;
+                        followPlayback(event.currentTarget, true);
+                      }}
                       onLoadedMetadata={(event) => {
+                        // A new file starts at normal speed.
+                        event.currentTarget.playbackRate = playbackRate;
                         const target = pendingSeekMsRef.current;
                         if (target === null) return;
                         if (
@@ -1546,6 +1628,10 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                             (target - mediaOriginMs) / 1000,
                           );
                           pendingSeekMsRef.current = null;
+                          if (playWhenLoadedRef.current) {
+                            playWhenLoadedRef.current = false;
+                            void event.currentTarget.play();
+                          }
                         }
                       }}
                       onError={() => {
@@ -1561,22 +1647,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                           );
                         }
                       }}
-                      onTimeUpdate={(event) => {
-                        if (pendingSeekMsRef.current !== null || isScrubbingRef.current) return;
-                        const ms =
-                          mediaOriginMs + Math.round(event.currentTarget.currentTime * 1000);
-                        setCurrentMs(ms);
-                        if (abLoop && activeClipRange) {
-                          const target = loopPositionMs(
-                            ms,
-                            activeClipRange.inMs,
-                            activeClipRange.outMs,
-                          );
-                          if (target !== null) {
-                            seekTo(target);
-                          }
-                        }
-                      }}
+                      onTimeUpdate={(event) => followPlayback(event.currentTarget)}
                     >
                       <track kind="captions" />
                     </video>
@@ -1645,8 +1716,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   onStepFrame={stepFrame}
                   onPlaySelection={() => {
                     const start = activeClipRange?.inMs ?? 0;
-                    seekTo(start);
-                    void videoRef.current?.play();
+                    seekTo(start, true);
                   }}
                 />
 

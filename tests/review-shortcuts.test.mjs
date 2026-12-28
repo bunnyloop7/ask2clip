@@ -18,6 +18,7 @@ import {
   MIN_CLIP_MS,
   matchQuickExportPreset,
   nextHeatmapPeak,
+  nextPlaybackJump,
   nudgeRangeEdge,
   PLAYBACK_RATES,
   previewWindowForTarget,
@@ -448,6 +449,54 @@ describe('L-tier preview window navigation', () => {
     expect(isTargetInPreviewWindow(239_999, tail, 300_000)).toBe(false);
     expect(isTargetInPreviewWindow(300_000, tail, 300_000)).toBe(true);
     expect(isTargetInPreviewWindow(10_000, null, 300_000)).toBe(false);
+  });
+
+  test('plays a long video from one loaded part to the next', () => {
+    const parts = [];
+    let loaded = previewWindowForTarget(20_000, 200_000);
+    for (let jump = nextPlaybackJump(20_000, loaded, 200_000, null); jump; ) {
+      expect(jump.atMs).toBe(loaded.out_ms);
+      expect(isTargetInPreviewWindow(jump.targetMs, jump.window, 200_000)).toBe(true);
+      parts.push(jump.window);
+      loaded = jump.window;
+      jump = nextPlaybackJump(jump.targetMs, loaded, 200_000, null);
+    }
+    expect(parts).toEqual([
+      { in_ms: 65_000, out_ms: 125_000 },
+      { in_ms: 125_000, out_ms: 185_000 },
+      { in_ms: 140_000, out_ms: 200_000 },
+    ]);
+  });
+
+  test('loops over a range that is longer than a loaded part', () => {
+    const loop = { in_ms: 100_000, out_ms: 190_000 };
+    const first = previewWindowForTarget(100_000, 600_000);
+    const forward = nextPlaybackJump(120_000, first, 600_000, loop);
+    expect(forward).toEqual({
+      atMs: 145_000,
+      targetMs: 145_000,
+      window: { in_ms: 145_000, out_ms: 205_000 },
+    });
+    expect(nextPlaybackJump(150_000, forward.window, 600_000, loop)).toEqual({
+      atMs: 190_000,
+      targetMs: 100_000,
+      window: first,
+    });
+    const short = { in_ms: 100_000, out_ms: 110_000 };
+    expect(nextPlaybackJump(105_000, first, 600_000, short)).toEqual({
+      atMs: 110_000,
+      targetMs: 100_000,
+      window: null,
+    });
+  });
+
+  test('stops at the end of the video unless a loop ends there', () => {
+    const tail = { in_ms: 540_000, out_ms: 600_000 };
+    expect(nextPlaybackJump(590_000, tail, 600_000, null)).toBeNull();
+    expect(nextPlaybackJump(590_000, null, 600_000, null)).toBeNull();
+    const all = { in_ms: 0, out_ms: 600_000 };
+    expect(nextPlaybackJump(599_980, null, 600_000, all)?.targetMs).toBe(0);
+    expect(nextPlaybackJump(Number.NaN, tail, 600_000, null)).toBeNull();
   });
 });
 

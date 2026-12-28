@@ -18,6 +18,8 @@ export const MIN_CLIP_MS = 500;
 export const MAX_BOARD_CLIP_MS = 30 * 60 * 1000;
 export const L_PREVIEW_WINDOW_MS = 60_000;
 export const L_PREVIEW_LEAD_IN_MS = 15_000;
+/** How long before the end of the loaded part the next one is requested, at normal speed. */
+export const NEXT_PREVIEW_LEAD_MS = 20_000;
 export const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 export const SHORT_EDGE_PRESETS = [2160, 1440, 1080, 720, 480] as const;
 export const ASPECT_RATIOS: Record<Aspect, readonly [number, number]> = {
@@ -297,6 +299,40 @@ export function isTargetInPreviewWindow(
     return targetMs <= window.out_ms;
   }
   return targetMs < window.out_ms;
+}
+
+export interface PlaybackJump {
+  /** Where playback cannot simply go on: the end of the loop or of the loaded part. */
+  atMs: number;
+  targetMs: number;
+  /** What has to be loaded for `targetMs`. `null` if it is there already. */
+  window: PreviewWindow | null;
+}
+
+/** `null` if the video just plays to its end. `loaded` is `null` if all of the video is there. */
+export function nextPlaybackJump(
+  currentMs: number,
+  loaded: PreviewWindow | null,
+  durationMs: number,
+  loop: PreviewWindow | null,
+): PlaybackJump | null {
+  if (!Number.isFinite(currentMs) || !Number.isFinite(durationMs) || durationMs <= 0) return null;
+  const total = Math.floor(durationMs);
+  const loadedEndMs = loaded ? Math.min(loaded.out_ms, total) : total;
+  if (loop && loop.in_ms < loop.out_ms && currentMs >= loop.in_ms && loop.out_ms <= loadedEndMs) {
+    const isLoaded = loaded === null || isTargetInPreviewWindow(loop.in_ms, loaded, total);
+    return {
+      atMs: loop.out_ms,
+      targetMs: loop.in_ms,
+      window: isLoaded ? null : previewWindowForTarget(loop.in_ms, total),
+    };
+  }
+  if (loadedEndMs >= total) return null;
+  return {
+    atMs: loadedEndMs,
+    targetMs: loadedEndMs,
+    window: previewWindowForTarget(loadedEndMs, total, L_PREVIEW_WINDOW_MS, 0),
+  };
 }
 
 export function findActiveCueIndex(cues: readonly Cue[], currentMs: number): number {
