@@ -26,7 +26,7 @@ export const zh: MessageCatalog = {
   cutFast: '快速剪切（关键帧）',
   cutPrecise: '精确剪切（重编码 MP4）',
   cutFastHint: '不重编码；起点可能提前到最近的关键帧。',
-  mkvWarning: '将以 MKV 保存。如需 MP4，请选择精确剪切。',
+  mkvWarning: '将以 MKV 保存。如需 MP4，请选择 1080p 或更低画质，或选择精确剪切。',
   quality: '画质',
   qualityOriginal: '原画质',
   exportFormat: '格式',

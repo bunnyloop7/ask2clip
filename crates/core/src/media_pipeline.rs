@@ -342,6 +342,9 @@ pub fn extract_preview_waveform(
 pub fn quality_format_key(pick: Pick) -> String {
     match pick {
         Pick::Copy(Quality::Original) => "copy:original".into(),
+        Pick::Copy(quality @ Quality::MaxShortEdge(edge)) if quality.prefers_mp4() => {
+            format!("copy:{}:mp4", u32::from(edge))
+        }
         Pick::Copy(Quality::MaxShortEdge(edge)) => format!("copy:{}", u32::from(edge)),
         Pick::Encode(Quality::Original) => "encode:original".into(),
         Pick::Encode(Quality::MaxShortEdge(edge)) => format!("encode:{}", u32::from(edge)),
@@ -503,15 +506,8 @@ pub fn run_quick_export(
                     measured: Some(eff_out_ms as f64),
                 });
             }
-            if let Some(gap_ms) = cov.audio_lead_gap_ms
-                && gap_ms > AUDIO_COVERAGE_TOLERANCE_MS
-            {
-                checks.push(QcCheck {
-                    id: QcCheckId::AudioLeadGap,
-                    result: QcResult::Warn,
-                    reason: Some("audio starts after video keyframe".into()),
-                    measured: Some(gap_ms as f64 / 1000.0),
-                });
+            if params.cut == Cut::Precise {
+                checks.extend(audio_lead_gap(cov.audio_start_ms, in_ms));
             }
 
             match params.cut {
@@ -546,6 +542,7 @@ pub fn run_quick_export(
                         )
                     });
                     let real_in_ms = kf_ms.map_or(in_ms, |kf| kf.min(in_ms));
+                    checks.extend(audio_lead_gap(cov.audio_start_ms, real_in_ms));
                     let shift_ms = in_ms.saturating_sub(real_in_ms);
                     if shift_ms > 50 {
                         checks.push(QcCheck {
@@ -1651,7 +1648,19 @@ fn download_source(
 pub struct CoverageCheck {
     pub effective_out_ms: u64,
     pub eof_adjusted: bool,
-    pub audio_lead_gap_ms: Option<u64>,
+    pub audio_start_ms: Option<u64>,
+}
+
+/// A section may start with a picture that is older than its sound. That only matters if the cut
+/// starts there too.
+fn audio_lead_gap(audio_start_ms: Option<u64>, cut_start_ms: u64) -> Option<QcCheck> {
+    let gap_ms = audio_start_ms?.saturating_sub(cut_start_ms);
+    (gap_ms > AUDIO_COVERAGE_TOLERANCE_MS).then(|| QcCheck {
+        id: QcCheckId::AudioLeadGap,
+        result: QcResult::Warn,
+        reason: Some("audio starts after the picture".into()),
+        measured: Some(gap_ms as f64 / 1000.0),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1718,20 +1727,16 @@ pub fn verify_stream_coverage(
         }
     }
 
-    let audio_lead_gap_ms = if let Some(audio) = info.audio.first() {
-        let a_start_ms = audio
-            .start_us
-            .or(info.start_us)
-            .map(|us| u64::try_from(us.max(0)).unwrap_or(0) / 1000);
-        a_start_ms.map(|a_s| a_s.saturating_sub(v_start_ms))
-    } else {
-        None
-    };
+    let audio_start_ms = info
+        .audio
+        .first()
+        .and_then(|audio| audio.start_us.or(info.start_us))
+        .map(|us| u64::try_from(us.max(0)).unwrap_or(0) / 1000);
 
     Ok(CoverageCheck {
         effective_out_ms,
         eof_adjusted,
-        audio_lead_gap_ms,
+        audio_start_ms,
     })
 }
 
@@ -1976,6 +1981,15 @@ pub(crate) mod tests {
             missing_qc_filters: Vec::new(),
             bounded_requests: false,
         }
+    }
+
+    #[test]
+    fn sound_is_missing_only_if_it_starts_after_the_cut() {
+        assert_eq!(audio_lead_gap(Some(20_409), 24_500), None);
+        assert_eq!(audio_lead_gap(Some(24_590), 24_500), None);
+        assert_eq!(audio_lead_gap(None, 24_500), None);
+        let gap = audio_lead_gap(Some(27_500), 24_500).unwrap();
+        assert_eq!((gap.id, gap.measured), (QcCheckId::AudioLeadGap, Some(3.0)));
     }
 
     pub(crate) fn long_source() -> SourceDescriptor {

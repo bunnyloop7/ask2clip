@@ -26,7 +26,8 @@ export const ja: MessageCatalog = {
   cutFast: '高速カット（キーフレーム）',
   cutPrecise: '精密カット（MP4 再エンコード）',
   cutFastHint: '再エンコードなし。開始位置が直前のキーフレームに前倒しされる場合があります。',
-  mkvWarning: 'MKV 形式で保存されます。MP4 が必要な場合は精密カットを選択してください。',
+  mkvWarning:
+    'MKV 形式で保存されます。MP4 が必要な場合は 1080p 以下の画質または精密カットを選択してください。',
   quality: '画質',
   qualityOriginal: 'オリジナル',
   exportFormat: '形式',

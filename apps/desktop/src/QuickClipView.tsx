@@ -39,6 +39,7 @@ import {
   type ShortcutTargetKind,
   type SourceInfo,
   type StoryboardSprite,
+  savesAsMkv,
   snapRangeToCues,
   stepFrameMs,
   stepPlaybackRate,
@@ -836,7 +837,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   }, [notice]);
 
   const guidance = errorCode ? errorGuidance(errorCode, bootstrap.locale) : null;
-  const showMkvWarning = isVideo && cut === 'fast' && source?.original_container === 'mkv';
+  const isMkv = source !== null && savesAsMkv(source.original_container, cut, quality);
+  const showMkvWarning = isVideo && isMkv;
   const qualityValue = quality === 'original' ? 'original' : String(quality.max_short_edge);
   const quickCoverage = aiResult?.coverage?.[0];
   const hasAdvancedActive = activeTargetSize !== null || (canNormalize && normalizeLoudness);
@@ -1325,8 +1327,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                   onChange={(event) => setFormat(event.target.value as ExportFormat)}
                 >
                   <option value="video">
-                    {t.formatVideo} ·{' '}
-                    {cut === 'precise' || source.original_container !== 'mkv' ? 'MP4' : 'MKV'}
+                    {t.formatVideo} · {isMkv ? 'MKV' : 'MP4'}
                   </option>
                   <option value="m4a">{t.formatSound} · M4A</option>
                   <option value="mp3">{t.formatSound} · MP3</option>

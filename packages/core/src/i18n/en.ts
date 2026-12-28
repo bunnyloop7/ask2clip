@@ -24,7 +24,7 @@ export const en = {
   cutFast: 'Fast cut (keyframe)',
   cutPrecise: 'Precise cut (re-encode MP4)',
   cutFastHint: 'No re-encoding; start may shift earlier to the nearest keyframe.',
-  mkvWarning: 'Saves as MKV. Choose Precise cut if you need MP4.',
+  mkvWarning: 'Saves as MKV. Choose 1080p or lower, or Precise cut, if you need MP4.',
   quality: 'Quality',
   qualityOriginal: 'Original',
   exportFormat: 'Format',

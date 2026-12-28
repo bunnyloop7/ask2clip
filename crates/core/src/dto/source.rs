@@ -27,6 +27,13 @@ pub enum Quality {
     MaxShortEdge(#[ts(type = "2160 | 1440 | 1080 | 720 | 480")] ShortEdge),
 }
 
+impl Quality {
+    /// For streams that are copied. Above 1080p, MP4 would cost picture quality.
+    pub fn prefers_mp4(self) -> bool {
+        matches!(self, Self::MaxShortEdge(edge) if edge <= ShortEdge::P1080)
+    }
+}
+
 /// The largest size of an exported file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

@@ -26,7 +26,7 @@ export const ko: MessageCatalog = {
   cutFast: '빠른 컷 (키프레임)',
   cutPrecise: '프레임 정밀 컷 (MP4 재인코딩)',
   cutFastHint: '재인코딩이 없으며 시작점이 직전 키프레임으로 앞당겨질 수 있습니다.',
-  mkvWarning: 'MKV로 저장됩니다. MP4가 필요하면 프레임 정밀 컷을 선택하세요.',
+  mkvWarning: 'MKV로 저장됩니다. MP4가 필요하면 1080p 이하 화질이나 프레임 정밀 컷을 선택하세요.',
   quality: '화질',
   qualityOriginal: '원본 그대로',
   exportFormat: '형식',

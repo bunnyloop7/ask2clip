@@ -381,7 +381,7 @@ utf-8
 -f
 bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]
 -S
-res:1080,fps,proto
+res:1080,fps,proto,vext,aext,vcodec:h264
 -P
 <job>
 -o

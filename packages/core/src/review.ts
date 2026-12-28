@@ -528,6 +528,16 @@ export function matchQuickExportPreset(
   return hit?.id ?? null;
 }
 
+/** Up to 1080p, formats that fit into MP4 are preferred. Mirrors `Quality::prefers_mp4`. */
+export function savesAsMkv(
+  originalContainer: SourceInfo['original_container'],
+  cut: Cut,
+  quality: Quality,
+): boolean {
+  if (originalContainer !== 'mkv' || cut === 'precise') return false;
+  return quality === 'original' || quality.max_short_edge > 1080;
+}
+
 const MAX_DROPPED_TEXT_LEN = 8192;
 const STANDALONE_HTTPS_URL = /^https:\/\/[^\s<>"{}|\\^`[\]]+$/i;
 

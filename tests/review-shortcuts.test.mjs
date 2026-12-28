@@ -27,11 +27,21 @@ import {
   reorderBeforeClipId,
   resolveShortcut,
   sanitizeInlineText,
+  savesAsMkv,
   snapRangeToCues,
   splitHighlightSegments,
   stepPlaybackRate,
   storyboardTileAt,
 } from '../packages/core/src';
+
+test('says which exports become MKV', () => {
+  const upTo = (edge) => ({ max_short_edge: edge });
+  expect(savesAsMkv('mkv', 'fast', 'original')).toBe(true);
+  expect(savesAsMkv('mkv', 'fast', upTo(1440))).toBe(true);
+  expect(savesAsMkv('mkv', 'fast', upTo(1080))).toBe(false);
+  expect(savesAsMkv('mkv', 'precise', 'original')).toBe(false);
+  expect(savesAsMkv('mp4', 'fast', 'original')).toBe(false);
+});
 
 const baseKey = {
   code: 'KeyL',

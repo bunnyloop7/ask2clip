@@ -12,6 +12,8 @@ const FORMAT: &str = "bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]";
 const PREVIEW_FORMAT: &str = "b[ext=mp4][vcodec^=avc1][acodec!=none][height<=480]/\
     bv*[protocol^=m3u8][height<=480]+ba[protocol^=m3u8]/\
     b[height<=480]/bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]";
+/// Decides between formats of the same size: those that fit into MP4, and H.264 among them.
+const MP4_FIRST: &str = "vext,aext,vcodec:h264";
 const CONTAINERS: &str = "mp4/mkv";
 /// Read by [`super::progress`].
 const PROGRESS: &str = "download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s \
@@ -67,6 +69,9 @@ impl Pick {
             Quality::MaxShortEdge(edge) => format!("res:{}", u32::from(edge)),
         };
         match self {
+            Self::Copy(quality) if quality.prefers_mp4() => {
+                format!("{},fps,proto,{MP4_FIRST}", size(quality))
+            }
             Self::Copy(quality) => format!("{},fps,proto", size(quality)),
             Self::Encode(quality) => format!("hdr:SDR,{},fps,proto", size(quality)),
             Self::Preview => "hdr:SDR,res:480,fps,proto".to_owned(),
