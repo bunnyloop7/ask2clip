@@ -7,7 +7,7 @@
 > Cut the moment you need from an online video with one hotkey — or ask in plain language, review the full source, fine-tune, and combine clips into one export.
 
 > [!NOTE]
-> **Status: v0.1.0 is released.** Download it for Windows (x64) or macOS (Apple Silicon) from [GitHub Releases](https://github.com/bunnyloop7/ask2clip/releases/latest). Slices 0–4 are implemented (Quick Clip, Workbench EDL, hybrid preview, composite export, isolated cookies, opt-in Mode 1 AI with DLP & 64-case injection validation, Tool Doctor, third-party notices, and installers). See [04 · Milestones](docs/04_MVP_MILESTONES_AND_OPEN_QUESTIONS.md) for verified and environment-limited items.
+> **Status: v0.1.1 is released.** Download it for Windows (x64) or macOS (Apple Silicon) from [GitHub Releases](https://github.com/bunnyloop7/ask2clip/releases/latest). Slices 0–4 are implemented (Quick Clip, Workbench EDL, hybrid preview, composite export, isolated cookies, opt-in Mode 1 AI with DLP & 64-case injection validation, Tool Doctor, third-party notices, and installers). See [04 · Milestones](docs/04_MVP_MILESTONES_AND_OPEN_QUESTIONS.md) for verified and environment-limited items.
 
 ---
 
@@ -19,8 +19,8 @@ ask2clip is a lightweight desktop app (Windows 10/11, macOS 14+) built with Taur
 
 | View | Purpose |
 | --- | --- |
-| **Quick Clip** popup | Starts with the system, stays in the tray, and opens with a global hotkey (`Ctrl+Alt+C` on Windows, `Ctrl+Option+C` on macOS, configurable). Detects a supported URL from the clipboard (skipping private/password-manager clipboard markers) or accepts manual input. Default **Mode 0**: manual cut with zero AI tokens; supports original passthrough, fast keyframe cut, precise frame-accurate MP4 cut, heatmap peak jump, A-B loop, playback speed, and source citation copy. |
-| **Workbench** board | Search YouTube keywords, inspect synchronized transcripts (CJK + Latin local search), select ranges across captions or chapters, optionally preview and approve AI segment proposals, reorder clips with 200-step Undo/Redo, and export individual clips or one normalized composite MP4 (`blur_pad`, `letterbox`, `crop_center`). |
+| **Quick Clip** popup | Starts with the system, stays in the tray, and opens with a global hotkey (`Ctrl+Alt+C` on Windows, `Ctrl+Option+C` on macOS, configurable). Detects a supported URL from the clipboard (skipping private/password-manager clipboard markers) or accepts manual input. Default **Mode 0**: manual cut with zero AI tokens; supports original passthrough, fast keyframe cut, precise frame-accurate MP4 cut (with an optional 9:16, 1:1, or 4:5 crop), M4A/MP3/GIF export, heatmap peak jump, A-B loop, playback speed, and source citation copy. |
+| **Workbench** board | Search YouTube keywords, inspect synchronized transcripts (CJK + Latin local search), select ranges across captions (word by word in automatic captions) or chapters, optionally preview and approve AI segment proposals, reorder clips with 200-step Undo/Redo, and export individual clips or one normalized composite MP4 (`blur_pad`, `letterbox`, `crop_center`). |
 
 ### Design & Security Principles
 
@@ -60,8 +60,8 @@ Licensed under the [Apache License 2.0](LICENSE).
 
 ask2clip 是一款基于 Tauri v2、React/TypeScript 与 Rust 构建的轻量桌面视频剪辑工具（Windows 10/11、macOS 14+），支持 YouTube、TikTok 与 X（v0.1 不支持 Threads）。
 
-- **Quick Clip 快捷弹窗**：系统托盘常驻、全局快捷键唤起，自动识别剪贴板链接（跳过密码管理器等私密标记），默认 **Mode 0** 零 AI 调用，支持原画无损直出、快速关键帧截取、帧精确 MP4 导出、热力图峰值跳转、A-B 循环、倍速播放与来源引用复制。
-- **Workbench 工作台**：支持 YouTube 关键词搜索、中/日/韩/英本地字幕检索、字幕区间选择、200 步撤销/重做的 Clip EDL 剪辑板、批量单独导出与多源规格统一合成（`blur_pad` / `letterbox` / `crop_center`），以及可选的 Mode 1 BYOK / Ollama AI 辅助（OS 钥匙串密钥存储、发送前预览确认、确定性 DLP 脱敏/拦截与严格白名单校验）。
+- **Quick Clip 快捷弹窗**：系统托盘常驻、全局快捷键唤起，自动识别剪贴板链接（跳过密码管理器等私密标记），默认 **Mode 0** 零 AI 调用，支持原画无损直出、快速关键帧截取、帧精确 MP4 导出（可裁剪为 9:16、1:1、4:5）、M4A/MP3/GIF 导出、热力图峰值跳转、A-B 循环、倍速播放与来源引用复制。
+- **Workbench 工作台**：支持 YouTube 关键词搜索、中/日/韩/英本地字幕检索、字幕区间选择（自动字幕可按单词选择）、200 步撤销/重做的 Clip EDL 剪辑板、批量单独导出与多源规格统一合成（`blur_pad` / `letterbox` / `crop_center`），以及可选的 Mode 1 BYOK / Ollama AI 辅助（OS 钥匙串密钥存储、发送前预览确认、确定性 DLP 脱敏/拦截与严格白名单校验）。
 - **外部工具不随应用打包**：`yt-dlp`、FFmpeg 与 Deno/Node.js 通过内置 **Tool Doctor** 经用户确认后由 `winget` / `brew` 安装或手动指定路径。
 - **未签名版本提示**：启用代码签名与公证前，macOS Gatekeeper 或 Windows SmartScreen 可能会弹出安全提示；请仅从官方 [GitHub Releases](https://github.com/bunnyloop7/ask2clip/releases/latest) 下载并仅用于您拥有合法使用权的内容。第三方开源声明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
@@ -71,8 +71,8 @@ ask2clip 是一款基于 Tauri v2、React/TypeScript 与 Rust 构建的轻量桌
 
 ask2clip は Tauri v2・React/TypeScript・Rust で構築された軽量デスクトップアプリ（Windows 10/11、macOS 14+）です。YouTube・TikTok・X のオンライン動画から必要な区間を切り出し・結合できます（Threads は v0.1 対象外）。
 
-- **Quick Clip ポップアップ**：トレイ常駐・グローバルショートカット起動。クリップボードの非公開マーカーを尊重しつつ URL を検出し、既定の **Mode 0**（AI 送信なし）でオリジナル保存・高速カット・フレーム精密 MP4 書き出し・ヒートマップピーク移動・A-B ループ・再生速度変更・出典引用コピーを行えます。
-- **Workbench ボード**：YouTube キーワード検索、日・韓・中・英対応のローカル字幕検索、字幕範囲選択、200 段階 Undo/Redo 対応の Clip EDL、個別一括書き出し・異種ソース結合（`blur_pad` / `letterbox` / `crop_center`）、および任意有効化の Mode 1 AI（OS キーチェーン管理・送信前プレビュー承認・決定論的 DLP・64 件以上のインジェクション検証）を備えます。
+- **Quick Clip ポップアップ**：トレイ常駐・グローバルショートカット起動。クリップボードの非公開マーカーを尊重しつつ URL を検出し、既定の **Mode 0**（AI 送信なし）でオリジナル保存・高速カット・フレーム精密 MP4 書き出し（9:16・1:1・4:5 の切り抜き対応）・M4A/MP3/GIF 書き出し・ヒートマップピーク移動・A-B ループ・再生速度変更・出典引用コピーを行えます。
+- **Workbench ボード**：YouTube キーワード検索、日・韓・中・英対応のローカル字幕検索、字幕範囲選択（自動字幕は単語単位）、200 段階 Undo/Redo 対応の Clip EDL、個別一括書き出し・異種ソース結合（`blur_pad` / `letterbox` / `crop_center`）、および任意有効化の Mode 1 AI（OS キーチェーン管理・送信前プレビュー承認・決定論的 DLP・64 件以上のインジェクション検証）を備えます。
 - **外部ツール非同梱**：`yt-dlp`・FFmpeg・Deno/Node.js は同梱せず、内蔵 **Tool Doctor** からユーザー承認のうえ `winget` / `brew` で導入します。
 - **未署名ビルドの注意**：コード署名・公証を有効にする前は macOS Gatekeeper や Windows SmartScreen の警告が表示される場合があります。必ず公式 [GitHub Releases](https://github.com/bunnyloop7/ask2clip/releases/latest) から取得し、利用権限のあるコンテンツにのみご使用ください。ライセンス一覧は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
 
@@ -82,7 +82,7 @@ ask2clip は Tauri v2・React/TypeScript・Rust で構築された軽量デス�
 
 ask2clip은 Tauri v2·React/TypeScript·Rust로 만든 경량 데스크톱 앱(Windows 10/11, macOS 14+)으로, YouTube·TikTok·X 영상의 필요한 구간을 빠르게 자르거나 여러 클립을 합본으로 내보낼 수 있습니다(Threads는 v0.1 미지원).
 
-- **Quick Clip 팝업**: 트레이 상주·전역 단축키 호출, 비공개 클립보드 마커(비밀번호 관리자 등)를 건너뛰며 URL을 감지합니다. 기본 **Mode 0**(AI 전송 0)으로 원본 유지·빠른 컷·프레임 정밀 MP4 컷·히트맵 피크 점프·A-B 루프·배속·출처 인용 복사를 지원합니다.
-- **Workbench 보드**: YouTube 키워드 검색, 한/일/중/영 로컬 자막 검색, 동기화 자막 범위 선택, 200단계 Undo/Redo 기반 Clip EDL, 개별 일괄 저장 및 이기종 소스 합본(`blur_pad`·`letterbox`·`crop_center`), 선택적 Mode 1 AI(OS 키체인 키 보관·전송 전 미리보기 승인·출처별 결정적 DLP·64건 인젝션 검증)를 제공합니다.
+- **Quick Clip 팝업**: 트레이 상주·전역 단축키 호출, 비공개 클립보드 마커(비밀번호 관리자 등)를 건너뛰며 URL을 감지합니다. 기본 **Mode 0**(AI 전송 0)으로 원본 유지·빠른 컷·프레임 정밀 MP4 컷(9:16·1:1·4:5 자르기 가능)·M4A/MP3/GIF 저장·히트맵 피크 점프·A-B 루프·배속·출처 인용 복사를 지원합니다.
+- **Workbench 보드**: YouTube 키워드 검색, 한/일/중/영 로컬 자막 검색, 동기화 자막 범위 선택(자동 자막은 단어 단위), 200단계 Undo/Redo 기반 Clip EDL, 개별 일괄 저장 및 이기종 소스 합본(`blur_pad`·`letterbox`·`crop_center`), 선택적 Mode 1 AI(OS 키체인 키 보관·전송 전 미리보기 승인·출처별 결정적 DLP·64건 인젝션 검증)를 제공합니다.
 - **외부 도구 미포함**: `yt-dlp`·FFmpeg·Deno/Node.js는 앱에 포함하지 않으며, 내장 **Tool Doctor**에서 사용자 확인 후 `winget`/`brew`로 설치하거나 경로를 지정합니다.
 - **미서명 빌드 안내**: 코드 서명·공증 적용 전에는 macOS Gatekeeper 또는 Windows SmartScreen 경고가 표시될 수 있습니다. 반드시 공식 [GitHub Releases](https://github.com/bunnyloop7/ask2clip/releases/latest)에서 받고, 사용 권한이 있는 콘텐츠에만 사용해 주세요. 제3자 오픈소스 고지는 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)에서 확인할 수 있습니다.
