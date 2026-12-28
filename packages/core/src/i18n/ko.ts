@@ -29,6 +29,12 @@ export const ko: MessageCatalog = {
   mkvWarning: 'MKV로 저장됩니다. MP4가 필요하면 프레임 정밀 컷을 선택하세요.',
   quality: '화질',
   qualityOriginal: '원본 그대로',
+  exportFormat: '형식',
+  formatVideo: '영상',
+  formatSound: '소리',
+  formatSoundHint: '선택한 구간의 소리만 저장합니다.',
+  formatGifHint: '소리 없는 GIF로 저장합니다. 최대 15초, 10 MB이고 긴 변은 480픽셀까지입니다.',
+  gifTooLong: 'GIF는 15초까지 만들 수 있습니다.',
   targetSize: '파일 크기 제한',
   targetSizeNone: '제한 없음',
   targetSizeHint:

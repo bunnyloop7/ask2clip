@@ -429,7 +429,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `fetch_storyboard` | 공통 | `{ source_key }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색용(가용 시). 이미지 6장 안에서 영상 전체를 덮는 가장 큰 크기를 고른다 |
 | `prepare_preview` | 공통 | `{ source_key, window? }` → `job_id` | 완료 시 `preview://ready` |
 | `quick_draft_save` / `quick_draft_get` | quick | `{ source_key, draft }` / `{ source_key }` → `{ draft? }` | 5분 메모리 초안 보관·복원(디스크 미저장, 비밀값 금지) |
-| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size? }` → `job_id` | 연타 중복 제출 방지. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2) |
+| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size?, format? }` → `job_id` | 연타 중복 제출 방지. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2) |
 | `edl_get_board` | 공통 | → `{ rev, edl }` | 정본 손상 시 `EDL_CORRUPTED` |
 | `edl_recover_board` | workbench | `{ action: restore_backup \| start_fresh }` → `{ rev, edl }` | 손상본을 `.corrupt.<ts>`로 격리 보존 후 복구·초기화 |
 | `edl_apply_ops` | 공통 | `{ base_rev, ops[] }` → `{ rev, affected_clip_ids?, affected_source_ids? }` | 충돌 시 `EDL_REVISION_CONFLICT` |
@@ -486,13 +486,14 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 ### 4.3 오류 계약
 
 - 모든 명령은 `AppError { code, retryable, detail_redacted }`로 실패한다. `detail_redacted`에서는 홈 경로·쿠키 경로·키를 지우고 URL은 호스트까지만 남긴다.
-- 대표 `ErrorCode`: `TOOL_NOT_FOUND`, `TOOL_UNSUPPORTED_VERSION`, `TOOL_REJECTED_SHIM`, `JS_RUNTIME_MISSING`, `DOCTOR_PLAN_EXPIRED`, `DOCTOR_BUSY`, `DOCTOR_COMMAND_FAILED`, `URL_UNSUPPORTED`, `URL_NOT_DETECTED`, `SOURCE_NOT_PROBED`, `SOURCE_UNAVAILABLE`, `SOURCE_FORMAT_UNAVAILABLE`, `SOURCE_RATE_LIMITED`, `SOURCE_BOT_CHECK`, `SOURCE_LOGIN_REQUIRED`, `SOURCE_LIVE_UNSUPPORTED`, `SOURCE_DRM_PROTECTED`, `SOURCE_GEO_BLOCKED`, `EXTRACTOR_FAILED`, `NETWORK_UNAVAILABLE`, `REQUEST_TIMED_OUT`, `REQUEST_CANCELLED`, `TOOL_OUTPUT_INVALID`, `TRANSCRIPT_UNAVAILABLE`, `RANGE_INVALID`, `DISK_SPACE_LOW`, `ENCODER_UNAVAILABLE`, `HDR_CONVERSION_UNAVAILABLE`, `PREVIEW_CODEC_UNSUPPORTED`, `JOB_CANCELLED`, `JOB_STALLED`, `INPUT_CHANGED_DURING_JOB`, `IDEMPOTENCY_KEY_CONFLICT`, `PROCESS_KILL_FAILED`, `ROLLBACK_INCOMPLETE`, `OUTPUT_VERIFY_FAILED`, `OUTPUT_WRITE_FAILED`, `EDL_INVALID`, `EDL_CORRUPTED`, `EDL_VERSION_UNSUPPORTED`, `EDL_REVISION_CONFLICT`, `AI_GATE_LOCKED`, `AI_CONSENT_REQUIRED`, `AI_DLP_BLOCKED`, `AI_PREVIEW_EXPIRED`, `AI_SCHEMA_REJECTED`, `AI_TRUNCATED`, `AI_PROPOSAL_STALE`, `AI_CONTEXT_TOO_SMALL`, `AI_PROVIDER_ERROR`, `KEYCHAIN_UNAVAILABLE`, `COOKIE_FILE_INVALID`, `SETTINGS_UNREADABLE`, `ONBOARDING_REQUIRED`, `SHORTCUT_REGISTRATION_FAILED`, `WINDOW_NOT_ALLOWED`, `INTERNAL_STATE_ERROR`.
+- 대표 `ErrorCode`: `TOOL_NOT_FOUND`, `TOOL_UNSUPPORTED_VERSION`, `TOOL_REJECTED_SHIM`, `JS_RUNTIME_MISSING`, `DOCTOR_PLAN_EXPIRED`, `DOCTOR_BUSY`, `DOCTOR_COMMAND_FAILED`, `URL_UNSUPPORTED`, `URL_NOT_DETECTED`, `SOURCE_NOT_PROBED`, `SOURCE_UNAVAILABLE`, `SOURCE_FORMAT_UNAVAILABLE`, `SOURCE_RATE_LIMITED`, `SOURCE_BOT_CHECK`, `SOURCE_LOGIN_REQUIRED`, `SOURCE_LIVE_UNSUPPORTED`, `SOURCE_DRM_PROTECTED`, `SOURCE_GEO_BLOCKED`, `EXTRACTOR_FAILED`, `NETWORK_UNAVAILABLE`, `REQUEST_TIMED_OUT`, `REQUEST_CANCELLED`, `TOOL_OUTPUT_INVALID`, `TRANSCRIPT_UNAVAILABLE`, `AUDIO_UNAVAILABLE`, `RANGE_INVALID`, `DISK_SPACE_LOW`, `ENCODER_UNAVAILABLE`, `HDR_CONVERSION_UNAVAILABLE`, `PREVIEW_CODEC_UNSUPPORTED`, `JOB_CANCELLED`, `JOB_STALLED`, `INPUT_CHANGED_DURING_JOB`, `IDEMPOTENCY_KEY_CONFLICT`, `PROCESS_KILL_FAILED`, `ROLLBACK_INCOMPLETE`, `OUTPUT_VERIFY_FAILED`, `OUTPUT_WRITE_FAILED`, `EDL_INVALID`, `EDL_CORRUPTED`, `EDL_VERSION_UNSUPPORTED`, `EDL_REVISION_CONFLICT`, `AI_GATE_LOCKED`, `AI_CONSENT_REQUIRED`, `AI_DLP_BLOCKED`, `AI_PREVIEW_EXPIRED`, `AI_SCHEMA_REJECTED`, `AI_TRUNCATED`, `AI_PROPOSAL_STALE`, `AI_CONTEXT_TOO_SMALL`, `AI_PROVIDER_ERROR`, `KEYCHAIN_UNAVAILABLE`, `COOKIE_FILE_INVALID`, `SETTINGS_UNREADABLE`, `ONBOARDING_REQUIRED`, `SHORTCUT_REGISTRATION_FAILED`, `WINDOW_NOT_ALLOWED`, `INTERNAL_STATE_ERROR`.
 - `yt-dlp`·FFmpeg의 원문 오류는 Rust가 위 코드로 분류한다(분류표는 문서 03 §3.4). 분류하지 못한 `yt-dlp` 오류는 `EXTRACTOR_FAILED` + 마스킹된 요약으로 보이고, 도구 업데이트를 다음 행동으로 안내한다. 영상이 없다는 근거가 없으면 `SOURCE_UNAVAILABLE`로 표시하지 않는다.
 - 요청 제한(`SOURCE_RATE_LIMITED`)과 봇 확인(`SOURCE_BOT_CHECK`)은 자동으로 재시도하지 않는다. 우회 수단을 제공하지 않고 잠시 뒤 다시 시도하도록 안내한다.
 - 이름만으로 발생 조건을 알기 어려운 코드는 다음과 같다.
   - `ONBOARDING_REQUIRED`: 책임 있는 사용 확인 전에 조회·검색·내보내기 명령을 불렀다.
   - `URL_NOT_DETECTED`: 명령의 실패가 아니라 `detect_source_url`이 `via: none`을 돌려줬을 때 팝업이 쓰는 안내 문구의 키다.
   - `TRANSCRIPT_UNAVAILABLE`: 고른 언어의 자막이 없거나 로그인이 필요한 소스다. 해당 항목만 실패한다.
+  - `AUDIO_UNAVAILABLE`: 소리만 저장하려는 영상에 오디오 스트림이 없다.
   - `PREVIEW_CODEC_UNSUPPORTED`: 그대로 재생, 다시 담기, 프록시가 모두 실패했다. 미리보기만 막고 시각 입력과 내보내기는 계속 쓸 수 있다.
   - `SHORTCUT_REGISTRATION_FAILED`: 전역 단축키를 OS가 거부했다(다른 앱이 사용 중이거나 허용되지 않는 조합).
 
@@ -514,6 +515,7 @@ interface AppStatus {
 }
 type FeatureId = "probe" | "youtube_full" | "cut_fast" | "cut_precise" | "composite" | "hdr_to_sdr" | "ai";
 type Quality = "original" | { max_short_edge: 2160 | 1440 | 1080 | 720 | 480 };
+type ExportFormat = "video" | "m4a" | "mp3" | "gif"; // EDL에는 넣지 않는다
 type TargetSize = "mb10" | "mb25" | "mb50"; // 1 MB = 1,000,000바이트. EDL에는 넣지 않는다
 
 interface SourceInfo {
@@ -644,6 +646,7 @@ interface AiResult {
 | 원본 화질 | 형식 선택자 `bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`, 정렬 `-S "res,fps,proto"`, `--merge-output-format mp4/mkv` |
 | 화질 상한 | 위에서 정렬만 `-S "res:<짧은 변>,fps,proto"`로 바꾼다. `res`는 짧은 변 기준이고, 상한 이하가 없으면 가장 작은 화질을 고른다 |
 
+- **소리와 GIF**(`quick_export`의 `format`이 `m4a`·`mp3`·`gif`): `cut`·`quality`·`target_size`는 쓰지 않는다. 구간이 없거나 GIF가 15초를 넘으면 `RANGE_INVALID`다. 화면이 필요 없거나 작아지므로 짧은 변 480 이하의 정밀 컷용 소스를 받고, S 등급은 미리보기용으로 받은 원본을 쓴다(HDR일 수 있는 영상의 GIF는 제외). 소리는 정밀 컷과 같은 필터로 구간 길이에 정확히 맞춘다. GIF는 긴 변·초당 장수를 `480·15 → 400·12 → 320·10 → 240·10` 순으로 줄이며 10,000,000바이트 이하가 되면 멈추고, 파일 크기로 보아 역시 넘을 단계는 건너뛴다.
 - 실제 인자 전체는 문서 03 §3.3의 템플릿이 정본이다. 이 절은 그렇게 하는 이유와 계산 규칙을 정한다.
 - **스트림 선택과 메타데이터 제거**: 모든 출력은 첫 영상·첫 오디오만 담고(`-map 0:v:0 -map 0:a:0? -sn -dn`) 원본의 제목·챕터·태그를 지운다(`-map_metadata -1 -map_chapters -1`). 지우지 않으면 원본 제목과 잘라 낸 부분의 챕터가 결과 파일에 남는다(문서 04 §6 실측). 회전 정보는 스트림 쪽에 있어 유지된다.
 - **화질을 바꾸면 다시 받는다.** S 등급에서 캐시된 소스가 고른 상한보다 크면 재인코딩으로 줄이지 않고 그 화질의 형식을 새로 받는다. "재인코딩 없음"을 지키기 위해서다.
@@ -732,6 +735,7 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
 | 모든 출력 | `ffprobe`로 열림, 영상·오디오 스트림 수가 기대와 같음, 길이 > 0 | `approx` 메타데이터 끝점 보정 발생 시 실제 보정 시각 표시 |
 | 빠른 컷 | 요청 구간을 모두 덮음 | 실제 시작이 요청보다 앞섬(시각 표시), 앞부분 오디오가 100ms 넘게 비어 있음 |
 | 정밀 컷 | `ffmpeg -v error -xerror -i <출력> -f null -` 전체 디코딩 오류 0건(오류 시 비영 종료 강제), 프레임 수가 계획과 같음, 영상·오디오 시작 시각이 모두 0초(허용 1ms), 오디오 길이가 계획과 AAC 2프레임 이내 | 컷 시작·끝 80ms 경계 RMS > `-22 dBFS`(발화 절단 의심) |
+| 소리·GIF | 전체 디코딩 오류 0건, 스트림이 오디오 1개(GIF는 영상 1개)뿐임, 길이 차이 ≤ 100ms(GIF는 110ms), 소리의 코덱이 AAC·MP3임, GIF가 10,000,000바이트 이하 | 소리는 컷 경계 RMS와 전체 무음, GIF는 검은 화면·정지 화면 |
 | 합본 | 위 항목 + 해상도·fps·SAR·픽셀 형식·색 태그·오디오 규격 일치, 총 프레임 수 = `N`의 합, 모든 프레임 간격이 같은 틱, 오디오와 영상 길이 차이 ≤ AAC 1프레임(1024표본, 약 21ms) | 한 클립 구간 전체가 검은 화면·정지 프레임(`freezedetect`), `tpad` 복제 프레임 발생(Stage B 사전 부족분 계측), 컷 경계 80ms 발화 절단 의심(`>-22 dBFS`), 끝부분 3초 이상 연속 무음·암전(`dead_tail`), 또는 소스에 소리가 있는데 전체가 무음 |
 
 - 검증 결과는 구조화된 물리 QC 영수증(`QcReceipt`, §4.4)으로 항목마다 `pass` | `warn` | `fail` | `skipped(사유)`를 기록해 완료 이벤트(`job://state`)의 항목별 `qc`에 포함한다. 예를 들어 무음 소스의 개별 내보내기에서는 오디오 검사를 `pass`로 위장하지 않고 `skipped(no_audio_stream)`으로 남긴다.

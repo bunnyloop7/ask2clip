@@ -56,6 +56,34 @@ impl TargetSize {
     }
 }
 
+/// What a quick export writes. Everything but `Video` needs a range.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    #[default]
+    Video,
+    M4a,
+    Mp3,
+    Gif,
+}
+
+impl ExportFormat {
+    /// The container of a video may still change to that of the source.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Video => "mp4",
+            Self::M4a => "m4a",
+            Self::Mp3 => "mp3",
+            Self::Gif => "gif",
+        }
+    }
+
+    /// `GIF_MAX_MS` in `packages/core` has the same limit.
+    pub fn max_length_ms(self) -> Option<u64> {
+        (self == Self::Gif).then_some(15_000)
+    }
+}
+
 /// The shorter side of a picture, in pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]

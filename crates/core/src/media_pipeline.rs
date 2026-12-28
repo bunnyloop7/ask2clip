@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::dto::{
-    AppError, Cut, DurationPrecision, ErrorCode, JobState, Platform, PreviewTier, QcCheck,
-    QcCheckId, QcReceipt, QcResult, Quality, TargetSize,
+    AppError, Cut, DurationPrecision, ErrorCode, ExportFormat, JobState, Platform, PreviewTier,
+    QcCheck, QcCheckId, QcReceipt, QcResult, Quality, TargetSize,
 };
 use crate::engine::Args;
 use crate::engine::failure::{Private, Stage, ffmpeg_error, is_address_refused, ytdlp_error};
@@ -26,6 +26,7 @@ use crate::loudness;
 use crate::preview::{CodecSupport, PreviewPath, decide_preview_path, preview_mime_for_ext};
 use crate::process::{CancelToken, Finished, Running, STALL_SAMPLE, StallMonitor};
 use crate::qc::{ExtendedQcInput, evaluate_stream_start, run_extended_qc};
+use crate::sound_and_gif;
 use crate::source::SourceUrl;
 use crate::storage::cache::{CacheKey, CacheKind, CacheLease, CacheLookup, CacheStore};
 use crate::storage::{StoragePaths, now_utc_secs};
@@ -175,6 +176,8 @@ pub struct QuickExportParams {
     pub range: Option<(u64, u64)>,
     pub cut: Cut,
     pub quality: Quality,
+    /// `cut`, `quality` and `target_size` only matter for `Video`.
+    pub format: ExportFormat,
     /// Only for precise cuts.
     pub target_size: Option<TargetSize>,
     pub normalize_loudness: bool,
@@ -346,6 +349,10 @@ pub fn run_quick_export(
             retryable: false,
             detail_redacted: "export range is outside valid bounds".into(),
         });
+    }
+
+    if params.format != ExportFormat::Video {
+        return sound_and_gif::run(ctx, cache, params, params.format);
     }
 
     let precise_range = params.range.filter(|_| params.cut == Cut::Precise);
@@ -779,7 +786,7 @@ fn encode_and_check(
     Ok(())
 }
 
-fn run_encoder(
+pub(crate) fn run_encoder(
     ctx: &mut ItemContext<'_>,
     ffmpeg_path: &Path,
     args: Args,
@@ -1869,7 +1876,7 @@ pub fn probe_keyframe_before_ms(
     run(Some((in_ms, in_ms.saturating_add(1_000)))).or_else(|| run(None))
 }
 
-fn replace_extension(name: &str, ext: &str) -> String {
+pub(crate) fn replace_extension(name: &str, ext: &str) -> String {
     match name.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => format!("{stem}.{ext}"),
         _ => format!("{name}.{ext}"),
@@ -1877,7 +1884,7 @@ fn replace_extension(name: &str, ext: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn find_tool(name: &str) -> PathBuf {
@@ -1892,7 +1899,7 @@ mod tests {
     }
 
     /// `yt-dlp` does not exist here, so whatever needs a download fails.
-    fn offline_tools() -> ToolRuntime {
+    pub(crate) fn offline_tools() -> ToolRuntime {
         ToolRuntime {
             yt_dlp: std::env::temp_dir().join("ask2clip_no_yt_dlp.exe"),
             ffmpeg: find_tool("ffmpeg"),
@@ -1908,7 +1915,7 @@ mod tests {
         }
     }
 
-    fn long_source() -> SourceDescriptor {
+    pub(crate) fn long_source() -> SourceDescriptor {
         SourceDescriptor {
             source_key: "youtube:aaaaaaaaaaa".into(),
             platform: Platform::Youtube,
@@ -1940,7 +1947,7 @@ mod tests {
         assert!(status.success());
     }
 
-    fn run_job(
+    pub(crate) fn run_job(
         name: &str,
         mut work: impl FnMut(&mut ItemContext<'_>, &CacheStore, &StoragePaths) -> Result<(), AppError>,
     ) -> JobState {

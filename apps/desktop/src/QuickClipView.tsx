@@ -8,10 +8,12 @@ import {
   type Cue,
   type Cut,
   chapterToRange,
+  type ExportFormat,
   errorGuidance,
   extractDroppedUrls,
   formatCitation,
   formatTime,
+  GIF_MAX_MS,
   type Hit,
   isTargetInPreviewWindow,
   type JobSummary,
@@ -116,6 +118,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [quality, setQuality] = useState<Quality>(bootstrap.quick_prefs.quality);
   const [normalizeLoudness, setNormalizeLoudness] = useState(false);
   const [targetSize, setTargetSize] = useState<TargetSize | null>(null);
+  const [format, setFormat] = useState<ExportFormat>('video');
   const [playbackRate, setPlaybackRate] = useState<PlaybackRate>(1);
   const [abLoop, setAbLoop] = useState(false);
   const [playing, setPlaying] = useState(false);
@@ -183,10 +186,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     outMs > inMs &&
     outMs <= source.duration_ms &&
     outMs - inMs >= 500;
-  const activeTargetSize = cut === 'precise' ? targetSize : null;
+  const isVideo = format === 'video';
+  const isSound = format === 'm4a' || format === 'mp3';
+  const activeTargetSize = isVideo && cut === 'precise' ? targetSize : null;
+  const canNormalize = isSound || (isVideo && cut === 'precise');
   const isTooLongForTarget =
     rangeValid && activeTargetSize !== null && outMs - inMs > targetSizeMaxMs(activeTargetSize);
-  const canExportClip = rangeValid && !isTooLongForTarget;
+  const isTooLongForGif = rangeValid && format === 'gif' && outMs - inMs > GIF_MAX_MS;
+  const canExportClip = rangeValid && !isTooLongForTarget && !isTooLongForGif;
   const isTooLongForWorkbench = rangeValid && outMs - inMs > MAX_BOARD_CLIP_MS;
   const canSendToWorkbench = rangeValid && !isTooLongForWorkbench;
 
@@ -491,15 +498,27 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           range: fullVideo ? null : { in_ms: inMs, out_ms: outMs },
           quality,
           cut,
-          normalizeLoudness: !fullVideo && cut === 'precise' && normalizeLoudness,
+          normalizeLoudness: !fullVideo && canNormalize && normalizeLoudness,
           targetSize: fullVideo ? null : activeTargetSize,
+          format: fullVideo ? 'video' : format,
         });
         activeJobIdRef.current = jobId;
       } catch (err: unknown) {
         setErrorCode(parseAppError(err));
       }
     },
-    [activeTargetSize, cut, inMs, normalizeLoudness, outMs, quality, rangeValid, source],
+    [
+      activeTargetSize,
+      canNormalize,
+      cut,
+      format,
+      inMs,
+      normalizeLoudness,
+      outMs,
+      quality,
+      rangeValid,
+      source,
+    ],
   );
 
   const runDetect = useCallback(
@@ -708,7 +727,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           setPlaybackRate((prev) => stepPlaybackRate(prev, action.delta));
           break;
         case 'toggle_cut_mode':
-          persistPrefs(cut === 'fast' ? 'precise' : 'fast', quality);
+          if (isVideo) persistPrefs(cut === 'fast' ? 'precise' : 'fast', quality);
           break;
         case 'set_in':
           setActiveHandle('in');
@@ -768,6 +787,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     cut,
     hideQuick,
     inMs,
+    isVideo,
     outMs,
     persistPrefs,
     quality,
@@ -814,11 +834,11 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   }, [notice]);
 
   const guidance = errorCode ? errorGuidance(errorCode, bootstrap.locale) : null;
-  const showMkvWarning = cut === 'fast' && source?.original_container === 'mkv';
+  const showMkvWarning = isVideo && cut === 'fast' && source?.original_container === 'mkv';
   const qualityValue = quality === 'original' ? 'original' : String(quality.max_short_edge);
   const quickCoverage = aiResult?.coverage?.[0];
-  const hasAdvancedActive = cut === 'precise' && (targetSize !== null || normalizeLoudness);
-  const activePresetId = matchQuickExportPreset(cut, quality, targetSize);
+  const hasAdvancedActive = activeTargetSize !== null || (canNormalize && normalizeLoudness);
+  const activePresetId = isVideo ? matchQuickExportPreset(cut, quality, targetSize) : null;
   const presetLabel = (id: QuickExportPresetId): string => {
     switch (id) {
       case 'fast_original':
@@ -834,6 +854,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const applyPreset = (preset: QuickExportPreset) => {
     persistPrefs(preset.cut, preset.quality);
     setTargetSize(preset.targetSize);
+    setFormat('video');
   };
   const detectLabel =
     detectVia === 'clipboard'
@@ -1296,64 +1317,80 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 </label>
               </div>
               <div className="row row-tight">
-                <span className={`badge mono ${showMkvWarning ? 'badge-warn' : ''}`}>
-                  {cut === 'precise' || source.original_container !== 'mkv' ? 'MP4' : 'MKV'}
-                </span>
-                <button
-                  type="button"
-                  className={`pill-btn ${showAdvanced ? 'pill-active' : ''}`}
-                  onClick={() => setShowAdvanced((prev) => !prev)}
+                <select
+                  aria-label={t.exportFormat}
+                  value={format}
+                  onChange={(event) => setFormat(event.target.value as ExportFormat)}
                 >
-                  {t.quickOptionsToggle}
-                  {hasAdvancedActive && <span className="dot-indicator" />}
-                </button>
+                  <option value="video">
+                    {t.formatVideo} ·{' '}
+                    {cut === 'precise' || source.original_container !== 'mkv' ? 'MP4' : 'MKV'}
+                  </option>
+                  <option value="m4a">{t.formatSound} · M4A</option>
+                  <option value="mp3">{t.formatSound} · MP3</option>
+                  <option value="gif">GIF</option>
+                </select>
+                {format !== 'gif' && (
+                  <button
+                    type="button"
+                    className={`pill-btn ${showAdvanced ? 'pill-active' : ''}`}
+                    onClick={() => setShowAdvanced((prev) => !prev)}
+                  >
+                    {t.quickOptionsToggle}
+                    {hasAdvancedActive && <span className="dot-indicator" />}
+                  </button>
+                )}
               </div>
             </div>
 
             {!rangeValid && <p className="warn">{t.invalidRange}</p>}
 
             <div className="header-row wrap">
-              <div className="row wrap">
-                <fieldset
-                  className="segmented"
-                  aria-label={t.cutMode}
-                  title={`${t.shortcutToggleCut} (C)`}
-                >
-                  <button
-                    type="button"
-                    className={`segmented-btn ${cut === 'fast' ? 'segmented-active' : ''}`}
-                    onClick={() => persistPrefs('fast', quality)}
+              {isVideo ? (
+                <div className="row wrap">
+                  <fieldset
+                    className="segmented"
+                    aria-label={t.cutMode}
+                    title={`${t.shortcutToggleCut} (C)`}
                   >
-                    {t.cutFast}
-                  </button>
-                  <button
-                    type="button"
-                    className={`segmented-btn ${cut === 'precise' ? 'segmented-active' : ''}`}
-                    onClick={() => persistPrefs('precise', quality)}
+                    <button
+                      type="button"
+                      className={`segmented-btn ${cut === 'fast' ? 'segmented-active' : ''}`}
+                      onClick={() => persistPrefs('fast', quality)}
+                    >
+                      {t.cutFast}
+                    </button>
+                    <button
+                      type="button"
+                      className={`segmented-btn ${cut === 'precise' ? 'segmented-active' : ''}`}
+                      onClick={() => persistPrefs('precise', quality)}
+                    >
+                      {t.cutPrecise}
+                    </button>
+                  </fieldset>
+                  <select
+                    aria-label={t.quality}
+                    value={qualityValue}
+                    onChange={(event) => {
+                      const raw = event.target.value;
+                      const next: Quality =
+                        raw === 'original'
+                          ? 'original'
+                          : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
+                      persistPrefs(cut, next);
+                    }}
                   >
-                    {t.cutPrecise}
-                  </button>
-                </fieldset>
-                <select
-                  aria-label={t.quality}
-                  value={qualityValue}
-                  onChange={(event) => {
-                    const raw = event.target.value;
-                    const next: Quality =
-                      raw === 'original'
-                        ? 'original'
-                        : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
-                    persistPrefs(cut, next);
-                  }}
-                >
-                  <option value="original">{t.qualityOriginal}</option>
-                  {SHORT_EDGE_PRESETS.map((edge) => (
-                    <option key={edge} value={String(edge)}>
-                      {edge}p
-                    </option>
-                  ))}
-                </select>
-              </div>
+                    <option value="original">{t.qualityOriginal}</option>
+                    {SHORT_EDGE_PRESETS.map((edge) => (
+                      <option key={edge} value={String(edge)}>
+                        {edge}p
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              ) : (
+                <p className="muted">{isSound ? t.formatSoundHint : t.formatGifHint}</p>
+              )}
 
               <div className="row wrap">
                 <button
@@ -1373,9 +1410,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 >
                   {t.sendToWorkbench}
                 </button>
-                <button type="button" className="btn-ghost" onClick={() => void startExport(true)}>
-                  {t.exportFull}
-                </button>
+                {isVideo && (
+                  <button
+                    type="button"
+                    className="btn-ghost"
+                    onClick={() => void startExport(true)}
+                  >
+                    {t.exportFull}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1386,34 +1429,36 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 {t.targetSizeTooLong} {formatTime(targetSizeMaxMs(activeTargetSize))}
               </p>
             )}
+            {isTooLongForGif && <p className="warn">{t.gifTooLong}</p>}
             {showMkvWarning && <p className="warn">{t.mkvWarning}</p>}
 
-            {showAdvanced && (
+            {showAdvanced && format !== 'gif' && (
               <div className="disclosure-body">
-                {cut === 'fast' ? (
-                  <p className="muted">{t.cutFastHint}</p>
-                ) : (
+                {isVideo && cut === 'fast' && <p className="muted">{t.cutFastHint}</p>}
+                {canNormalize && (
                   <div className="row wrap">
-                    <div className="row row-tight" title={t.targetSizeHint}>
-                      <span className="field-label">{t.targetSize}</span>
-                      <button
-                        type="button"
-                        className={`pill-btn ${targetSize === null ? 'pill-active' : ''}`}
-                        onClick={() => setTargetSize(null)}
-                      >
-                        {t.targetSizeNone}
-                      </button>
-                      {TARGET_SIZES.map((size) => (
+                    {isVideo && (
+                      <div className="row row-tight" title={t.targetSizeHint}>
+                        <span className="field-label">{t.targetSize}</span>
                         <button
-                          key={size.value}
                           type="button"
-                          className={`pill-btn mono ${targetSize === size.value ? 'pill-active' : ''}`}
-                          onClick={() => setTargetSize(size.value)}
+                          className={`pill-btn ${targetSize === null ? 'pill-active' : ''}`}
+                          onClick={() => setTargetSize(null)}
                         >
-                          {size.megabytes} MB
+                          {t.targetSizeNone}
                         </button>
-                      ))}
-                    </div>
+                        {TARGET_SIZES.map((size) => (
+                          <button
+                            key={size.value}
+                            type="button"
+                            className={`pill-btn mono ${targetSize === size.value ? 'pill-active' : ''}`}
+                            onClick={() => setTargetSize(size.value)}
+                          >
+                            {size.megabytes} MB
+                          </button>
+                        ))}
+                      </div>
+                    )}
                     <label className="row" title={t.normalizeLoudnessHint}>
                       <input
                         type="checkbox"

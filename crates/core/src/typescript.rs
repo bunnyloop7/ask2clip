@@ -40,6 +40,7 @@ fn render() -> String {
         Cut,
         Quality,
         TargetSize,
+        ExportFormat,
         SourceInfo,
         DurationPrecision,
         SubtitleTrack,

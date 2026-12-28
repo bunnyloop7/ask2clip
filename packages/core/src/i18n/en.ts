@@ -27,6 +27,12 @@ export const en = {
   mkvWarning: 'Saves as MKV. Choose Precise cut if you need MP4.',
   quality: 'Quality',
   qualityOriginal: 'Original',
+  exportFormat: 'Format',
+  formatVideo: 'Video',
+  formatSound: 'Sound',
+  formatSoundHint: 'Saves only the sound of the selected range.',
+  formatGifHint: 'GIF without sound, up to 15 seconds and 10 MB. Longer edge up to 480 pixels.',
+  gifTooLong: 'A GIF can be up to 15 seconds long.',
   targetSize: 'File size limit',
   targetSizeNone: 'No limit',
   targetSizeHint:

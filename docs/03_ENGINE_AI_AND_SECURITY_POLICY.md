@@ -176,10 +176,12 @@
 | 빠른 컷 | `-ss <in> -i <소스> -t <out - in> MAP -c copy -avoid_negative_ts make_zero [-movflags +faststart] <결과>` |
 | 정밀 컷 | `-ss <첫 프레임 시각> -i <소스> MAP -fps_mode passthrough -enc_time_base:v 1:120000 -vf "trim=end_frame=<N>,<VF>" -af <AF> <인코더 인자> -c:a aac -b:a 192k -movflags +faststart <결과>` |
 | 정밀 컷 (프레임 간격이 넓은 소스) | `-ss <앞 프레임 시각> -i <소스> MAP -enc_time_base:v 1:120000 -vf <VF-S> -af <AF-S> <인코더 인자> -c:a aac -b:a 192k -movflags +faststart <결과>` |
+| 소리(M4A·MP3) | `-ss <in> -i <소스> -map 0:a:0 -map_metadata -1 -map_chapters -1 -af <AF> -c:a <aac 또는 libmp3lame> -b:a 192k [-movflags +faststart] <결과>` |
+| GIF | `-ss <in> -t <out - in> -i <소스> -map 0:v:0 -map_metadata -1 -map_chapters -1 -vf <GIF> <결과.gif>` |
 | 합본 Stage B | `-ss <첫 프레임 시각> -i <소스> -filter_complex "[0:v:0]<FIT>,<POST>[v];[0:a:0]<AUD>[a]" -map [v] -map [a] -map_metadata -1 -map_chapters -1 <인코더 인자> -g <GOP> -video_track_timescale 120000 -c:a pcm_s16le clip_NNN.mov` |
 | 합본 Stage B (소리 없는 소스) | 위에 `-f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000`을 두 번째 입력으로 넣고 오디오 그래프를 `[1:a:0]atrim=end_sample=<S>[a]`로 바꿈 |
 | 합본 Stage C | `-f concat -safe 1 -i list.txt -map 0:v:0 -map 0:a:0 -map_metadata -1 -map_chapters -1 -c:v copy -video_track_timescale 120000 -c:a aac -b:a 192k -movflags +faststart <결과>` |
-| 디코딩 검사 | `-xerror -i <결과> -map 0:v:0 -map 0:a:0? -f null -` |
+| 디코딩 검사 | `-xerror -i <결과> -map 0:v:0 -map 0:a:0? -f null -`(소리 파일은 `-map 0:a:0`만) |
 | 미리보기 프록시 | `-i <소스> MAP -vf <COLOR 변환을 포함한 scale=W:H>,setsar=1,format=yuv420p -fps_mode passthrough -enc_time_base:v 1:120000 <프록시 인코더 인자> -g 30 -c:a aac -b:a 128k -ac 2 -movflags +faststart <프록시>` |
 | MKV → WebM 다시 담기 | `-i <소스.mkv> MAP -c copy <미리보기.webm>` |
 | MPEG-TS → MP4 다시 담기 (정밀 컷·합본 전, 문서 02 §6.1) | `-i <소스.ts> MAP -c copy -movflags +faststart <소스.mp4>` |
@@ -187,10 +189,11 @@
 - `VF` = `[<HDR 변환>,]<색 변환·짝수 맞춤>,format=yuv420p,<setparams>`. 색 변환·`setparams`·HDR 변환 문자열은 문서 02 §6.2가 정본이다.
 - `AF` = `aresample=async=1:first_pts=0,apad=whole_dur=<길이>,atrim=duration=<길이>,asetpts=PTS-STARTPTS`
 - `VF-S` = `setpts=PTS-STARTPTS,fps=<fps>,trim=start=<OFF>,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=5,trim=end_frame=<N>,` + `VF`, `AF-S` = `atrim=start=<OFF>,asetpts=PTS-STARTPTS,` + `AF`
+- `GIF` = `[<HDR 변환>,]fps=<F>:start_time=0,tpad=stop_mode=clone:stop=5,trim=end_frame=<N>,scale=<W:H와 색 변환>,setsar=1,<setparams>,format=bgra,split[all][some];[some]fps=3,palettegen[palette];[all][palette]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle`. 길이는 입력에서 제한한다. 결과에 `-t`를 넣으면 `palettegen`이 구간 뒤의 화면까지 읽어 느려지고 색이 나빠진다(문서 04 §6.15).
 - `list.txt`에는 클립마다 `file 'clip_NNN.mov'`와 `duration <초, 소수 6자리>` 두 줄을 쓴다.
 - `FIT`·`POST`·`AUD`와 프레임 간격이 넓은 소스의 Stage B 변형은 문서 02 §6.2를 따른다.
 - 소리가 없는 소스의 개별 내보내기에서는 `-af`와 `-c:a` 인자를 뺀다.
-- `-movflags +faststart`는 MP4에만 넣는다. 빠른 컷과 구간 없는 저장의 컨테이너는 소스와 같다.
+- `-movflags +faststart`는 MP4와 M4A에만 넣는다. 빠른 컷과 구간 없는 저장의 컨테이너는 소스와 같다.
 
 #### 그 밖의 규칙
 

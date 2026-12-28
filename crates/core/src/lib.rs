@@ -21,6 +21,7 @@ pub mod preview;
 pub mod process;
 pub mod qc;
 pub mod schema;
+pub mod sound_and_gif;
 pub mod source;
 pub mod storage;
 pub mod target_size;

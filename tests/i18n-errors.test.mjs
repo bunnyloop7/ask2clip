@@ -17,7 +17,7 @@ describe('4-language i18n and error catalog', () => {
   });
 
   test('every ErrorCode has non-empty cause and nextAction in all four locales', () => {
-    expect(ALL_ERROR_CODES.length).toBe(57);
+    expect(ALL_ERROR_CODES.length).toBe(58);
     for (const code of ALL_ERROR_CODES) {
       for (const locale of locales) {
         const g = errorGuidance(code, locale);

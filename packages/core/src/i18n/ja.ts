@@ -29,6 +29,12 @@ export const ja: MessageCatalog = {
   mkvWarning: 'MKV 形式で保存されます。MP4 が必要な場合は精密カットを選択してください。',
   quality: '画質',
   qualityOriginal: 'オリジナル',
+  exportFormat: '形式',
+  formatVideo: '動画',
+  formatSound: '音声',
+  formatSoundHint: '選択した区間の音声だけを保存します。',
+  formatGifHint: '音声なしの GIF で保存します。最大 15 秒、10 MB、長辺は 480 ピクセルまでです。',
+  gifTooLong: 'GIF は 15 秒まで作成できます。',
   targetSize: 'ファイルサイズ上限',
   targetSizeNone: '制限なし',
   targetSizeHint:

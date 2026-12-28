@@ -275,15 +275,7 @@ fn precise_cut_filters(
     audio_norm_filter: Option<&str>,
     has_audio: bool,
 ) -> Args {
-    let length = seconds(cut.length_us);
-    let mut audio = match audio_norm_filter {
-        Some(norm) => format!(
-            "aresample=async=1:first_pts=0,{norm},aresample=48000,apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}"
-        ),
-        None => format!(
-            "aresample=async=1:first_pts=0,apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}"
-        ),
-    };
+    let mut audio = exact_audio(cut.length_us, audio_norm_filter);
     let fitted = match size {
         None => format!(
             "scale={},pad=ceil(iw/2)*2:ceil(ih/2)*2",
@@ -317,6 +309,91 @@ fn precise_cut_filters(
         args = args.with(["-af", &audio]);
     }
     args
+}
+
+/// Silence fills what is missing at either end.
+fn exact_audio(length_us: u64, norm_filter: Option<&str>) -> String {
+    let length = seconds(length_us);
+    let norm = norm_filter.map_or(String::new(), |norm| format!("{norm},aresample=48000,"));
+    format!(
+        "aresample=async=1:first_pts=0,{norm}apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SoundCodec {
+    Aac,
+    Mp3,
+}
+
+impl SoundCodec {
+    /// The name that `ffprobe` uses.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Aac => "aac",
+            Self::Mp3 => "mp3",
+        }
+    }
+}
+
+/// Only the sound. `from_us` counts from the start of the file.
+pub fn sound(
+    source: &Path,
+    from_us: u64,
+    length_us: u64,
+    codec: SoundCodec,
+    norm_filter: Option<&str>,
+    output: &Path,
+) -> Args {
+    let encoder = match codec {
+        SoundCodec::Aac => "aac",
+        SoundCodec::Mp3 => "libmp3lame",
+    };
+    common()
+        .option("-ss", seconds(from_us))
+        .option("-i", source)
+        .with(["-map", "0:a:0"])
+        .without_tags()
+        .option("-af", exact_audio(length_us, norm_filter))
+        .with(["-c:a", encoder, "-b:a", "192k"])
+        .output(output)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GifSize {
+    pub width: u32,
+    pub height: u32,
+    /// Pictures per second.
+    pub rate: u32,
+}
+
+/// `from_us` counts from the start of the file.
+///
+/// The length limits the input: the palette is made of all pictures that arrive, and none may come
+/// from behind the range. Three pictures per second give the same palette as all of them.
+pub fn gif(source: &Source, from_us: u64, length_us: u64, size: GifSize, output: &Path) -> Args {
+    let GifSize {
+        width,
+        height,
+        rate,
+    } = size;
+    let frames = (length_us * u64::from(rate) + 500_000) / 1_000_000;
+    let video = format!(
+        "{}fps={rate}:start_time=0,{HOLD_END},trim=end_frame={frames},\
+         scale={width}:{height}:{},setsar=1,{BT709_TAGS},format=bgra,split[all][some];\
+         [some]fps=3,palettegen[palette];\
+         [all][palette]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle",
+        source.color.first(),
+        source.color.options(),
+    );
+    common()
+        .option("-ss", seconds(from_us))
+        .option("-t", seconds(length_us))
+        .option("-i", source.file)
+        .with(["-map", "0:v:0"])
+        .without_tags()
+        .option("-vf", video)
+        .output(output)
 }
 
 /// What all clips of a composite have in common.
@@ -448,6 +525,14 @@ pub fn decode_check(file: &Path) -> Args {
         .with(["-map", "0:v:0", "-map", "0:a:0?", "-f", "null", "-"])
 }
 
+/// [`decode_check`] for a file without a picture.
+pub fn sound_decode_check(file: &Path) -> Args {
+    common()
+        .with(["-xerror"])
+        .option("-i", file)
+        .with(["-map", "0:a:0", "-f", "null", "-"])
+}
+
 /// Extracts low-rate mono 16-bit PCM to stdout for lightweight timeline waveform display.
 pub fn waveform_pcm(source: &Path, sample_rate: u32, max_seconds: u32) -> Args {
     Args::new(["-nostdin", "-hide_banner", "-v", "error"])
@@ -553,7 +638,10 @@ impl Args {
 
     /// FFmpeg takes the container from the extension.
     fn output(mut self, file: &Path) -> Self {
-        if file.extension().is_some_and(|extension| extension == "mp4") {
+        if file
+            .extension()
+            .is_some_and(|extension| extension == "mp4" || extension == "m4a")
+        {
             self = self.with(["-movflags", "+faststart"]);
         }
         self.value(file)

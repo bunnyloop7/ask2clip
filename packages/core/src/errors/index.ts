@@ -260,6 +260,13 @@ const CATALOG: Record<ErrorCode, LocaleEntry> = {
     ['この動画には利用可能な字幕がありません。', 'チャプターまたは手動で区間を選択してください。'],
     ['이 소스에서 사용할 수 있는 자막이 없습니다.', '챕터나 타임라인에서 직접 구간을 선택하세요.'],
   ),
+  AUDIO_UNAVAILABLE: entry(
+    false,
+    ['This video has no sound.', 'Choose video or GIF as the format.'],
+    ['此视频没有声音。', '请选择视频或 GIF 格式。'],
+    ['この動画には音声がありません。', '形式で動画または GIF を選択してください。'],
+    ['이 영상에는 소리가 없습니다.', '형식에서 영상이나 GIF를 선택하세요.'],
+  ),
   RANGE_INVALID: entry(
     false,
     ['Selected range is invalid.', 'Choose a range within the video duration (min 0.5s).'],

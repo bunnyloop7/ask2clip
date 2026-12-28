@@ -51,6 +51,9 @@ export function targetSizeMaxMs(target: TargetSize): number {
   return megabytes * 36_000;
 }
 
+/** `ExportFormat::max_length_ms` has the same limit. */
+export const GIF_MAX_MS = 15_000;
+
 export interface PreviewWindow {
   in_ms: number;
   out_ms: number;

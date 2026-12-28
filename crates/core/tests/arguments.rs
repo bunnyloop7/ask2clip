@@ -9,7 +9,7 @@ use ask2clip_core::dto::{JsRuntime, Platform, Quality, ShortEdge};
 use ask2clip_core::edl::Fit;
 use ask2clip_core::engine::Args;
 use ask2clip_core::engine::ffmpeg::{
-    self, Budget, BudgetPass, Canvas, ClipLength, Color, Encoder, Source,
+    self, Budget, BudgetPass, Canvas, ClipLength, Color, Encoder, GifSize, SoundCodec, Source,
 };
 use ask2clip_core::engine::ffprobe::{self, StreamKind};
 use ask2clip_core::engine::ytdlp::{Fetch, Pick, YtDlp};
@@ -273,6 +273,20 @@ fn ffmpeg_cases() -> Cases {
         let output = PathBuf::from(format!("<job>/{}", ffmpeg::clip_name(0)));
         ffmpeg::composite_clip(source, cut, length, &canvas, x264, &output).unwrap()
     };
+    let gif = |source| {
+        let size = GifSize {
+            width: 480,
+            height: 270,
+            rate: 15,
+        };
+        ffmpeg::gif(
+            source,
+            10_250_000,
+            5_000_000,
+            size,
+            Path::new("<job>/out.gif"),
+        )
+    };
     let ntsc = rate(30_000, 1001);
     let hdr = Source {
         color: Color::Hdr,
@@ -294,6 +308,34 @@ fn ffmpeg_cases() -> Cases {
             ffmpeg::join_clips(Path::new("<job>/list.txt"), mp4),
         ),
         case("decode check", ffmpeg::decode_check(mp4)),
+        case(
+            "sound, M4A",
+            ffmpeg::sound(
+                source.file,
+                10_250_000,
+                5_000_000,
+                SoundCodec::Aac,
+                None,
+                Path::new("<job>/out.m4a"),
+            ),
+        ),
+        case(
+            "sound, MP3, loudness",
+            ffmpeg::sound(
+                source.file,
+                10_250_000,
+                5_000_000,
+                SoundCodec::Mp3,
+                Some("<loudness>"),
+                Path::new("<job>/out.mp3"),
+            ),
+        ),
+        case(
+            "decode check, sound",
+            ffmpeg::sound_decode_check(Path::new("<job>/out.mp3")),
+        ),
+        case("GIF", gif(&source)),
+        case("GIF, HDR", gif(&hdr)),
         case(
             "preview copy, no audio, HDR",
             ffmpeg::proxy(

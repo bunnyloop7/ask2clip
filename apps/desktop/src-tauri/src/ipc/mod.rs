@@ -9,8 +9,8 @@ use ask2clip_core::composite::{CompositeClipInput, CompositeExportParams, run_co
 use ask2clip_core::doctor::plan::{DoctorAction, DoctorPlanPreview, filtered_manager_env};
 use ask2clip_core::dto::{
     AiPreview, AiRequestKind, AiResult, AppError, AppStatus, Bootstrap, Candidate, Cue, Cut,
-    ErrorCode, Hit, JobKind, JobState, JobSummary, JsRuntime, LinkId, Platform, Quality,
-    QuickPrefs, Settings, SourceInfo, StoryboardSprite, TargetSize, ToolId, ToolReport,
+    ErrorCode, ExportFormat, Hit, JobKind, JobState, JobSummary, JsRuntime, LinkId, Platform,
+    Quality, QuickPrefs, Settings, SourceInfo, StoryboardSprite, TargetSize, ToolId, ToolReport,
 };
 use ask2clip_core::edl::ExportMode;
 use ask2clip_core::engine::failure::{Private, ytdlp_error};
@@ -799,6 +799,7 @@ pub fn quick_export(
     cut: Cut,
     normalize_loudness: Option<bool>,
     target_size: Option<TargetSize>,
+    format: Option<ExportFormat>,
 ) -> Result<String, AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
     state.require_onboarding()?;
@@ -813,12 +814,13 @@ pub fn quick_export(
     let paths = state.storage_paths();
     let output_dir = state.resolve_output_dir();
     let range_tuple = range.map(|r| (r.in_ms, r.out_ms));
+    let format = format.unwrap_or_default();
     let output_name = clip_output_name(
         &source.title,
         source.platform,
         &source.media_id,
         range_tuple,
-        "mp4",
+        format.extension(),
     );
 
     let engine = state.job_engine();
@@ -843,6 +845,7 @@ pub fn quick_export(
                     "cut": cut,
                     "normalize_loudness": norm_loudness,
                     "target_size": target_size,
+                    "format": format,
                 })
                 .to_string(),
             }],
@@ -858,6 +861,7 @@ pub fn quick_export(
             range: range_tuple,
             cut,
             quality,
+            format,
             target_size,
             normalize_loudness: norm_loudness,
             cookie_file,
@@ -1786,6 +1790,7 @@ pub fn export_board(
                 range: Some((clip.in_ms, clip.out_ms)),
                 cut: edl.export.cut,
                 quality: edl.export.quality,
+                format: ExportFormat::Video,
                 target_size: None,
                 normalize_loudness: edl.export.normalize_loudness.unwrap_or(false),
                 cookie_file: cookie_file.clone(),
