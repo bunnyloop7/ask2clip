@@ -9,13 +9,13 @@ import {
   type Cut,
   chapterToRange,
   type ExportFormat,
-  errorGuidance,
   extractDroppedUrls,
   formatCitation,
   formatTime,
   GIF_MAX_MS,
   type Hit,
   isTargetInPreviewWindow,
+  isYtDlpOutdated,
   type JobSummary,
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
@@ -45,12 +45,16 @@ import {
   stepPlaybackRate,
   TARGET_SIZES,
   type TargetSize,
+  type ToolReport,
   targetSizeMaxMs,
+  upsertJob,
 } from '@ask2clip/core';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { type JobProgressView, JobStatusCard } from './components/JobStatusCard';
+import { ErrorAlert } from './components/ErrorAlert';
+import { JobList } from './components/JobList';
+import type { JobProgressView } from './components/JobStatusCard';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import {
@@ -133,8 +137,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [waveform, setWaveform] = useState<TimelineWaveform | null>(null);
   const [storyboards, setStoryboards] = useState<StoryboardSprite[]>([]);
   const storyboardRequestRef = useRef('');
-  const [activeJob, setActiveJob] = useState<JobSummary | null>(null);
-  const [jobProgress, setJobProgress] = useState<JobProgressView | null>(null);
+  const [jobs, setJobs] = useState<JobSummary[]>([]);
+  const [jobProgressById, setJobProgressById] = useState<Record<string, JobProgressView>>({});
+  const [jobLabels, setJobLabels] = useState<Record<string, string>>({});
+  const [isYtDlpOld, setIsYtDlpOld] = useState(false);
   const [showTranscript, setShowTranscript] = useState(false);
   const [transcriptLang, setTranscriptLang] = useState('');
   const [cues, setCues] = useState<Cue[]>([]);
@@ -155,7 +161,6 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const sourceRef = useRef<SourceInfo | null>(null);
   const transcriptLangRef = useRef('');
-  const activeJobIdRef = useRef<string | null>(null);
   const pendingSeekMsRef = useRef<number | null>(null);
   const isScrubbingRef = useRef(false);
   const requestedWindowRef = useRef<PreviewWindow | null>(null);
@@ -450,11 +455,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const restoreQuickJobs = useCallback(async () => {
     try {
       const list = await invoke<JobSummary[]>('job_list');
-      const latestQuick = [...list].reverse().find((j) => j.kind === 'quick_export');
-      if (latestQuick) {
-        activeJobIdRef.current = latestQuick.job_id;
-        setActiveJob(latestQuick);
-      }
+      setJobs(list.filter((job) => job.kind === 'quick_export'));
     } catch {
       // Non-fatal on startup.
     }
@@ -490,7 +491,6 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       if (!fullVideo && (!rangeValid || inMs === null || outMs === null)) return;
       setErrorCode(null);
       setNotice(null);
-      setJobProgress(null);
       const idempotencyKey = `qe_${source.source_key}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
       try {
         const jobId = await invoke<string>('quick_export', {
@@ -503,7 +503,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           targetSize: fullVideo ? null : activeTargetSize,
           format: fullVideo ? 'video' : format,
         });
-        activeJobIdRef.current = jobId;
+        const range = fullVideo
+          ? t.exportFull
+          : `${formatTime(inMs ?? 0)}–${formatTime(outMs ?? 0)}`;
+        setJobLabels((prev) => ({ ...prev, [jobId]: `${source.title} · ${range}` }));
       } catch (err: unknown) {
         setErrorCode(parseAppError(err));
       }
@@ -519,8 +522,11 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       quality,
       rangeValid,
       source,
+      t.exportFull,
     ],
   );
+
+  const openDoctor = () => void invoke('window_open_workbench', { route: 'doctor' });
 
   const runDetect = useCallback(
     async (preserveActiveWork: boolean) => {
@@ -621,8 +627,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     });
     const unlistenJob = listen<JobSummary>('job://state', (event) => {
       if (event.payload.kind === 'quick_export') {
-        activeJobIdRef.current = event.payload.job_id;
-        setActiveJob(event.payload);
+        setJobs((prev) => upsertJob(prev, event.payload));
         if (event.payload.error) {
           setErrorCode(event.payload.error.code);
         }
@@ -658,14 +663,19 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       }
     });
     const unlistenProg = listen<JobProgressEvent>('job://progress', (event) => {
-      if (activeJobIdRef.current && event.payload.job_id === activeJobIdRef.current) {
-        setJobProgress({
+      setJobProgressById((prev) => ({
+        ...prev,
+        [event.payload.job_id]: {
           stage: event.payload.stage,
           pct: event.payload.pct ?? null,
           bytes: event.payload.bytes ?? null,
           eta_s: event.payload.eta_s ?? null,
-        });
-      }
+        },
+      }));
+    });
+    const unlistenDoctor = listen<ToolReport[]>('doctor://changed', (event) => {
+      const ytDlp = event.payload.find((report) => report.tool === 'yt_dlp');
+      setIsYtDlpOld(isYtDlpOutdated(ytDlp?.version));
     });
     const unlistenAi = listen<{ request_id: string; state: string }>('ai://state', (event) => {
       if (event.payload.state === 'completed') {
@@ -683,6 +693,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       void unlistenWaveform.then((fn) => fn());
       void unlistenJob.then((fn) => fn());
       void unlistenProg.then((fn) => fn());
+      void unlistenDoctor.then((fn) => fn());
       void unlistenAi.then((fn) => fn());
     };
   }, [restoreQuickJobs, runDetect, showPreview]);
@@ -836,7 +847,6 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
-  const guidance = errorCode ? errorGuidance(errorCode, bootstrap.locale) : null;
   const isMkv = source !== null && savesAsMkv(source.original_container, cut, quality);
   const showMkvWarning = isVideo && isMkv;
   const qualityValue = quality === 'original' ? 'original' : String(quality.max_short_edge);
@@ -939,6 +949,16 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           {detectLabel && <span className="badge">{detectLabel}</span>}
         </div>
         <div className="row row-tight">
+          {isYtDlpOld && (
+            <button
+              type="button"
+              className="badge badge-btn badge-warn"
+              title={t.ytDlpOutdated}
+              onClick={openDoctor}
+            >
+              {t.ytDlpOutdatedBadge}
+            </button>
+          )}
           <button
             type="button"
             className={`badge badge-btn ${bootstrap.ai_destination ? 'badge-accent' : ''}`}
@@ -1053,11 +1073,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         )}
       </form>
 
-      {guidance && (
-        <section className="alert" role="alert">
-          <strong>{guidance.cause}</strong>
-          <span>{guidance.nextAction}</span>
-        </section>
+      {errorCode && (
+        <ErrorAlert
+          code={errorCode}
+          locale={bootstrap.locale}
+          isYtDlpOld={isYtDlpOld}
+          t={t}
+          onOpenDoctor={openDoctor}
+        />
       )}
       {notice && (
         <div className="toast-bar" role="status">
@@ -1708,24 +1731,24 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         </section>
       )}
 
-      {activeJob && (
-        <JobStatusCard
-          job={activeJob}
-          progress={jobProgress}
-          t={t}
-          onCancel={(jobId) => void invoke('job_cancel', { jobId })}
-          onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
-          onCopy={(jobId) =>
-            invoke('job_copy_output', { jobId }).then(
-              () => true,
-              (err: unknown) => {
-                setErrorCode(parseAppError(err));
-                return false;
-              },
-            )
-          }
-        />
-      )}
+      <JobList
+        jobs={jobs}
+        progressById={jobProgressById}
+        labels={jobLabels}
+        locale={bootstrap.locale}
+        t={t}
+        onCancel={(jobId) => void invoke('job_cancel', { jobId })}
+        onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
+        onCopy={(jobId) =>
+          invoke('job_copy_output', { jobId }).then(
+            () => true,
+            (err: unknown) => {
+              setErrorCode(parseAppError(err));
+              return false;
+            },
+          )
+        }
+      />
 
       {(status?.active_jobs ?? 0) > 0 && (
         <footer className="header-row">

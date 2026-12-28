@@ -532,6 +532,11 @@ kbd {
   font-size: 0.84rem;
 }
 
+.alert-action {
+  justify-self: start;
+  margin-top: 4px;
+}
+
 .warn {
   margin: 0;
   color: var(--warn);
@@ -873,6 +878,18 @@ kbd {
   box-shadow: var(--shadow-sm);
 }
 
+.job-history > summary {
+  cursor: pointer;
+  color: var(--text-muted);
+  font-size: 0.82rem;
+}
+
+.job-history-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
 .job-item-row {
   display: grid;
   gap: 4px;
@@ -940,6 +957,10 @@ kbd {
 
 .tool-row > .row {
   justify-self: end;
+}
+
+.tool-note {
+  grid-column: 1 / -1;
 }
 
 .clip-row {

@@ -598,4 +598,19 @@ export function errorGuidance(code: string, locale: Locale): ErrorGuidance {
   };
 }
 
+const TOOL_DOCTOR_CODES: ReadonlySet<string> = new Set<ErrorCode>([
+  'TOOL_NOT_FOUND',
+  'TOOL_UNSUPPORTED_VERSION',
+  'TOOL_REJECTED_SHIM',
+  'JS_RUNTIME_MISSING',
+  'EXTRACTOR_FAILED',
+  'TOOL_OUTPUT_INVALID',
+  'ENCODER_UNAVAILABLE',
+]);
+
+/** Whether the next step for this error is in Tool Doctor. */
+export function isFixedInToolDoctor(code: string): boolean {
+  return TOOL_DOCTOR_CODES.has(code);
+}
+
 export const ALL_ERROR_CODES = Object.keys(CATALOG) as ErrorCode[];

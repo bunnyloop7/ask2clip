@@ -1,8 +1,10 @@
 import {
+  errorGuidance,
   formatTime,
+  isJobFinished,
   type JobKind,
-  type JobState,
   type JobSummary,
+  type Locale,
   type MessageCatalog,
   type QcCheck,
   type QcCheckId,
@@ -18,6 +20,9 @@ export interface JobProgressView {
 
 export interface JobStatusCardProps {
   job: JobSummary;
+  /** Shown until there is a file name. */
+  label?: string;
+  locale: Locale;
   progress: JobProgressView | null;
   t: MessageCatalog;
   onCancel: (jobId: string) => void;
@@ -26,14 +31,6 @@ export interface JobStatusCardProps {
   onCopy: (jobId: string) => Promise<boolean>;
   onRetryFailed?: (jobId: string) => void;
 }
-
-const TERMINAL_STATES = new Set<JobState>([
-  'COMPLETED',
-  'PARTIALLY_COMPLETED',
-  'FAILED',
-  'CANCELLED',
-  'ROLLBACK_INCOMPLETE',
-]);
 
 function formatBytesShort(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -141,6 +138,8 @@ function labelQcCheck(id: QcCheckId, t: MessageCatalog): string {
 
 export function JobStatusCard({
   job,
+  label,
+  locale,
   progress,
   t,
   onCancel,
@@ -149,7 +148,7 @@ export function JobStatusCard({
   onRetryFailed,
 }: JobStatusCardProps) {
   const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
-  const isTerminal = TERMINAL_STATES.has(job.state);
+  const isTerminal = isJobFinished(job.state);
   const pct = progress?.pct ?? null;
   const completedCount = job.items.filter((item) => item.state === 'completed').length;
   const failedCount = job.items.filter((item) => item.state === 'failed').length;
@@ -223,13 +222,15 @@ export function JobStatusCard({
         </div>
       )}
 
+      {job.error && <p className="warn">{errorGuidance(job.error.code, locale).cause}</p>}
+
       {job.items.map((item) => {
         const qcSummary = item.qc ? summarizeQc(item.qc.checks) : null;
         return (
           <div key={`${job.job_id}-${item.index}`} className="job-item-row">
             <div className="header-row wrap">
               <span className="ellipsis">
-                {item.output_name ?? item.clip_id ?? `#${item.index + 1}`}
+                {item.output_name ?? label ?? item.clip_id ?? `#${item.index + 1}`}
               </span>
               {job.items.length > 1 && (
                 <span className={`badge ${badgeToneForState(item.state)}`}>

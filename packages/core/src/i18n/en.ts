@@ -71,6 +71,11 @@ export const en = {
   copyOutput: 'Copy file',
   outputCopied: 'Copied',
   jobCancel: 'Cancel job',
+  jobsOlder: 'Earlier jobs',
+  openToolDoctor: 'Open Tool Doctor',
+  ytDlpOutdated:
+    'This yt-dlp version is more than 90 days old. Platforms change often, so an update may fix failures.',
+  ytDlpOutdatedBadge: 'Update yt-dlp',
   previewLoading: 'Preparing preview…',
   previewProxyActive: 'Proxy preview',
   doctorPickTool: 'Pick path',

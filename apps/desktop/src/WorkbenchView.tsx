@@ -11,7 +11,6 @@ import {
   type Cue,
   type Cut,
   describeCompositeOutput,
-  errorGuidance,
   extractDroppedUrls,
   type Fit,
   FPS_PRESETS,
@@ -19,6 +18,7 @@ import {
   formatTime,
   type Hit,
   isTargetInPreviewWindow,
+  isYtDlpOutdated,
   type JobSummary,
   type JsRuntime,
   type Locale,
@@ -47,11 +47,14 @@ import {
   stepFrameMs,
   stepPlaybackRate,
   type ToolReport,
+  upsertJob,
 } from '@ask2clip/core';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { type JobProgressView, JobStatusCard } from './components/JobStatusCard';
+import { ErrorAlert } from './components/ErrorAlert';
+import { JobList } from './components/JobList';
+import type { JobProgressView } from './components/JobStatusCard';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import { mediaUrlForToken, type TimelineWaveform, TrimTimeline } from './components/TrimTimeline';
@@ -715,15 +718,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     const unlistenJob = listen<JobSummary>('job://state', (event) => {
       const summary = event.payload;
       if (summary.kind === 'board_individual' || summary.kind === 'board_composite') {
-        setBoardJobs((prev) => {
-          const idx = prev.findIndex((j) => j.job_id === summary.job_id);
-          if (idx >= 0) {
-            const copy = [...prev];
-            copy[idx] = summary;
-            return copy;
-          }
-          return [...prev, summary];
-        });
+        setBoardJobs((prev) => upsertJob(prev, summary));
         if (summary.error) {
           setErrorCode(summary.error.code);
         }
@@ -1082,8 +1077,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     return probed.short_edges[probed.short_edges.length - 1] ?? null;
   }, [board, probedMap]);
 
-  const latestBoardJob = boardJobs.length > 0 ? (boardJobs[boardJobs.length - 1] ?? null) : null;
-  const guidance = errorCode ? errorGuidance(errorCode, bootstrap.locale) : null;
+  const ytDlpVersion = tools.find((report) => report.tool === 'yt_dlp')?.version;
+  const isYtDlpOld = isYtDlpOutdated(ytDlpVersion);
   const activeClipRange =
     clipDraftRange ??
     (selectedClip ? { inMs: selectedClip.in_ms, outMs: selectedClip.out_ms } : null);
@@ -1251,11 +1246,14 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         </div>
       </header>
 
-      {guidance && (
-        <section className="alert" role="alert">
-          <strong>{guidance.cause}</strong>
-          <span>{guidance.nextAction}</span>
-        </section>
+      {errorCode && (
+        <ErrorAlert
+          code={errorCode}
+          locale={bootstrap.locale}
+          isYtDlpOld={isYtDlpOld}
+          t={t}
+          onOpenDoctor={() => setTab('doctor')}
+        />
       )}
 
       {tab === 'board' && (
@@ -2722,30 +2720,29 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               </section>
             )}
 
-            {latestBoardJob && (
-              <JobStatusCard
-                job={latestBoardJob}
-                progress={jobProgressById[latestBoardJob.job_id] ?? null}
-                t={t}
-                onCancel={(jobId) => void invoke('job_cancel', { jobId })}
-                onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
-                onCopy={(jobId) =>
-                  invoke('job_copy_output', { jobId }).then(
-                    () => true,
-                    (err: unknown) => {
-                      setErrorCode(parseErrorCode(err));
-                      return false;
-                    },
-                  )
-                }
-                onRetryFailed={(jobId) =>
-                  void invoke('job_retry_failed', {
-                    idempotencyKey: `retry_${jobId}_${Date.now()}`,
-                    jobId,
-                  }).catch((err: unknown) => setErrorCode(parseErrorCode(err)))
-                }
-              />
-            )}
+            <JobList
+              jobs={boardJobs}
+              progressById={jobProgressById}
+              locale={bootstrap.locale}
+              t={t}
+              onCancel={(jobId) => void invoke('job_cancel', { jobId })}
+              onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
+              onCopy={(jobId) =>
+                invoke('job_copy_output', { jobId }).then(
+                  () => true,
+                  (err: unknown) => {
+                    setErrorCode(parseErrorCode(err));
+                    return false;
+                  },
+                )
+              }
+              onRetryFailed={(jobId) =>
+                void invoke('job_retry_failed', {
+                  idempotencyKey: `retry_${jobId}_${Date.now()}`,
+                  jobId,
+                }).catch((err: unknown) => setErrorCode(parseErrorCode(err)))
+              }
+            />
           </aside>
         </div>
       )}
@@ -3257,6 +3254,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                       {t.doctorHomepage}
                     </button>
                   </div>
+                  {report.tool === 'yt_dlp' && isYtDlpOld && (
+                    <span className="warn tool-note">{t.ytDlpOutdated}</span>
+                  )}
                 </div>
               );
             })}
