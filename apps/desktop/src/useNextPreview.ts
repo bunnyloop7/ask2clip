@@ -144,6 +144,11 @@ export function useStreamWaveform(
   );
 
   useEffect(() => {
+    if (askedRef.current && askedRef.current.key !== source?.source_key) {
+      const { jobId } = askedRef.current;
+      askedRef.current = null;
+      if (jobId) void invoke('job_cancel', { jobId });
+    }
     if (!source || !isResting) return;
     const { source_key: key, duration_ms: durationMs } = source;
     const before = askedRef.current;

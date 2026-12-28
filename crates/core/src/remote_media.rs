@@ -147,13 +147,15 @@ impl RemoteMedia {
         if last < self.head.len() as u64 {
             return Ok(self.head[first as usize..=last as usize].to_vec());
         }
-        self.runtime.block_on(async {
-            // The host sometimes refuses one request and answers the next.
-            match in_time(READ_TIMEOUT, self.fetch(first, last)).await {
+        // The host sometimes refuses one request and answers the next.
+        let two_tries = async {
+            match self.fetch(first, last).await {
                 Ok(bytes) => Ok(bytes),
-                Err(_) => in_time(READ_TIMEOUT, self.fetch(first, last)).await,
+                Err(_) => self.fetch(first, last).await,
             }
-        })
+        };
+        self.runtime
+            .block_on(async { in_time(READ_TIMEOUT, two_tries).await })
     }
 
     async fn fetch(&self, first: u64, last: u64) -> Result<Vec<u8>, AppError> {

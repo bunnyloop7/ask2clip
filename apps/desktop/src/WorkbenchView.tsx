@@ -704,6 +704,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       const current = selectedSourceRef.current;
       if (current && event.payload.source_key !== current.source_key) return;
       if (!previewPendingRef.current) return;
+      const expectedJobId = activePreviewJobIdRef.current;
+      if (expectedJobId && event.payload.job_id !== expectedJobId) return;
       const pending = pendingSeekMsRef.current;
       if (
         current?.preview_tier === 'L' &&

@@ -52,8 +52,11 @@ pub fn parse_vtt(raw: &str) -> Vec<Cue> {
         if let Some((start_ms, end_ms)) = parse_vtt_timing(line) {
             i += 1;
             let mut text_lines = Vec::new();
-            // A line of only a space does not end a cue. Automatic captions start with one.
-            while i < lines.len() && !lines[i].is_empty() && !lines[i].contains("-->") {
+            // Automatic captions can start with a line of only a space, which does not end them.
+            while i < lines.len()
+                && !lines[i].is_empty()
+                && (text_lines.is_empty() || !lines[i].trim().is_empty())
+            {
                 if let Some(words) = timed_words(lines[i], start_ms, end_ms) {
                     timed.insert(start_ms, words);
                 }
@@ -462,7 +465,8 @@ mod tests {
             00:00:03.000 --> 00:00:03.010 align:start position:0%\nso today R&amp;D\n \n\n\
             00:00:03.010 --> 00:00:09.000 align:start position:0%\nso today R&amp;D\n\
             is<00:00:03.400><c> fun</c>\n\n\
-            00:00:09.000 --> 00:00:10.000\nplain line\n";
+            00:00:09.000 --> 00:00:10.000\nplain line\n \n\
+            next\n00:00:11.000 --> 00:00:12.000\nanother line\n";
         let cues = parse_vtt(raw);
         let words = |index: usize| -> Vec<(u64, u64, &str)> {
             let words = cues[index].words.iter().flatten();
@@ -470,7 +474,7 @@ mod tests {
                 .map(|w| (w.start_ms, w.end_ms, w.text.as_str()))
                 .collect()
         };
-        assert_eq!(cues.len(), 3);
+        assert_eq!(cues.len(), 4);
         assert_eq!(
             words(0),
             [
@@ -481,7 +485,10 @@ mod tests {
         );
         assert_eq!(cues[1].text, "is fun");
         assert_eq!(words(1), [(3010, 3400, "is"), (3400, 4600, " fun")]);
-        assert_eq!(cues[2].words, None);
+        assert_eq!(
+            (cues[2].text.as_str(), &cues[2].words),
+            ("plain line", &None)
+        );
     }
 
     #[test]
