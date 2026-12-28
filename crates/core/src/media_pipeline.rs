@@ -1,7 +1,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -1490,9 +1490,12 @@ fn download_source(
         let expected: Arc<Mutex<Option<ExpectedSize>>> = Arc::default();
         let watched_size = Arc::clone(&expected);
         let watcher = ctx.progress_reporter();
+        let has_received = Arc::new(AtomicBool::new(false));
+        let is_received = Arc::clone(&has_received);
         let stall = StallMonitor::with_probe(DEFAULT_STALL_TIMEOUT, STALL_SAMPLE, move || {
             let bytes = written_bytes(&watched);
-            if let Some(length) = section_ms.filter(|_| bytes > 0) {
+            let is_complete = is_received.load(Ordering::Relaxed);
+            if let Some(length) = section_ms.filter(|_| bytes > 0 && !is_complete) {
                 let size = watched_size.lock().ok().and_then(|size| *size);
                 let share = size.map(|size| size.section_share(bytes, length));
                 watcher.report(JobState::Fetching, share, Some(bytes), None);
@@ -1509,6 +1512,7 @@ fn download_source(
                     }
                     DownloadLine::Received(rec) => {
                         if section_ms.is_some() {
+                            has_received.store(true, Ordering::Relaxed);
                             reporter.report(JobState::Fetching, Some(1.0), Some(rec.bytes), None);
                         } else if let Ok(mut guard) = prog_clone.lock() {
                             let pct = guard.update(&rec);
