@@ -622,14 +622,16 @@ pub fn parse_probe_json(
         })?;
 
     if let Some(expected) = expected_post_id {
-        let actual_post = match expected_platform {
-            Platform::X => obj
-                .get("display_id")
-                .and_then(Value::as_str)
-                .unwrap_or(raw_id),
-            _ => raw_id,
+        // Only the ids of X end in `_<number of the video>`. YouTube ids can contain `_`.
+        let (actual_post, expected_base) = match expected_platform {
+            Platform::X => (
+                obj.get("display_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or(raw_id),
+                expected.split('_').next().unwrap_or(expected),
+            ),
+            _ => (raw_id, expected),
         };
-        let expected_base = expected.split('_').next().unwrap_or(expected);
         if actual_post != expected_base {
             return Err(url_unsupported(
                 "metadata post id does not match requested URL",
@@ -1485,6 +1487,18 @@ mod tests {
                 .code,
             ErrorCode::UrlUnsupported
         );
+    }
+
+    #[test]
+    fn a_youtube_id_with_an_underscore_is_the_requested_video() {
+        let sample = json!({
+            "extractor_key": "Youtube", "id": "EXAMPLE_001", "title": "Talk", "duration": 120.0,
+            "formats": [{ "vcodec": "vp9", "acodec": "opus", "width": 1920, "height": 1080 }],
+        });
+        let raw = serde_json::to_vec(&sample).unwrap();
+        let probe = |id| parse_probe_json(&raw, Platform::Youtube, Some(id), None, false);
+        assert!(probe("EXAMPLE_001").is_ok());
+        assert!(probe("EXAMPLE").is_err());
     }
 
     #[test]
