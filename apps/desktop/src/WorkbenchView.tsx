@@ -215,7 +215,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   /** Unlike `paused`, still true when playback has just reached the end of the file. */
   const wasPlayingRef = useRef(false);
   const nextPreview = useNextPreview();
-  usePauseOnClose(videoRef);
+  usePauseOnClose(videoRef, playWhenLoadedRef);
   const nudgeCommitTimerRef = useRef<number | null>(null);
 
   const selectedSource = selectedSourceKey ? (probedMap[selectedSourceKey] ?? null) : null;

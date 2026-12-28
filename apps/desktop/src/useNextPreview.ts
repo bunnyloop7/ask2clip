@@ -123,9 +123,15 @@ export function useNextPreview() {
 }
 
 /** A closed window is only hidden, and would play on where nobody can stop it. */
-export function usePauseOnClose(videoRef: { readonly current: HTMLVideoElement | null }) {
+export function usePauseOnClose(
+  videoRef: { readonly current: HTMLVideoElement | null },
+  playWhenLoadedRef: { current: boolean },
+) {
   useEffect(() => {
-    const unlisten = listen('tauri://close-requested', () => videoRef.current?.pause());
+    const unlisten = listen('tauri://close-requested', () => {
+      playWhenLoadedRef.current = false;
+      videoRef.current?.pause();
+    });
     return () => void unlisten.then((stop) => stop());
-  }, [videoRef]);
+  }, [videoRef, playWhenLoadedRef]);
 }

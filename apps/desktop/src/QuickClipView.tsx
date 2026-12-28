@@ -166,7 +166,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   /** Unlike `paused`, still true when playback has just reached the end of the file. */
   const wasPlayingRef = useRef(false);
   const nextPreview = useNextPreview();
-  usePauseOnClose(videoRef);
+  usePauseOnClose(videoRef, playWhenLoadedRef);
   const pendingTranscriptJobIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -557,6 +557,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         draft: { in_ms: inMs, out_ms: outMs },
       });
     }
+    playWhenLoadedRef.current = false;
+    videoRef.current?.pause();
     void invoke('window_hide_quick');
   }, [source, inMs, outMs]);
 
