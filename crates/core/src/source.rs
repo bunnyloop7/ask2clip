@@ -815,6 +815,9 @@ pub fn parse_probe_json(
     ] {
         if let Some(map) = obj.get(field).and_then(Value::as_object) {
             let mut langs: Vec<&String> = map.keys().collect();
+            if kind == SubtitleKind::Auto {
+                keep_spoken_languages(&mut langs);
+            }
             langs.sort();
             for lang in langs {
                 if !subtitles
@@ -899,6 +902,19 @@ pub fn parse_probe_json(
         thumbnail_url,
         raw_json: raw_bytes.to_vec(),
     })
+}
+
+/// YouTube lists its automatic captions translated into every language it knows. `yt-dlp` marks the
+/// spoken one with a second entry, `<language>-orig`.
+fn keep_spoken_languages(langs: &mut Vec<&String>) {
+    let spoken: HashSet<String> = langs
+        .iter()
+        .filter_map(|lang| lang.strip_suffix("-orig"))
+        .map(str::to_owned)
+        .collect();
+    if langs.iter().any(|lang| spoken.contains(*lang)) {
+        langs.retain(|lang| spoken.contains(*lang));
+    }
 }
 
 fn sanitize_metadata_text(raw: &str, max_chars: usize) -> String {
@@ -1491,7 +1507,7 @@ mod tests {
                 { "start_time": 0.0, "end_time": 30.0, "title": "Intro" }
             ],
             "subtitles": { "en": [] },
-            "automatic_captions": { "ko": [] },
+            "automatic_captions": { "aa": [], "ab": [], "ko": [], "ko-orig": [] },
             "heatmap": [
                 { "start_time": 0.0, "end_time": 60.0, "value": 0.2 },
                 { "start_time": 60.0, "end_time": 120.0, "value": 1.0 }
@@ -1512,6 +1528,13 @@ mod tests {
         assert_eq!(probed.info.duration_precision, DurationPrecision::Approx);
         assert_eq!(probed.info.start_hint_ms, Some(15_000));
         assert!(probed.info.has_storyboard);
+        let tracks = probed.info.subtitles.iter();
+        assert_eq!(
+            tracks
+                .map(|t| (t.lang.as_str(), t.kind))
+                .collect::<Vec<_>>(),
+            [("en", SubtitleKind::Manual), ("ko", SubtitleKind::Auto)]
+        );
         assert_eq!(probed.info.heatmap.as_ref().map(Vec::len), Some(2));
         assert_eq!(probed.info.short_edges, vec![1080]);
         assert_eq!(probed.info.preview_tier, crate::dto::PreviewTier::S);

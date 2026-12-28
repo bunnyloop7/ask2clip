@@ -86,8 +86,12 @@ fn ytdlp_cases() -> Cases {
                 paced: true,
                 ..tool
             }
-            .subtitles(&youtube, "zh-Hans")
+            .subtitles(&youtube, "zh-Hans", None)
             .unwrap(),
+        ),
+        case(
+            "subtitles, looked up before",
+            tool.subtitles(&youtube, "en", saved).unwrap(),
         ),
         case(
             "whole video",
@@ -435,9 +439,9 @@ fn text_that_is_not_an_argument() {
     let address = "https://x.com/i/status/9";
     let url = SourceUrl::new(Platform::X, "9", address).unwrap();
     for language in ["", "all", "-en", "en.*", "en,ko", "en US", "한국어"] {
-        assert_eq!(tool.subtitles(&url, language), None, "{language}");
+        assert_eq!(tool.subtitles(&url, language, None), None, "{language}");
     }
-    assert!(tool.subtitles(&url, "en-nP7-2PuUl7o").is_some());
+    assert!(tool.subtitles(&url, "en-nP7-2PuUl7o", None).is_some());
 
     for (id, address) in [
         ("9", "--exec=calc"),

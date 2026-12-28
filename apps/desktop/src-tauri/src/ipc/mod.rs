@@ -17,12 +17,12 @@ use ask2clip_core::edl::ExportMode;
 use ask2clip_core::engine::failure::{Private, ytdlp_error};
 use ask2clip_core::engine::ytdlp::YtDlp;
 use ask2clip_core::jobs::{
-    ItemOutcome, JobRequest, JobSnapshot, JobSnapshotItem, JobWorkspace, clip_output_name,
-    composite_output_name,
+    ItemContext, ItemOutcome, JobRequest, JobSnapshot, JobSnapshotItem, JobWorkspace,
+    clip_output_name, composite_output_name,
 };
 use ask2clip_core::media_pipeline::{
-    PreviewParams, QuickExportParams, SavedLookup, SourceDescriptor, extract_preview_waveform,
-    run_prepare_preview, run_quick_export,
+    PreviewParams, QuickExportParams, SavedLookup, SourceDescriptor, ToolRuntime,
+    extract_preview_waveform, run_prepare_preview, run_quick_export,
 };
 use ask2clip_core::net::fetch_pinned_image_blocking;
 use ask2clip_core::nle::{generate_board_fcpxml, generate_board_srt, generate_range_srt};
@@ -1551,43 +1551,33 @@ pub fn fetch_transcripts(
                     paced: resolved_items.len() > 1,
                     bounded_requests: false,
                 };
-                let args = ytdlp.subtitles(&src_url, lang).ok_or_else(|| AppError {
-                    code: ErrorCode::TranscriptUnavailable,
-                    retryable: false,
-                    detail_redacted: "invalid subtitle language tag".into(),
-                })?;
-                let res = ctx.run_process(
-                    &tools.yt_dlp,
-                    args,
-                    Some(Duration::from_secs(60)),
-                    None,
-                    |_| {},
-                )?;
-                if !res.status.success() {
-                    return Err(AppError {
-                        code: ErrorCode::TranscriptUnavailable,
-                        retryable: true,
-                        detail_redacted: "failed downloading subtitles".into(),
+                let saved = app
+                    .try_state::<AppState>()
+                    .and_then(|state| state.get_fresh_probed_source(source_key))
+                    .and_then(|recent| {
+                        let file = ws_dir.join("lookup.info.json");
+                        fs::write(&file, recent.raw_json).ok().map(|()| file)
                     });
+                let fetch = |ctx: &mut ItemContext<'_>, lookup: Option<&Path>| {
+                    download_captions(ctx, &tools, &ytdlp, &src_url, lang, lookup)
+                };
+                let mut downloaded = fetch(ctx, saved.as_deref());
+                if let Some(file) = saved {
+                    let _ = fs::remove_file(file);
+                    if downloaded
+                        .as_ref()
+                        .is_err_and(|error| error.code == ErrorCode::TranscriptUnavailable)
+                    {
+                        downloaded = fetch(ctx, None);
+                    }
                 }
-                let vtt_file = fs::read_dir(&ws_dir)
-                    .ok()
-                    .and_then(|entries| {
-                        entries
-                            .filter_map(Result::ok)
-                            .map(|e| e.path())
-                            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("vtt"))
-                    })
-                    .ok_or_else(|| AppError {
-                        code: ErrorCode::TranscriptUnavailable,
-                        retryable: false,
-                        detail_redacted: "subtitle file was not produced".into(),
-                    })?;
+                let vtt_file = downloaded?;
                 let raw = fs::read_to_string(&vtt_file).map_err(|_| AppError {
                     code: ErrorCode::TranscriptUnavailable,
                     retryable: false,
                     detail_redacted: "failed reading subtitle VTT".into(),
                 })?;
+                let _ = fs::remove_file(&vtt_file);
                 let cues = parse_vtt(&raw);
                 if let Some(app_state) = app.try_state::<AppState>() {
                     app_state.store_transcript(source_key.clone(), lang.clone(), cues);
@@ -1602,6 +1592,51 @@ pub fn fetch_transcripts(
         });
     }
     Ok(job_id)
+}
+
+fn download_captions(
+    ctx: &mut ItemContext<'_>,
+    tools: &ToolRuntime,
+    ytdlp: &YtDlp<'_>,
+    url: &SourceUrl,
+    lang: &str,
+    lookup: Option<&Path>,
+) -> Result<PathBuf, AppError> {
+    let args = ytdlp.subtitles(url, lang, lookup).ok_or_else(|| AppError {
+        code: ErrorCode::TranscriptUnavailable,
+        retryable: false,
+        detail_redacted: "invalid subtitle language tag".into(),
+    })?;
+    let limit = Some(Duration::from_secs(60));
+    let res = ctx.run_process(&tools.yt_dlp, args, limit, None, |_| {})?;
+    if !res.status.success() {
+        let private = Private {
+            home: None,
+            cookies: None,
+        };
+        let cause = ytdlp_error(&res.log, &private);
+        if cause.code == ErrorCode::SourceRateLimited {
+            return Err(cause);
+        }
+        return Err(AppError {
+            code: ErrorCode::TranscriptUnavailable,
+            retryable: true,
+            detail_redacted: "failed downloading subtitles".into(),
+        });
+    }
+    fs::read_dir(ytdlp.job_dir)
+        .ok()
+        .and_then(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|e| e.to_str()) == Some("vtt"))
+        })
+        .ok_or_else(|| AppError {
+            code: ErrorCode::TranscriptUnavailable,
+            retryable: false,
+            detail_redacted: "subtitle file was not produced".into(),
+        })
 }
 
 #[tauri::command]

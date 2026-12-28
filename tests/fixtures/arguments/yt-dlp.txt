@@ -262,6 +262,49 @@ subs.%(ext)s
 --
 https://www.youtube.com/watch?v=aaaaaaaaaaa
 
+# subtitles, looked up before
+--ignore-config
+--no-plugin-dirs
+--no-exec
+--no-cookies-from-browser
+--no-js-runtimes
+--js-runtimes
+deno:<deno>
+--no-remote-components
+--cache-dir
+<cache>/yt-dlp
+--no-playlist
+--use-extractors
+youtube
+--ffmpeg-location
+<ffmpeg folder>
+--encoding
+utf-8
+--no-mtime
+--socket-timeout
+15
+--retries
+3
+--fragment-retries
+3
+--extractor-retries
+1
+--skip-download
+--write-subs
+--write-auto-subs
+--sub-langs
+en
+--sub-format
+vtt
+--extractor-args
+youtube:skip=translated_subs
+-P
+<job>
+-o
+subs.%(ext)s
+--load-info-json
+<job>/lookup.json
+
 # whole video
 --ignore-config
 --no-plugin-dirs

@@ -120,20 +120,26 @@ impl YtDlp<'_> {
 
     /// Writes `subs.<language>.vtt`. `None` if `language` is not a plain tag: `yt-dlp` reads the
     /// value as a pattern.
-    pub fn subtitles(&self, url: &SourceUrl, language: &str) -> Option<Args> {
+    pub fn subtitles(
+        &self,
+        url: &SourceUrl,
+        language: &str,
+        lookup: Option<&Path>,
+    ) -> Option<Args> {
         let is_tag = language.starts_with(|c: char| c.is_ascii_alphanumeric())
             && language != "all"
             && language
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
         is_tag.then(|| {
-            self.common(extractors(url.platform()))
+            let args = self
+                .common(extractors(url.platform()))
                 .with(["--skip-download", "--write-subs", "--write-auto-subs"])
                 .with(["--sub-langs", language, "--sub-format", "vtt"])
                 .with(["--extractor-args", "youtube:skip=translated_subs"])
                 .option("-P", self.job_dir)
-                .with(["-o", "subs.%(ext)s"])
-                .option("--", url.as_str())
+                .with(["-o", "subs.%(ext)s"]);
+            take_from(args, url, lookup)
         })
     }
 
@@ -173,10 +179,7 @@ impl YtDlp<'_> {
                 None
             }
         };
-        match lookup {
-            Some(file) => args.option("--load-info-json", file),
-            None => args.option("--", url.as_str()),
-        }
+        take_from(args, url, lookup)
     }
 
     fn common(&self, extractors: &str) -> Args {
@@ -214,6 +217,13 @@ impl YtDlp<'_> {
             args = args.with(["--sleep-requests", "1", "--sleep-subtitles", "2"]);
         }
         args
+    }
+}
+
+fn take_from(args: Args, url: &SourceUrl, lookup: Option<&Path>) -> Args {
+    match lookup {
+        Some(file) => args.option("--load-info-json", file),
+        None => args.option("--", url.as_str()),
     }
 }
 
