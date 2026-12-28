@@ -145,6 +145,8 @@ export function formatCitation(
   return parts.join(' · ');
 }
 
+export type TimeSpan = Pick<Cue, 'start_ms' | 'end_ms'>;
+
 export function clampClipRange(
   rawInMs: number,
   rawOutMs: number,
@@ -199,35 +201,16 @@ export function chapterToRange(
   return clampClipRange(chapter.start_ms, chapter.end_ms, durationMs, maxClipMs);
 }
 
-export function cuesToRange(
-  cues: readonly Cue[],
-  anchorIndex: number,
-  focusIndex: number,
+/** From the earlier start to the later end of two lines or words, but not below the minimum. */
+export function spansToRange(
+  anchor: TimeSpan,
+  focus: TimeSpan,
   durationMs: number,
   maxClipMs?: number | null,
 ): ClampedRange | null {
-  if (
-    !Number.isInteger(anchorIndex) ||
-    !Number.isInteger(focusIndex) ||
-    anchorIndex < 0 ||
-    focusIndex < 0 ||
-    anchorIndex >= cues.length ||
-    focusIndex >= cues.length
-  ) {
-    return null;
-  }
-  const from = Math.min(anchorIndex, focusIndex);
-  const to = Math.max(anchorIndex, focusIndex);
-  let minStart = Number.POSITIVE_INFINITY;
-  let maxEnd = Number.NEGATIVE_INFINITY;
-  for (let i = from; i <= to; i += 1) {
-    const cue = cues[i];
-    if (!cue || cue.end_ms <= cue.start_ms) continue;
-    if (cue.start_ms < minStart) minStart = cue.start_ms;
-    if (cue.end_ms > maxEnd) maxEnd = cue.end_ms;
-  }
-  if (!Number.isFinite(minStart) || !Number.isFinite(maxEnd)) return null;
-  return clampClipRange(minStart, maxEnd, durationMs, maxClipMs);
+  const from = Math.min(anchor.start_ms, focus.start_ms);
+  const to = Math.max(anchor.end_ms, focus.end_ms, from + MIN_CLIP_MS);
+  return clampClipRange(from, to, durationMs, maxClipMs);
 }
 
 export function findHeatmapPeaks(points: readonly HeatmapPoint[], maxPeaks = 5): HeatmapPoint[] {

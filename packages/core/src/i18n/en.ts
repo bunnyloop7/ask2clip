@@ -260,6 +260,7 @@ export const en = {
   aspectMatchShort: 'Auto',
   transcriptSelectRange: 'Use range',
   transcriptRangeHint: 'Click to jump · Shift+click two lines to set range',
+  transcriptWordHint: 'Click a word to jump · Shift+click another word to set the range',
   clearSearch: 'Clear',
   transcriptMatchesCount: 'matches',
   shortcutsTitle: 'Keyboard shortcuts',

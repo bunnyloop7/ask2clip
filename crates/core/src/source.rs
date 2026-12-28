@@ -494,6 +494,7 @@ pub fn deduplicate_rolling_cues(cues: &[Cue]) -> Vec<Cue> {
                 start_ms: cue.start_ms,
                 end_ms: cue.end_ms,
                 text: novel_text,
+                words: None,
             });
             last_lines = raw_lines;
             continue;
@@ -503,6 +504,7 @@ pub fn deduplicate_rolling_cues(cues: &[Cue]) -> Vec<Cue> {
             start_ms: cue.start_ms,
             end_ms: cue.end_ms,
             text: full_text,
+            words: None,
         });
         last_lines = raw_lines;
     }
@@ -1195,26 +1197,31 @@ mod tests {
                 start_ms: 0,
                 end_ms: 2000,
                 text: "Welcome to the talk".into(),
+                words: None,
             },
             Cue {
                 start_ms: 2000,
                 end_ms: 2010,
                 text: "Welcome to the talk\n".into(),
+                words: None,
             },
             Cue {
                 start_ms: 2010,
                 end_ms: 4000,
                 text: "Welcome to the talk\ntoday we discuss batteries".into(),
+                words: None,
             },
             Cue {
                 start_ms: 4000,
                 end_ms: 6000,
                 text: "today we discuss batteries\nand recycling rates".into(),
+                words: None,
             },
             Cue {
                 start_ms: 15_000,
                 end_ms: 17_000,
                 text: "and recycling rates".into(),
+                words: None,
             },
         ];
 
@@ -1225,21 +1232,25 @@ mod tests {
                     start_ms: 0,
                     end_ms: 2010,
                     text: "Welcome to the talk".into(),
+                    words: None,
                 },
                 Cue {
                     start_ms: 2010,
                     end_ms: 4000,
                     text: "today we discuss batteries".into(),
+                    words: None,
                 },
                 Cue {
                     start_ms: 4000,
                     end_ms: 6000,
                     text: "and recycling rates".into(),
+                    words: None,
                 },
                 Cue {
                     start_ms: 15_000,
                     end_ms: 17_000,
                     text: "and recycling rates".into(),
+                    words: None,
                 },
             ]
         );
@@ -1252,21 +1263,25 @@ mod tests {
                 start_ms: 0,
                 end_ms: 1500,
                 text: "오늘은 배터리".into(),
+                words: None,
             },
             Cue {
                 start_ms: 1500,
                 end_ms: 3000,
                 text: "오늘은 배터리 재활용률을 봅니다".into(),
+                words: None,
             },
             Cue {
                 start_ms: 3000,
                 end_ms: 4000,
                 text: "car".into(),
+                words: None,
             },
             Cue {
                 start_ms: 4000,
                 end_ms: 5000,
                 text: "carpet".into(),
+                words: None,
             },
         ];
 
@@ -1277,21 +1292,25 @@ mod tests {
                     start_ms: 0,
                     end_ms: 1500,
                     text: "오늘은 배터리".into(),
+                    words: None,
                 },
                 Cue {
                     start_ms: 1500,
                     end_ms: 3000,
                     text: "재활용률을 봅니다".into(),
+                    words: None,
                 },
                 Cue {
                     start_ms: 3000,
                     end_ms: 4000,
                     text: "car".into(),
+                    words: None,
                 },
                 Cue {
                     start_ms: 4000,
                     end_ms: 5000,
                     text: "carpet".into(),
+                    words: None,
                 },
             ]
         );

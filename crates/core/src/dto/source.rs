@@ -238,6 +238,19 @@ pub struct Cue {
     pub start_ms: u64,
     pub end_ms: u64,
     pub text: String,
+    /// Only automatic captions say when each word starts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub words: Option<Vec<CueWord>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+pub struct CueWord {
+    pub start_ms: u64,
+    /// The start of the next word, but at most 1.2 seconds after this one.
+    pub end_ms: u64,
+    /// With the space in front of it. All words together are the text of the cue.
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

@@ -262,6 +262,7 @@ export const ko: MessageCatalog = {
   aspectMatchShort: '자동',
   transcriptSelectRange: '이 구간 선택',
   transcriptRangeHint: '클릭해 이동 · 두 줄을 Shift+클릭해 구간 지정',
+  transcriptWordHint: '단어를 클릭해 이동 · 다른 단어를 Shift+클릭해 구간 지정',
   clearSearch: '지우기',
   transcriptMatchesCount: '일치',
   shortcutsTitle: '키보드 단축키',

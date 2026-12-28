@@ -21,6 +21,7 @@ fn build_long_transcript(
                 start_ms,
                 end_ms: start_ms + 4_800,
                 text,
+                words: None,
             }
         })
         .collect()

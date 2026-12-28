@@ -260,6 +260,7 @@ export const zh: MessageCatalog = {
   aspectMatchShort: '自动',
   transcriptSelectRange: '选用此区间',
   transcriptRangeHint: '点击跳转 · 按住 Shift 点击两行选定区间',
+  transcriptWordHint: '点击单词跳转 · 按住 Shift 点击另一个单词选定区间',
   clearSearch: '清除',
   transcriptMatchesCount: '条匹配',
   shortcutsTitle: '键盘快捷键',

@@ -539,7 +539,10 @@ interface Candidate {
   source_key: string; title: string; channel: string | null; duration_ms: number | null;
   thumb_token: string | null; detail: "none" | "ready" | "failed"; error?: AppError;
 }
-interface Cue { start_ms: number; end_ms: number; text: string }
+interface Cue {
+  start_ms: number; end_ms: number; text: string;
+  words?: { start_ms: number; end_ms: number; text: string }[]; // 단어 시각이 있는 자동 자막만
+}
 interface Hit {
   kind: "transcript" | "chapter"; start_ms: number; end_ms: number;
   text: string; score: number; matched_terms: string[];

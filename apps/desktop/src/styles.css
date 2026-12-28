@@ -886,6 +886,22 @@ kbd {
   padding: 0 2px;
 }
 
+.cue-word {
+  border-radius: 3px;
+}
+
+.cue-word:hover {
+  text-decoration: underline;
+}
+
+.cue-word-in-range {
+  background: var(--accent-soft);
+}
+
+.cue-word-anchor {
+  outline: 1px dashed var(--accent);
+}
+
 .cue-text {
   overflow-wrap: anywhere;
 }

@@ -263,6 +263,7 @@ export const ja: MessageCatalog = {
   aspectMatchShort: '自動',
   transcriptSelectRange: 'この区間を選択',
   transcriptRangeHint: 'クリックで移動 · 2行をShift+クリックで範囲指定',
+  transcriptWordHint: '単語をクリックで移動 · 別の単語をShift+クリックで範囲指定',
   clearSearch: 'クリア',
   transcriptMatchesCount: '件一致',
   shortcutsTitle: 'キーボードショートカット',

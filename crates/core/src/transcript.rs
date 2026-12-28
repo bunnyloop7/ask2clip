@@ -1,15 +1,16 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
 use crate::dto::{
-    AppError, Candidate, CandidateDetail, Chapter, Cue, ErrorCode, EvidenceKind, Hit, SubtitleKind,
-    SubtitleTrack,
+    AppError, Candidate, CandidateDetail, Chapter, Cue, CueWord, ErrorCode, EvidenceKind, Hit,
+    SubtitleKind, SubtitleTrack,
 };
 use crate::source::deduplicate_rolling_cues;
 
 const MAX_SEARCH_CANDIDATES: usize = 10;
 const SEARCH_WINDOW_MS: u64 = 45_000;
+const MAX_WORD_MS: u64 = 1200;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RawStoryboardSheet {
@@ -43,6 +44,7 @@ pub fn pick_subtitle_lang(tracks: &[SubtitleTrack], preferred: Option<&str>) -> 
 
 pub fn parse_vtt(raw: &str) -> Vec<Cue> {
     let mut cues = Vec::new();
+    let mut timed = HashMap::new();
     let lines: Vec<&str> = raw.lines().collect();
     let mut i = 0usize;
     while i < lines.len() {
@@ -50,7 +52,11 @@ pub fn parse_vtt(raw: &str) -> Vec<Cue> {
         if let Some((start_ms, end_ms)) = parse_vtt_timing(line) {
             i += 1;
             let mut text_lines = Vec::new();
-            while i < lines.len() && !lines[i].trim().is_empty() {
+            // A line of only a space does not end a cue. Automatic captions start with one.
+            while i < lines.len() && !lines[i].is_empty() && !lines[i].contains("-->") {
+                if let Some(words) = timed_words(lines[i], start_ms, end_ms) {
+                    timed.insert(start_ms, words);
+                }
                 let cleaned = strip_vtt_tags(lines[i]);
                 if !cleaned.is_empty() {
                     text_lines.push(cleaned);
@@ -62,13 +68,54 @@ pub fn parse_vtt(raw: &str) -> Vec<Cue> {
                     start_ms,
                     end_ms,
                     text: text_lines.join("\n"),
+                    words: None,
                 });
             }
         } else {
             i += 1;
         }
     }
-    deduplicate_rolling_cues(&cues)
+    let mut cues = deduplicate_rolling_cues(&cues);
+    for cue in &mut cues {
+        let words = timed.remove(&cue.start_ms);
+        cue.words = words.filter(|words| {
+            let letters = words.iter().flat_map(|word| word.text.split_whitespace());
+            letters
+                .flat_map(str::chars)
+                .eq(cue.text.split_whitespace().flat_map(str::chars))
+        });
+    }
+    cues
+}
+
+/// The words of a line like `so<00:00:01.200><c> today</c>`. `None` without such times or if they
+/// do not rise.
+fn timed_words(line: &str, start_ms: u64, end_ms: u64) -> Option<Vec<CueWord>> {
+    let mut starts = vec![(start_ms, String::new())];
+    let mut rest = line;
+    while let Some((text, tagged)) = rest.split_once('<') {
+        let (tag, after) = tagged.split_once('>')?;
+        starts.last_mut()?.1 += text;
+        if tag.starts_with(|first: char| first.is_ascii_digit()) {
+            starts.push((parse_vtt_ts(tag)?, String::new()));
+        }
+        rest = after;
+    }
+    starts.last_mut()?.1 += rest;
+    if starts.len() < 2 {
+        return None;
+    }
+    starts.retain(|(_, text)| !text.trim().is_empty());
+    let ends = starts.iter().skip(1).map(|&(start, _)| start);
+    let ends: Vec<_> = ends.chain([end_ms]).collect();
+    let words = starts.iter().zip(ends).map(|((start_ms, text), next_ms)| {
+        (*start_ms < next_ms).then(|| CueWord {
+            start_ms: *start_ms,
+            end_ms: next_ms.min(start_ms + MAX_WORD_MS),
+            text: decode_entities(text),
+        })
+    });
+    words.collect()
 }
 
 fn parse_vtt_timing(line: &str) -> Option<(u64, u64)> {
@@ -114,12 +161,14 @@ fn strip_vtt_tags(line: &str) -> String {
             _ => {}
         }
     }
-    out.replace("&amp;", "&")
+    decode_entities(&out).trim().to_owned()
+}
+
+fn decode_entities(text: &str) -> String {
+    text.replace("&amp;", "&")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&nbsp;", " ")
-        .trim()
-        .to_owned()
 }
 
 pub fn normalize_search_text(input: &str) -> String {
@@ -406,6 +455,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn automatic_captions_keep_the_times_of_their_words() {
+        let raw = "WEBVTT\n\n\
+            00:00:01.000 --> 00:00:03.000 align:start position:0%\n \n\
+            so<00:00:01.200><c> today</c><00:00:01.500><c> R&amp;D</c>\n\n\
+            00:00:03.000 --> 00:00:03.010 align:start position:0%\nso today R&amp;D\n \n\n\
+            00:00:03.010 --> 00:00:09.000 align:start position:0%\nso today R&amp;D\n\
+            is<00:00:03.400><c> fun</c>\n\n\
+            00:00:09.000 --> 00:00:10.000\nplain line\n";
+        let cues = parse_vtt(raw);
+        let words = |index: usize| -> Vec<(u64, u64, &str)> {
+            let words = cues[index].words.iter().flatten();
+            words
+                .map(|w| (w.start_ms, w.end_ms, w.text.as_str()))
+                .collect()
+        };
+        assert_eq!(cues.len(), 3);
+        assert_eq!(
+            words(0),
+            [
+                (1000, 1200, "so"),
+                (1200, 1500, " today"),
+                (1500, 2700, " R&D")
+            ]
+        );
+        assert_eq!(cues[1].text, "is fun");
+        assert_eq!(words(1), [(3010, 3400, "is"), (3400, 4600, " fun")]);
+        assert_eq!(cues[2].words, None);
+    }
+
+    #[test]
+    fn words_that_do_not_fit_the_line_are_dropped() {
+        let backwards = "00:00:05.000 --> 00:00:08.000\none<00:00:04.000><c> two</c>\n";
+        assert_eq!(parse_vtt(backwards)[0].words, None);
+        let broken = "00:00:05.000 --> 00:00:08.000\none<00:00:06.000\n";
+        assert!(parse_vtt(broken).iter().all(|cue| cue.words.is_none()));
+    }
+
+    #[test]
     fn parses_rolling_vtt_and_deduplicates_cues() {
         let vtt = "WEBVTT\n\n00:00:01.000 --> 00:00:03.000\nHello <c>world</c>\n\n00:00:03.000 --> 00:00:05.000\nHello world\nnext line\n";
         let cues = parse_vtt(vtt);
@@ -453,16 +540,19 @@ mod tests {
                 start_ms: 0,
                 end_ms: 5_000,
                 text: "오늘 핵심 결론을 설명합니다".into(),
+                words: None,
             },
             Cue {
                 start_ms: 50_000,
                 end_ms: 55_000,
                 text: "日本語の字幕テストと全文検索".into(),
+                words: None,
             },
             Cue {
                 start_ms: 100_000,
                 end_ms: 105_000,
                 text: "中文视频剪辑总结".into(),
+                words: None,
             },
         ];
         let chapters = vec![Chapter {

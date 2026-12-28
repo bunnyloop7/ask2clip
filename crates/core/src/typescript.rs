@@ -53,6 +53,7 @@ fn render() -> String {
         Candidate,
         CandidateDetail,
         Cue,
+        CueWord,
         EvidenceKind,
         Hit,
         StoryboardSprite,

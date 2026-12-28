@@ -6,7 +6,6 @@ import {
   chapterToRange,
   clampClipRange,
   cropArea,
-  cuesToRange,
   describeCompositeOutput,
   extractDroppedUrls,
   findActiveCueIndex,
@@ -30,6 +29,7 @@ import {
   sanitizeInlineText,
   savesAsMkv,
   snapRangeToCues,
+  spansToRange,
   splitHighlightSegments,
   stepPlaybackRate,
   storyboardTileAt,
@@ -176,20 +176,21 @@ describe('chapter and transcript cue range clamping', () => {
     expect(chapterToRange({ start_ms: 0, end_ms: 400, title: 'Too short' }, 10_000)).toBeNull();
   });
 
-  test('builds range from forward or reversed cue selection', () => {
+  test('builds range from a forward or reversed selection of lines or words', () => {
     const cues = [
       { start_ms: 1000, end_ms: 2500, text: 'first' },
       { start_ms: 2500, end_ms: 4200, text: 'second' },
       { start_ms: 4200, end_ms: 6000, text: 'third' },
     ];
-    expect(cuesToRange(cues, 2, 0, 10_000, MAX_BOARD_CLIP_MS)).toEqual({
+    expect(spansToRange(cues[2], cues[0], 10_000, MAX_BOARD_CLIP_MS)).toEqual({
       inMs: 1000,
       outMs: 6000,
       clamped: false,
       reasons: [],
     });
-    expect(cuesToRange(cues, -1, 1, 10_000)).toBeNull();
-    expect(cuesToRange(cues, 0, 5, 10_000)).toBeNull();
+    const word = { start_ms: 2700, end_ms: 2900 };
+    expect(spansToRange(word, word, 10_000)).toMatchObject({ inMs: 2700, outMs: 3200 });
+    expect(spansToRange(cues[0], word, 10_000)).toMatchObject({ inMs: 1000, outMs: 2900 });
   });
 
   test('clamped ranges always satisfy bounds and minimum length', () => {

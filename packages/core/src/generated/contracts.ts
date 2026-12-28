@@ -86,7 +86,21 @@ export type Candidate = { source_key: string, title: string, channel: string | n
 
 export type CandidateDetail = "none" | "ready" | "failed";
 
-export type Cue = { start_ms: number, end_ms: number, text: string, };
+export type Cue = { start_ms: number, end_ms: number, text: string, 
+/**
+ * Only automatic captions say when each word starts.
+ */
+words?: Array<CueWord>, };
+
+export type CueWord = { start_ms: number, 
+/**
+ * The start of the next word, but at most 1.2 seconds after this one.
+ */
+end_ms: number, 
+/**
+ * With the space in front of it. All words together are the text of the cue.
+ */
+text: string, };
 
 export type EvidenceKind = "transcript" | "chapter";
 

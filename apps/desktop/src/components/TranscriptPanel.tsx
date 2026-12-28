@@ -1,15 +1,16 @@
 import {
   type Cue,
-  cuesToRange,
   findActiveCueIndex,
   formatTime,
   type Hit,
   MAX_BOARD_CLIP_MS,
   type MessageCatalog,
   type SubtitleTrack,
+  spansToRange,
   splitHighlightSegments,
+  type TimeSpan,
 } from '@ask2clip/core';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 export interface TranscriptPanelProps {
   cues: readonly Cue[];
@@ -37,6 +38,50 @@ export interface TranscriptPanelProps {
 
 const EDGE_PAD_PX = 48;
 
+/** The word that was clicked, `null` for the rest of the line. */
+function clickedWord(cue: Cue, target: EventTarget): number | null {
+  const word = (target as Element).closest<HTMLElement>('[data-word]')?.dataset.word;
+  return word !== undefined && cue.words?.[Number(word)] ? Number(word) : null;
+}
+
+function isInside(span: TimeSpan, inMs?: number | null, outMs?: number | null): boolean {
+  return inMs != null && outMs != null && span.end_ms > inMs && span.start_ms < outMs;
+}
+
+function Highlighted({ text, query }: { text: string; query: string }) {
+  return splitHighlightSegments(text, query).map((seg) =>
+    seg.matched ? (
+      <mark key={seg.offset} className="cue-mark">
+        {seg.text}
+      </mark>
+    ) : (
+      seg.text
+    ),
+  );
+}
+
+interface CueTextProps {
+  cue: Cue;
+  query: string;
+  anchorWord: number | null;
+  inMs?: number | null;
+  outMs?: number | null;
+}
+
+/** Kept between renders: an hour of speech has over ten thousand words. */
+const CueText = memo(function CueText({ cue, query, anchorWord, inMs, outMs }: CueTextProps) {
+  if (!cue.words) return <Highlighted text={cue.text} query={query} />;
+  return cue.words.map((word, at) => (
+    <span
+      key={word.start_ms}
+      data-word={at}
+      className={`cue-word ${at === anchorWord ? 'cue-word-anchor' : ''} ${isInside(word, inMs, outMs) ? 'cue-word-in-range' : ''}`}
+    >
+      <Highlighted text={word.text} query={query} />
+    </span>
+  ));
+});
+
 export function TranscriptPanel({
   cues,
   subtitles,
@@ -60,7 +105,7 @@ export function TranscriptPanel({
   onSnapCurrentRange,
   onExportSrt,
 }: TranscriptPanelProps) {
-  const [anchorIdx, setAnchorIdx] = useState<number | null>(null);
+  const [anchor, setAnchor] = useState<{ cue: number; word: number | null } | null>(null);
   const [followPlayhead, setFollowPlayhead] = useState(true);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const userGestureRef = useRef(false);
@@ -130,7 +175,9 @@ export function TranscriptPanel({
     });
   }, [cues, filterTerms]);
 
-  const hasRange = inMs != null && outMs != null && outMs > inMs;
+  const hasWords = useMemo(() => cues.some((cue) => cue.words), [cues]);
+  const spanAt = (cueIdx: number, word: number | null): TimeSpan | undefined =>
+    word === null ? cues[cueIdx] : cues[cueIdx]?.words?.[word];
   const hitActionText = rangeActionLabel ?? t.transcriptSelectRange;
 
   return (
@@ -220,15 +267,7 @@ export function TranscriptPanel({
                 {formatTime(hit.start_ms)}
               </button>
               <span className="ellipsis grow">
-                {splitHighlightSegments(hit.text, searchQuery).map((seg) =>
-                  seg.matched ? (
-                    <mark key={seg.offset} className="cue-mark">
-                      {seg.text}
-                    </mark>
-                  ) : (
-                    seg.text
-                  ),
-                )}
+                <Highlighted text={hit.text} query={searchQuery} />
               </span>
               <button
                 type="button"
@@ -251,18 +290,14 @@ export function TranscriptPanel({
         <p className="muted">{t.transcriptEmpty}</p>
       ) : (
         <>
-          <p className="muted">{t.transcriptRangeHint}</p>
+          <p className="muted">{hasWords ? t.transcriptWordHint : t.transcriptRangeHint}</p>
           <div ref={scrollRef} className="transcript-scroll">
             {visibleEntries.map(({ cue, idx }) => {
               const isActive = idx === activeIdx;
-              const isAnchor = idx === anchorIdx;
-              const inSelection =
-                hasRange &&
-                inMs != null &&
-                outMs != null &&
-                cue.end_ms > inMs &&
-                cue.start_ms < outMs;
-              const segments = splitHighlightSegments(cue.text, searchQuery);
+              const anchorWord = anchor?.cue === idx ? anchor.word : null;
+              const isAnchor = anchor?.cue === idx && anchorWord === null;
+              const picked = spanAt(idx, anchorWord) ?? cue;
+              const inSelection = !cue.words && isInside(cue, inMs, outMs);
               return (
                 <div
                   key={`${idx}-${cue.start_ms}`}
@@ -273,34 +308,27 @@ export function TranscriptPanel({
                     type="button"
                     className="cue-row"
                     onClick={(event) => {
-                      if (event.shiftKey && anchorIdx !== null) {
-                        const selected = cuesToRange(
-                          cues,
-                          anchorIdx,
-                          idx,
-                          durationMs,
-                          MAX_BOARD_CLIP_MS,
-                        );
-                        if (selected) {
-                          onSelectRange(selected.inMs, selected.outMs);
-                        }
+                      const word = clickedWord(cue, event.target);
+                      const span = spanAt(idx, word) ?? cue;
+                      const from = anchor && spanAt(anchor.cue, anchor.word);
+                      if (event.shiftKey && from) {
+                        const range = spansToRange(from, span, durationMs, MAX_BOARD_CLIP_MS);
+                        if (range) onSelectRange(range.inMs, range.outMs);
                       } else {
-                        setAnchorIdx(idx);
-                        onSeek(cue.start_ms);
+                        setAnchor({ cue: idx, word });
+                        onSeek(span.start_ms);
                       }
                     }}
                   >
                     <span className="mono muted">{formatTime(cue.start_ms)}</span>
                     <span className="cue-text">
-                      {segments.map((seg) =>
-                        seg.matched ? (
-                          <mark key={seg.offset} className="cue-mark">
-                            {seg.text}
-                          </mark>
-                        ) : (
-                          seg.text
-                        ),
-                      )}
+                      <CueText
+                        cue={cue}
+                        query={searchQuery}
+                        anchorWord={anchorWord}
+                        inMs={isInside(cue, inMs, outMs) ? inMs : null}
+                        outMs={isInside(cue, inMs, outMs) ? outMs : null}
+                      />
                     </span>
                   </button>
                   {(onSetRangeStart || onSetRangeEnd) && (
@@ -310,7 +338,7 @@ export function TranscriptPanel({
                           type="button"
                           className="btn-ghost btn-sm"
                           title={t.markInBtn}
-                          onClick={() => onSetRangeStart(cue.start_ms)}
+                          onClick={() => onSetRangeStart(picked.start_ms)}
                         >
                           {t.startTime}
                         </button>
@@ -320,7 +348,7 @@ export function TranscriptPanel({
                           type="button"
                           className="btn-ghost btn-sm"
                           title={t.markOutBtn}
-                          onClick={() => onSetRangeEnd(cue.end_ms)}
+                          onClick={() => onSetRangeEnd(picked.end_ms)}
                         >
                           {t.endTime}
                         </button>
