@@ -9,7 +9,7 @@ use ask2clip_core::board::{BoardApplyResult, BoardOp, BoardView, RecoverAction};
 use ask2clip_core::composite::{CompositeClipInput, CompositeExportParams, run_composite_export};
 use ask2clip_core::doctor::plan::{DoctorAction, DoctorPlanPreview, filtered_manager_env};
 use ask2clip_core::dto::{
-    AiPreview, AiRequestKind, AiResult, AppError, AppStatus, Bootstrap, Candidate, Cue, Cut,
+    AiPreview, AiRequestKind, AiResult, AppError, AppStatus, Bootstrap, Candidate, Crop, Cue, Cut,
     ErrorCode, ExportFormat, Hit, JobKind, JobState, JobSummary, JsRuntime, LinkId, Platform,
     Quality, QuickPrefs, Settings, SourceInfo, StoryboardSprite, TargetSize, ToolId, ToolReport,
 };
@@ -830,6 +830,7 @@ pub fn quick_export(
     cut: Cut,
     normalize_loudness: Option<bool>,
     target_size: Option<TargetSize>,
+    crop: Option<Crop>,
     format: Option<ExportFormat>,
 ) -> Result<String, AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
@@ -874,6 +875,7 @@ pub fn quick_export(
                     "cut": cut,
                     "normalize_loudness": norm_loudness,
                     "target_size": target_size,
+                    "crop": crop,
                     "format": format,
                 })
                 .to_string(),
@@ -892,6 +894,7 @@ pub fn quick_export(
             quality,
             format,
             target_size,
+            crop,
             normalize_loudness: norm_loudness,
             cookie_file,
             output_dir: output_dir.clone(),
@@ -1845,6 +1848,7 @@ pub fn export_board(
                 quality: edl.export.quality,
                 format: ExportFormat::Video,
                 target_size: None,
+                crop: None,
                 normalize_loudness: edl.export.normalize_loudness.unwrap_or(false),
                 cookie_file: cookie_file.clone(),
                 output_dir: output_dir.clone(),

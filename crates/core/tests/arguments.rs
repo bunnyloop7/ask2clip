@@ -14,6 +14,7 @@ use ask2clip_core::engine::ffmpeg::{
 };
 use ask2clip_core::engine::ffprobe::{self, StreamKind};
 use ask2clip_core::engine::ytdlp::{Fetch, Pick, YtDlp};
+use ask2clip_core::geometry::CropArea;
 use ask2clip_core::source::SourceUrl;
 use ask2clip_core::time::{FrameRate, HeldFrame, PreciseCut};
 
@@ -165,6 +166,7 @@ fn ffmpeg_cases() -> Cases {
         short_edge: 1080,
         color: Color::Tagged,
         has_audio: true,
+        crop: None,
     };
     let silent = Source {
         has_audio: false,
@@ -230,6 +232,26 @@ fn ffmpeg_cases() -> Cases {
             ffmpeg::precise_cut(&source, &cut, x264, mp4),
         ));
     }
+
+    let cropped = Source {
+        shape: (76, 135),
+        short_edge: 608,
+        crop: Some(CropArea {
+            width: 608,
+            height: 1080,
+            x: 1312,
+            y: 0,
+        }),
+        ..source
+    };
+    cases.push(case(
+        "precise cut, cropped",
+        ffmpeg::precise_cut(&cropped, &cut, x264, mp4),
+    ));
+    cases.push(case(
+        "precise cut, cropped, held frame",
+        ffmpeg::precise_cut(&cropped, &held, x264, mp4),
+    ));
 
     let whole = Budget {
         video_bps: 4_000_000,

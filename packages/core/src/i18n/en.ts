@@ -33,6 +33,10 @@ export const en = {
   formatSoundHint: 'Saves only the sound of the selected range.',
   formatGifHint: 'GIF without sound, up to 15 seconds and 10 MB. Longer edge up to 480 pixels.',
   gifTooLong: 'A GIF can be up to 15 seconds long.',
+  crop: 'Crop',
+  cropNone: 'Original shape',
+  cropPosition: 'Crop position',
+  cropNeedsPrecise: 'Cropping needs the frame-accurate cut.',
   targetSize: 'File size limit',
   targetSizeNone: 'No limit',
   targetSizeHint:

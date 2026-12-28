@@ -432,7 +432,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `fetch_storyboard` | 공통 | `{ source_key }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색용(가용 시). 이미지 6장 안에서 영상 전체를 덮는 가장 큰 크기를 고른다 |
 | `prepare_preview` | 공통 | `{ source_key, window? }` → `job_id` | 완료 시 `preview://ready` |
 | `quick_draft_save` / `quick_draft_get` | quick | `{ source_key, draft }` / `{ source_key }` → `{ draft? }` | 5분 메모리 초안 보관·복원(디스크 미저장, 비밀값 금지) |
-| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size?, format? }` → `job_id` | 연타 중복 제출 방지. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2) |
+| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size?, crop?, format? }` → `job_id` | 연타 중복 제출 방지. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2). `crop`(`{ aspect, position }`)도 구간이 있는 정밀 컷에만 쓴다 |
 | `edl_get_board` | 공통 | → `{ rev, edl }` | 정본 손상 시 `EDL_CORRUPTED` |
 | `edl_recover_board` | workbench | `{ action: restore_backup \| start_fresh }` → `{ rev, edl }` | 손상본을 `.corrupt.<ts>`로 격리 보존 후 복구·초기화 |
 | `edl_apply_ops` | 공통 | `{ base_rev, ops[] }` → `{ rev, affected_clip_ids?, affected_source_ids? }` | 충돌 시 `EDL_REVISION_CONFLICT` |
@@ -670,6 +670,7 @@ interface AiResult {
   - 출력 길이는 `(out_ms 이상인 첫 프레임 시각, 없으면 마지막 프레임 시각 + 그 프레임 길이) - 첫 프레임 시각`이다.
   - **`-fps_mode passthrough -enc_time_base:v 1:120000`을 함께 쓴다.** 빼면 인코더가 추정한 프레임레이트 격자로 시각을 반올림해 가변 프레임레이트 영상에서 프레임 시각이 최대 16ms 틀어진다(문서 04 §6 실측).
   - **프레임 간격이 넓은 소스**(정지 화면 녹화 등): `in_ms`부터 다음 프레임까지 100ms(초기값)를 넘게 비면 위 방식은 그 사이의 화면과 소리를 잃는다. 이때는 화면에 떠 있던 앞 프레임부터 탐색하고 차이 `OFF = in - 앞 프레임 시각`만큼 영상과 오디오 앞을 잘라 낸 뒤 고정 프레임레이트로 저장한다. 프레임레이트는 소스의 `avg_frame_rate`가 허용 8종 중 하나면 그 값, 아니면 `30/1`이다. 프레임 수는 §3.2의 합본 식 `N`, 길이는 `out - in`이다. 앞 프레임이 없으면(영상이 소리보다 늦게 시작) 보통 방식으로 자른다.
+- **화면 자르기**(`crop`, 정밀 컷만): 고른 비율에 맞는 가장 큰 부분을 원본 픽셀 그대로 남기고 확대하지 않는다. `position`은 0(왼쪽·위)~1000(오른쪽·아래)이고 크기와 위치는 짝수로 맞춘다. 픽셀 비율과 회전을 반영하며, 필터는 색 변환 앞에 `crop=W:H:X:Y`로 넣는다. 원본이 이미 그 비율이면 자르지 않는다.
 - **정밀 컷의 무음·홀수 변**: 오디오는 `aresample=async=1:first_pts=0,apad=whole_dur=<길이>,atrim=duration=<길이>,asetpts=PTS-STARTPTS`로 맞춰 지연·선행·끝단 부족 오디오를 모두 영상 길이에 정렬하며(문서 04 §6 실측), 오디오 스트림이 없는 무음 소스는 오디오 필터를 생략하고 영상 전용으로 저장한다. 홀수 해상도 소스는 `yuv420p` 호환을 위해 `pad=ceil(iw/2)*2:ceil(ih/2)*2`로 짝수 크기에 맞춘다.
 - **정밀 컷의 색**: 합본과 같은 규칙으로 SDR BT.709 8비트로 저장한다(§6.2). 처리하지 않고 재인코딩하면 10비트 H.264(High 10)·HDR 태그 파일이 되어 재생되지 않는 기기가 많다.
 - **실행 전 입력 지문·경로 검증**: 캐시 저장 시 `(크기, 수정 시각, 앞뒤 8 KiB 샘플 SHA-256, 전체 SHA-256)`을 기록한다. 실행 직전에는 리파스·심볼릭 링크를 따라가지 않는 핸들로 열어 `(크기, 수정 시각)`과 앞뒤 8 KiB 샘플 해시를 빠르게 대조하고, 하나라도 다를 때만 전체 SHA-256을 다시 계산해 대용량 캐시의 불필요한 재해시 비용과 메타데이터 단독 비교의 맹점을 동시에 막는다. 최종 해시가 스냅샷 기록과 다르면 `INPUT_CHANGED_DURING_JOB`으로 중단한다. 출력 정규화 경로가 입력·캐시 경로와 같으면 실행 전에 거부한다.

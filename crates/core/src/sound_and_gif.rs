@@ -423,6 +423,7 @@ mod tests {
                 quality: Quality::Original,
                 format,
                 target_size: None,
+                crop: None,
                 normalize_loudness: format == ExportFormat::Mp3,
                 cookie_file: None,
                 output_dir,

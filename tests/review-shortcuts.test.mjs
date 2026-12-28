@@ -5,6 +5,7 @@ import {
   buildFixedFrame,
   chapterToRange,
   clampClipRange,
+  cropArea,
   cuesToRange,
   describeCompositeOutput,
   extractDroppedUrls,
@@ -638,5 +639,19 @@ describe('quick export presets and dropped URL parsing', () => {
     expect(splitHighlightSegments('No match here', '   ')).toEqual([
       { offset: 0, text: 'No match here', matched: false },
     ]);
+  });
+});
+
+describe('crop', () => {
+  test('keeps the largest part and moves along the free side', () => {
+    const wide = (position) => cropArea(1600, 900, { aspect: '9:16', position });
+    expect(wide(0)).toEqual({ x: 0, y: 0, width: 506.25, height: 900 });
+    expect(wide(1000).x).toBe(1600 - 506.25);
+    expect(cropArea(900, 1600, { aspect: '1:1', position: 500 })).toEqual({
+      x: 0,
+      y: 350,
+      width: 900,
+      height: 900,
+    });
   });
 });

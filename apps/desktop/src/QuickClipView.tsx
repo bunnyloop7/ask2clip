@@ -5,6 +5,8 @@ import {
   type AppStatus,
   adjustRangeBoundary,
   type Bootstrap,
+  CROP_ASPECTS,
+  type Crop,
   type Cue,
   type Cut,
   chapterToRange,
@@ -52,6 +54,7 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CropFrame } from './components/CropFrame';
 import { ErrorAlert } from './components/ErrorAlert';
 import { JobList } from './components/JobList';
 import type { JobProgressView } from './components/JobStatusCard';
@@ -123,6 +126,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [quality, setQuality] = useState<Quality>(bootstrap.quick_prefs.quality);
   const [normalizeLoudness, setNormalizeLoudness] = useState(false);
   const [targetSize, setTargetSize] = useState<TargetSize | null>(null);
+  const [crop, setCrop] = useState<Crop | null>(null);
   const [format, setFormat] = useState<ExportFormat>('video');
   const [playbackRate, setPlaybackRate] = useState<PlaybackRate>(1);
   const [abLoop, setAbLoop] = useState(false);
@@ -195,6 +199,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const isVideo = format === 'video';
   const isSound = format === 'm4a' || format === 'mp3';
   const activeTargetSize = isVideo && cut === 'precise' ? targetSize : null;
+  const activeCrop = isVideo && cut === 'precise' ? crop : null;
   const canNormalize = isSound || (isVideo && cut === 'precise');
   const isTooLongForTarget =
     rangeValid && activeTargetSize !== null && outMs - inMs > targetSizeMaxMs(activeTargetSize);
@@ -423,6 +428,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           sourceKey: null,
         });
         setSource(info);
+        setCrop((prev) => prev && { ...prev, position: 500 });
         setTranscriptLang(info.subtitles[0]?.lang ?? '');
         const draft = await invoke<{ in_ms?: number; out_ms?: number } | null>('quick_draft_get', {
           sourceKey: info.source_key,
@@ -501,6 +507,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           cut,
           normalizeLoudness: !fullVideo && canNormalize && normalizeLoudness,
           targetSize: fullVideo ? null : activeTargetSize,
+          crop: fullVideo ? null : activeCrop,
           format: fullVideo ? 'video' : format,
         });
         const range = fullVideo
@@ -512,6 +519,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       }
     },
     [
+      activeCrop,
       activeTargetSize,
       canNormalize,
       cut,
@@ -1148,60 +1156,70 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
 
           {previewLoading && <p className="muted">{t.previewLoading}</p>}
 
-          <video
-            ref={videoRef}
-            className="player"
-            controls
-            src={previewToken ? mediaUrlForToken(bootstrap.os, previewToken) : undefined}
-            poster={
-              source.thumb_token ? mediaUrlForToken(bootstrap.os, source.thumb_token) : undefined
-            }
-            onPlay={() => {
-              wasPlayingRef.current = true;
-              setPlaying(true);
-            }}
-            onPause={(event) => {
-              if (!event.currentTarget.ended) wasPlayingRef.current = false;
-              setPlaying(false);
-            }}
-            onEnded={(event) => {
-              if (!wasPlayingRef.current) return;
-              wasPlayingRef.current = false;
-              followPlayback(event.currentTarget, true);
-            }}
-            onLoadedMetadata={(event) => {
-              // A new file starts at normal speed.
-              event.currentTarget.playbackRate = playbackRate;
-              const target = pendingSeekMsRef.current;
-              if (target === null) return;
-              if (
-                source.preview_tier !== 'L' ||
-                isTargetInPreviewWindow(target, previewWindow, source.duration_ms)
-              ) {
-                event.currentTarget.currentTime = Math.max(0, (target - mediaOriginMs) / 1000);
-                pendingSeekMsRef.current = null;
-                if (playWhenLoadedRef.current) {
-                  playWhenLoadedRef.current = false;
-                  void event.currentTarget.play();
+          <div className="crop-stage">
+            <video
+              ref={videoRef}
+              className="player"
+              controls
+              src={previewToken ? mediaUrlForToken(bootstrap.os, previewToken) : undefined}
+              poster={
+                source.thumb_token ? mediaUrlForToken(bootstrap.os, source.thumb_token) : undefined
+              }
+              onPlay={() => {
+                wasPlayingRef.current = true;
+                setPlaying(true);
+              }}
+              onPause={(event) => {
+                if (!event.currentTarget.ended) wasPlayingRef.current = false;
+                setPlaying(false);
+              }}
+              onEnded={(event) => {
+                if (!wasPlayingRef.current) return;
+                wasPlayingRef.current = false;
+                followPlayback(event.currentTarget, true);
+              }}
+              onLoadedMetadata={(event) => {
+                // A new file starts at normal speed.
+                event.currentTarget.playbackRate = playbackRate;
+                const target = pendingSeekMsRef.current;
+                if (target === null) return;
+                if (
+                  source.preview_tier !== 'L' ||
+                  isTargetInPreviewWindow(target, previewWindow, source.duration_ms)
+                ) {
+                  event.currentTarget.currentTime = Math.max(0, (target - mediaOriginMs) / 1000);
+                  pendingSeekMsRef.current = null;
+                  if (playWhenLoadedRef.current) {
+                    playWhenLoadedRef.current = false;
+                    void event.currentTarget.play();
+                  }
                 }
-              }
-            }}
-            onError={() => {
-              if (source && previewToken && previewPath !== 'proxy') {
-                pendingSeekMsRef.current ??= currentMs;
-                void requestPreview(
-                  source,
-                  source.preview_tier === 'L'
-                    ? (previewWindow ?? previewWindowForTarget(mediaOriginMs, source.duration_ms))
-                    : null,
-                  true,
-                );
-              }
-            }}
-            onTimeUpdate={(event) => followPlayback(event.currentTarget)}
-          >
-            <track kind="captions" />
-          </video>
+              }}
+              onError={() => {
+                if (source && previewToken && previewPath !== 'proxy') {
+                  pendingSeekMsRef.current ??= currentMs;
+                  void requestPreview(
+                    source,
+                    source.preview_tier === 'L'
+                      ? (previewWindow ?? previewWindowForTarget(mediaOriginMs, source.duration_ms))
+                      : null,
+                    true,
+                  );
+                }
+              }}
+              onTimeUpdate={(event) => followPlayback(event.currentTarget)}
+            >
+              <track kind="captions" />
+            </video>
+            {activeCrop && (
+              <CropFrame
+                videoRef={videoRef}
+                crop={activeCrop}
+                t={t}
+                onMove={(position) => setCrop({ ...activeCrop, position })}
+              />
+            )}
+          </div>
 
           <TrimTimeline
             key={source.source_key}
@@ -1413,6 +1431,37 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                       </option>
                     ))}
                   </select>
+                  <select
+                    aria-label={t.crop}
+                    title={cut === 'precise' ? t.crop : t.cropNeedsPrecise}
+                    disabled={cut !== 'precise'}
+                    value={activeCrop?.aspect ?? 'none'}
+                    onChange={(event) => {
+                      const aspect = CROP_ASPECTS.find((name) => name === event.target.value);
+                      setCrop(aspect ? { aspect, position: crop?.position ?? 500 } : null);
+                    }}
+                  >
+                    <option value="none">{t.cropNone}</option>
+                    {CROP_ASPECTS.map((aspect) => (
+                      <option key={aspect} value={aspect}>
+                        {aspect}
+                      </option>
+                    ))}
+                  </select>
+                  {activeCrop && (
+                    <input
+                      type="range"
+                      min={0}
+                      max={1000}
+                      step={10}
+                      aria-label={t.cropPosition}
+                      title={t.cropPosition}
+                      value={activeCrop.position}
+                      onChange={(event) =>
+                        setCrop({ ...activeCrop, position: Number(event.target.value) })
+                      }
+                    />
+                  )}
                 </div>
               ) : (
                 <p className="muted">{isSound ? t.formatSoundHint : t.formatGifHint}</p>

@@ -50,6 +50,12 @@ export type Quality = "original" | { "max_short_edge": 2160 | 1440 | 1080 | 720 
 
 export type TargetSize = "mb10" | "mb25" | "mb50";
 
+export type Crop = { aspect: Aspect, 
+/**
+ * From 0 (left or top) to 1000 (right or bottom).
+ */
+position: number, };
+
 export type ExportFormat = "video" | "m4a" | "mp3" | "gif";
 
 export type SourceInfo = { source_key: string, platform: Platform, url: string, media_id: string, title: string, channel: string | null, sibling_count: number, duration_ms: number, duration_precision: DurationPrecision, start_hint_ms: number | null, thumb_token: string | null, has_storyboard: boolean, subtitles: Array<SubtitleTrack>, chapters: Array<Chapter>, heatmap: Array<HeatmapPoint> | null, short_edges: Array<number>, has_sdr: boolean, has_hdr: boolean, has_audio: boolean, est_bytes: number | null, 

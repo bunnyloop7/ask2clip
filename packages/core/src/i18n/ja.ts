@@ -36,6 +36,10 @@ export const ja: MessageCatalog = {
   formatSoundHint: '選択した区間の音声だけを保存します。',
   formatGifHint: '音声なしの GIF で保存します。最大 15 秒、10 MB、長辺は 480 ピクセルまでです。',
   gifTooLong: 'GIF は 15 秒まで作成できます。',
+  crop: '画面比率',
+  cropNone: '元の比率',
+  cropPosition: '切り抜き位置',
+  cropNeedsPrecise: '画面を切り抜くには精密カットを選んでください。',
   targetSize: 'ファイルサイズ上限',
   targetSizeNone: '制限なし',
   targetSizeHint:

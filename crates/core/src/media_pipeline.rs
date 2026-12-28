@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::dto::{
-    AppError, Cut, DurationPrecision, ErrorCode, ExportFormat, JobState, Platform, PreviewTier,
-    QcCheck, QcCheckId, QcReceipt, QcResult, Quality, TargetSize,
+    AppError, Crop, Cut, DurationPrecision, ErrorCode, ExportFormat, JobState, Platform,
+    PreviewTier, QcCheck, QcCheckId, QcReceipt, QcResult, Quality, TargetSize,
 };
 use crate::engine::Args;
 use crate::engine::failure::{Private, Stage, ffmpeg_error, is_address_refused, ytdlp_error};
@@ -223,6 +223,8 @@ pub struct QuickExportParams {
     pub format: ExportFormat,
     /// Only for precise cuts.
     pub target_size: Option<TargetSize>,
+    /// Only for precise cuts.
+    pub crop: Option<Crop>,
     pub normalize_loudness: bool,
     pub cookie_file: Option<PathBuf>,
     pub output_dir: PathBuf,
@@ -587,6 +589,10 @@ pub fn run_quick_export(
                             detail_redacted: "source color metadata cannot be safely converted"
                                 .into(),
                         })?;
+                    let src = params
+                        .crop
+                        .and_then(|crop| src.cropped(&info, crop.aspect.ratio(), crop.position))
+                        .unwrap_or(src);
                     if src.color == Color::Hdr && !params.tools.hdr_available {
                         return Err(AppError {
                             code: ErrorCode::HdrConversionUnavailable,

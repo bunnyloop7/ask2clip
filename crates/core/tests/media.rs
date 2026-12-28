@@ -565,6 +565,53 @@ fn composite_of_difficult_sources() {
 }
 
 #[test]
+fn a_crop_keeps_the_chosen_part() {
+    let job = job("crop");
+    let (flat, turned) = (job.join("flat.mp4"), job.join("turned.mp4"));
+    let make = |args: &[&str], output: &Path| {
+        let mut ffmpeg = Command::new("ffmpeg");
+        ffmpeg.args(["-v", "error"]).args(args).arg(output);
+        assert!(ffmpeg.status().unwrap().success());
+    };
+    let picture = "testsrc2=size=320x180:rate=30:duration=3,format=yuv420p";
+    make(&["-f", "lavfi", "-i", picture, "-c:v", "libx264"], &flat);
+    let flat_name = flat.to_str().unwrap();
+    let copy = ["-display_rotation", "90", "-i", flat_name, "-c", "copy"];
+    make(&copy, &turned);
+    for (file, ratio, position, size) in [
+        (&flat, (9, 16), 0, (102, 180)),
+        (&flat, (9, 16), 1000, (102, 180)),
+        (&turned, (1, 1), 300, (180, 180)),
+        (&turned, (4, 5), 1000, (180, 226)),
+    ] {
+        let source = Media::open(file.clone());
+        let cut = source.plan((1000, 2000)).unwrap();
+        let cropped = source.source().cropped(&source.info, ratio, position);
+        let cropped = cropped.unwrap();
+        let output = job.join(format!("{}-{position}.mp4", size.1));
+        ffmpeg_run(ffmpeg::precise_cut(&cropped, &cut, X264, &output));
+        let result = Media::open(output.clone());
+        assert_eq!(result.video().size, size, "{file:?} {position}");
+        assert_eq!(result.times.len() as u64, cut.frames);
+
+        let area = cropped.crop.unwrap();
+        let mut compare = Command::new("ffmpeg");
+        compare.args(["-v", "info", "-ss", &format!("{}us", cut.seek_us), "-i"]);
+        compare.arg(&source.file).arg("-i").arg(&output);
+        let kept = format!("{}:{}:{}:{}", area.width, area.height, area.x, area.y);
+        compare.arg("-lavfi").arg(format!(
+            "[0:v]trim=end_frame=5,crop={kept}[a];[1:v]trim=end_frame=5[b];[a][b]psnr"
+        ));
+        let log = compare.args(["-f", "null", "-"]).output().unwrap().stderr;
+        let log = String::from_utf8_lossy(&log);
+        let average = log.split("average:").nth(1).unwrap_or_default();
+        let average = average.split_whitespace().next().unwrap_or_default();
+        let average = average.replace("inf", "99").parse::<f64>().unwrap_or(0.0);
+        assert!(average > 28.0, "{file:?} {position}: {average}");
+    }
+}
+
+#[test]
 fn a_join_in_the_middle_of_a_wave_does_not_click() {
     let job = job("fades");
     let source = Media::test("cfr.mp4");

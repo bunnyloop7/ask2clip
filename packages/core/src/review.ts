@@ -2,6 +2,7 @@ import type {
   Aspect,
   Chapter,
   Composite,
+  Crop,
   Cue,
   Cut,
   Fps,
@@ -511,6 +512,26 @@ export const QUICK_EXPORT_PRESETS: readonly QuickExportPreset[] = [
 function qualityEquals(a: Quality, b: Quality): boolean {
   if (a === 'original' || b === 'original') return a === b;
   return a.max_short_edge === b.max_short_edge;
+}
+
+export const CROP_ASPECTS = ['9:16', '1:1', '4:5'] as const satisfies readonly Crop['aspect'][];
+
+/** What a crop keeps of a picture of this size. Mirrors `crop_area`, but without whole pixels. */
+export function cropArea(
+  width: number,
+  height: number,
+  crop: Crop,
+): { x: number; y: number; width: number; height: number } {
+  const [across = 1, down = 1] = crop.aspect.split(':').map(Number);
+  const keptWidth = Math.min(width, (height * across) / down);
+  const keptHeight = Math.min(height, (width * down) / across);
+  const share = Math.min(1000, Math.max(0, crop.position)) / 1000;
+  return {
+    x: (width - keptWidth) * share,
+    y: (height - keptHeight) * share,
+    width: keptWidth,
+    height: keptHeight,
+  };
 }
 
 export function matchQuickExportPreset(

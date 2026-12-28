@@ -35,6 +35,10 @@ export const ko: MessageCatalog = {
   formatSoundHint: '선택한 구간의 소리만 저장합니다.',
   formatGifHint: '소리 없는 GIF로 저장합니다. 최대 15초, 10 MB이고 긴 변은 480픽셀까지입니다.',
   gifTooLong: 'GIF는 15초까지 만들 수 있습니다.',
+  crop: '화면 비율',
+  cropNone: '원본 비율',
+  cropPosition: '자르는 위치',
+  cropNeedsPrecise: '화면을 자르려면 프레임 정밀 컷을 선택하세요.',
   targetSize: '파일 크기 제한',
   targetSizeNone: '제한 없음',
   targetSizeHint:

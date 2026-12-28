@@ -5,7 +5,9 @@ use std::path::Path;
 use super::ffprobe::{ColorTags, MediaInfo};
 use super::{Args, from_us as seconds};
 use crate::edl::Fit;
-use crate::geometry::{Ratio, blur_radius, contain, cover, display_ratio, output_size};
+use crate::geometry::{
+    CropArea, Ratio, blur_radius, contain, cover, crop_area, display_ratio, output_size,
+};
 use crate::time::{FrameRate, HeldFrame, PreciseCut};
 
 /// A tick that fits all allowed frame rates.
@@ -75,6 +77,8 @@ pub struct Source<'a> {
     pub short_edge: u32,
     pub color: Color,
     pub has_audio: bool,
+    /// Only for precise cuts. `shape` and `short_edge` are those of this part.
+    pub crop: Option<CropArea>,
 }
 
 impl<'a> Source<'a> {
@@ -88,6 +92,29 @@ impl<'a> Source<'a> {
             short_edge,
             color: Color::of(&video.colors, short_edge)?,
             has_audio: !info.audio.is_empty(),
+            crop: None,
+        })
+    }
+
+    /// The same if the picture has the shape `ratio` already.
+    pub fn cropped(self, info: &MediaInfo, ratio: Ratio, position: u16) -> Option<Self> {
+        let video = info.video.first()?;
+        let turned = |(a, b)| {
+            if video.rotation.rem_euclid(180) == 90 {
+                (b, a)
+            } else {
+                (a, b)
+            }
+        };
+        let pixel_ratio = turned(video.pixel_ratio);
+        let Some(crop) = crop_area(turned(video.size), pixel_ratio, ratio, position) else {
+            return Some(self);
+        };
+        Some(Self {
+            shape: display_ratio((crop.width, crop.height), pixel_ratio, 0)?,
+            short_edge: crop.width.min(crop.height),
+            crop: Some(crop),
+            ..self
         })
     }
 }
@@ -285,8 +312,17 @@ fn precise_cut_filters(
             format!("scale={width}:{height}:{},setsar=1", source.color.options())
         }
     };
+    let crop = source.crop.map_or(String::new(), |area| {
+        let CropArea {
+            width,
+            height,
+            x,
+            y,
+        } = area;
+        format!("crop={width}:{height}:{x}:{y},")
+    });
     let mut video = format!(
-        "{}{fitted},format=yuv420p,{BT709_TAGS}",
+        "{crop}{}{fitted},format=yuv420p,{BT709_TAGS}",
         source.color.first(),
     );
     let mut args = first_streams(seek(source.file, cut));

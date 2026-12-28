@@ -189,7 +189,7 @@
 | MKV → WebM 다시 담기 | `-i <소스.mkv> MAP -c copy <미리보기.webm>` |
 | MPEG-TS → MP4 다시 담기 (정밀 컷·합본 전, 문서 02 §6.1) | `-i <소스.ts> MAP -c copy -movflags +faststart <소스.mp4>` |
 
-- `VF` = `[<HDR 변환>,]<색 변환·짝수 맞춤>,format=yuv420p,<setparams>`. 색 변환·`setparams`·HDR 변환 문자열은 문서 02 §6.2가 정본이다.
+- `VF` = `[crop=<W>:<H>:<X>:<Y>,][<HDR 변환>,]<색 변환·짝수 맞춤>,format=yuv420p,<setparams>`. 색 변환·`setparams`·HDR 변환 문자열은 문서 02 §6.2가 정본이다.
 - `AF` = `aresample=async=1:first_pts=0,apad=whole_dur=<길이>,atrim=duration=<길이>,asetpts=PTS-STARTPTS`
 - `VF-S` = `setpts=PTS-STARTPTS,fps=<fps>,trim=start=<OFF>,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=5,trim=end_frame=<N>,` + `VF`, `AF-S` = `atrim=start=<OFF>,asetpts=PTS-STARTPTS,` + `AF`
 - `GIF` = `[<HDR 변환>,]fps=<F>:start_time=0,tpad=stop_mode=clone:stop=5,trim=end_frame=<N>,scale=<W:H와 색 변환>,setsar=1,<setparams>,format=bgra,split[all][some];[some]fps=3,palettegen[palette];[all][palette]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle`. 길이는 입력에서 제한한다. 결과에 `-t`를 넣으면 `palettegen`이 구간 뒤의 화면까지 읽어 느려지고 색이 나빠진다(문서 04 §6.15).

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::AppError;
+use crate::edl::Aspect;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -61,6 +62,15 @@ impl TargetSize {
     pub fn max_length_ms(self) -> u64 {
         self.megabytes() * 36_000
     }
+}
+
+/// The part of the picture that a quick export keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct Crop {
+    pub aspect: Aspect,
+    /// From 0 (left or top) to 1000 (right or bottom).
+    pub position: u16,
 }
 
 /// What a quick export writes. Everything but `Video` needs a range.

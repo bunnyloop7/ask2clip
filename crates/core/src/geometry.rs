@@ -118,6 +118,66 @@ fn place(
     })
 }
 
+/// The part of a stored picture that a crop keeps. All numbers are even.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CropArea {
+    pub width: u32,
+    pub height: u32,
+    pub x: u32,
+    pub y: u32,
+}
+
+/// The largest part with the shape `ratio`. `position` goes from 0 (left or top) to 1000. The
+/// pixel ratio is that of [`display_ratio`]. `None` if the picture has that shape already.
+pub fn crop_area(
+    (width, height): (u32, u32),
+    (pixel_width, pixel_height): (u32, u32),
+    ratio: Ratio,
+    position: u16,
+) -> Option<CropArea> {
+    let (pixel_width, pixel_height) = match (pixel_width, pixel_height) {
+        (0, _) | (_, 0) => (1, 1),
+        ratio => ratio,
+    };
+    let across = u128::from(ratio.0) * u128::from(pixel_height);
+    let down = u128::from(ratio.1) * u128::from(pixel_width);
+    let (full_width, full_height) = (u128::from(width), u128::from(height));
+    if across == 0 || down == 0 {
+        return None;
+    }
+    let nearest_even =
+        |num: u128, den: u128, most: u32| (2 * ((num + den) / (2 * den))).min(most.into()) / 2 * 2;
+    let is_wider = full_width * down > full_height * across;
+    let (kept_width, kept_height) = if is_wider {
+        (
+            nearest_even(full_height * across, down, width),
+            full_height / 2 * 2,
+        )
+    } else {
+        (
+            full_width / 2 * 2,
+            nearest_even(full_width * down, across, height),
+        )
+    };
+    let kept = (
+        u32::try_from(kept_width).ok()?,
+        u32::try_from(kept_height).ok()?,
+    );
+    if kept.0 == 0 || kept.1 == 0 || kept == (width / 2 * 2, height / 2 * 2) {
+        return None;
+    }
+    let offset = |room: u32| {
+        let place = (room * u32::from(position.min(1000)) + 1000) / 2000 * 2;
+        place.min(room / 2 * 2)
+    };
+    Some(CropArea {
+        width: kept.0,
+        height: kept.1,
+        x: offset(width - kept.0),
+        y: offset(height - kept.1),
+    })
+}
+
 /// Blur strength for the background, 2 % of the short edge of the canvas.
 pub fn blur_radius((width, height): (u32, u32)) -> u32 {
     ((width.min(height) + 25) / 50).clamp(2, 24)
@@ -128,6 +188,48 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn crop_areas() {
+        let area = |size, pixel, ratio, position| {
+            crop_area(size, pixel, ratio, position).map(|a| (a.width, a.height, a.x, a.y))
+        };
+        let hd = (1920, 1080);
+        assert_eq!(area(hd, (1, 1), (9, 16), 0), Some((608, 1080, 0, 0)));
+        assert_eq!(area(hd, (1, 1), (9, 16), 500), Some((608, 1080, 656, 0)));
+        assert_eq!(area(hd, (1, 1), (9, 16), 1000), Some((608, 1080, 1312, 0)));
+        assert_eq!(area(hd, (1, 1), (9, 16), 9999), Some((608, 1080, 1312, 0)));
+        assert_eq!(
+            area((1080, 1920), (1, 1), (1, 1), 250),
+            Some((1080, 1080, 0, 210))
+        );
+        assert_eq!(area((1080, 1920), (1, 1), (9, 16), 0), None);
+        let odd = area((1889, 144), (1, 1), (9, 16), 1000);
+        assert_eq!(odd, Some((82, 144, 1806, 0)));
+        // 720 stored pixels are shown as 768.
+        assert_eq!(
+            area((720, 576), (16, 15), (1, 1), 0),
+            Some((540, 576, 0, 0))
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn a_crop_stays_inside_and_keeps_its_shape(
+            width in 144_u32..4000,
+            height in 144_u32..4000,
+            ratio in prop::sample::select(vec![(9, 16), (1, 1), (4, 5), (16, 9)]),
+            position in 0_u16..=1000,
+        ) {
+            if let Some(area) = crop_area((width, height), (1, 1), ratio, position) {
+                prop_assert!(area.x + area.width <= width && area.y + area.height <= height);
+                prop_assert!([area.width, area.height, area.x, area.y].iter().all(|n| n % 2 == 0));
+                let shown = f64::from(area.width) / f64::from(area.height);
+                let wanted = ratio.0 as f64 / ratio.1 as f64;
+                prop_assert!((shown / wanted - 1.0).abs() < 0.03, "{shown} {wanted}");
+            }
+        }
+    }
 
     #[test]
     fn display_ratios() {

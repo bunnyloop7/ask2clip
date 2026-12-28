@@ -618,6 +618,39 @@ kbd {
   display: block;
 }
 
+.crop-stage {
+  position: relative;
+}
+
+.crop-picture {
+  position: absolute;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+.crop-kept {
+  position: absolute;
+  box-sizing: border-box;
+  border: 1px solid #fff;
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.6);
+}
+
+.crop-handle {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  min-height: 24px;
+  padding: 0 10px;
+  pointer-events: auto;
+  touch-action: none;
+  cursor: ew-resize;
+}
+
+.crop-handle-vertical {
+  cursor: ns-resize;
+}
+
 .timeline-wrap {
   display: grid;
   gap: 6px;
