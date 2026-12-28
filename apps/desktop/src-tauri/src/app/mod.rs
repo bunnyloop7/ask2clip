@@ -38,7 +38,9 @@ use ask2clip_core::jobs::{JobEngine, JobEvent, is_terminal};
 use ask2clip_core::media_pipeline::{
     QuickExportParams, RenewLookup, SavedLookup, SourceDescriptor, ToolRuntime,
 };
-use ask2clip_core::preview::{CodecSupport, MediaEntry, MediaTokenStore, generate_media_token};
+use ask2clip_core::preview::{
+    CodecSupport, MediaEntry, MediaFile, MediaTokenStore, generate_media_token,
+};
 use ask2clip_core::process::CancelToken;
 use ask2clip_core::source::{
     NormalizedUrl, ProbedSource, RenewalTurn, SourceRegistry, SourceRenewals,
@@ -115,6 +117,8 @@ struct AppInner {
     last_painted_show_id: Option<String>,
     session_id: String,
     media_tokens: MediaTokenStore,
+    /// Tokens of streamed videos by window, the newest last.
+    streams: HashMap<String, Vec<String>>,
     sources: SourceRegistry,
     codec_support: CodecSupport,
     quick_drafts: HashMap<String, QuickDraftEntry>,
@@ -166,6 +170,7 @@ impl AppState {
                 last_painted_show_id: None,
                 session_id,
                 media_tokens: MediaTokenStore::default(),
+                streams: HashMap::new(),
                 sources: SourceRegistry::default(),
                 codec_support: CodecSupport::default(),
                 quick_drafts: HashMap::new(),
@@ -255,7 +260,7 @@ impl AppState {
 
     pub fn register_media_file(
         &self,
-        path: PathBuf,
+        file: MediaFile,
         mime: &'static str,
     ) -> Result<String, AppError> {
         let token = generate_media_token()?;
@@ -264,12 +269,24 @@ impl AppState {
         inner.media_tokens.insert(
             token.clone(),
             MediaEntry {
-                path,
+                file,
                 mime,
                 session_id,
             },
         )?;
         Ok(token)
+    }
+
+    /// A streamed video holds its index in memory, so a window keeps only the one it shows and the
+    /// one before.
+    pub fn keep_newest_streams(&self, window_label: &str, token: &str) {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let tokens = inner.streams.entry(window_label.to_owned()).or_default();
+        tokens.push(token.to_owned());
+        while tokens.len() > 2 {
+            inner.media_tokens.remove(&tokens.remove(0));
+        }
     }
 
     pub fn codec_support(&self) -> CodecSupport {

@@ -30,4 +30,4 @@ windows.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tokio = { version = "1.55.0", default-features = false, features = ["rt", "macros", "io-util", "net"] }
+tokio = { version = "1.55.0", default-features = false, features = ["rt", "rt-multi-thread", "macros", "io-util", "net"] }

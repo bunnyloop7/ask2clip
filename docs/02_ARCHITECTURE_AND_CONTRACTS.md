@@ -35,7 +35,7 @@ ask2clip/
 │   │   ├── jobs/                  # Job 상태 머신, 임시 폴더, 롤백, 정리기
 │   │   ├── process/               # 자식 프로세스 트리 소유 (Job Object / PGID)
 │   │   ├── preview/               # 미리보기 등급 결정, 프록시 계획, 토큰·Range 계산
-│   │   ├── net/                   # 썸네일 수신(SSRF 방어), AI HTTP 전송
+│   │   ├── net/                   # 썸네일 수신(SSRF 방어), 긴 영상 바로 재생, AI HTTP 전송
 │   │   ├── doctor/                # Tool Doctor
 │   │   ├── ai/                    # Mode 1·2 어댑터, 요청 조립, DLP, 출력 검증
 │   │   ├── vault/                 # OS 키체인, 쿠키 파일 격리
@@ -430,7 +430,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `codec_probe_report` | 공통 | `{ webview_version, supported[] }` | §5.2 프로브 결과 전달 |
 | `probe_source` | 공통 | `{ request_id, url }` 또는 `{ request_id, source_key }` → `SourceInfo` | 라이브·DRM이면 오류. 제한 시간 30초(초기값). `source_key`는 검색 후보를 자세히 조회할 때 쓴다 |
 | `fetch_storyboard` | 공통 | `{ source_key }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색용(가용 시). 이미지 6장 안에서 영상 전체를 덮는 가장 큰 크기를 고른다 |
-| `prepare_preview` | 공통 | `{ source_key, window? }` → `job_id` | 완료 시 `preview://ready` |
+| `prepare_preview` | 공통 | `{ source_key, window?, force_proxy?, stream? }` → `job_id` | 완료 시 `preview://ready`. `stream`이 `true`면 L 등급을 받지 않고 바로 재생할 수 있는지 먼저 본다(§5.1) |
 | `quick_draft_save` / `quick_draft_get` | quick | `{ source_key, draft }` / `{ source_key }` → `{ draft? }` | 5분 메모리 초안 보관·복원(디스크 미저장, 비밀값 금지) |
 | `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size?, crop?, format? }` → `job_id` | 연타 중복 제출 방지. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2). `crop`(`{ aspect, position }`)도 구간이 있는 정밀 컷에만 쓴다 |
 | `edl_get_board` | 공통 | → `{ rev, edl }` | 정본 손상 시 `EDL_CORRUPTED` |
@@ -479,7 +479,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `job://state` | `JobSummary` (항목별 상태·`qc`는 `items[]`에 있다. 단일 Job은 항목이 1개) |
 | `job://progress` | `{ job_id, item_index, stage, pct?, bytes?, eta_s? }` (초당 최대 10회) |
 | `edl://changed` | `{ rev }` |
-| `preview://ready` | `{ source_key, media_token, path: native \| proxy, window?, media_origin_ms }`. `media_origin_ms`는 미디어 0초에 해당하는 원본 시각이며, UI는 이 값으로만 원본 시각을 계산한다 |
+| `preview://ready` | `{ source_key, media_token, path: native \| proxy \| stream, window?, media_origin_ms }`. `media_origin_ms`는 미디어 0초에 해당하는 원본 시각이며, UI는 이 값으로만 원본 시각을 계산한다 |
 | `ai://state` | `{ request_id, state, dropped_count?, outcome_uncertain? }` |
 | `doctor://changed` | 도구 상태 변경 |
 | `shortcut://failed` | 등록 실패 사유 |
@@ -610,7 +610,8 @@ interface AiResult {
 - 예상 크기는 조회 결과에서 실제로 고를 형식의 `filesize`(없으면 `filesize_approx`) 합이다. 알 수 없으면 길이로만 등급을 정하고, 받은 바이트가 S 상한을 넘으면 중단하고 L로 바꾼다.
 - **쿠키를 쓰는 소스는 길이와 관계없이 전체를 받는다.** `yt-dlp`가 구간 다운로드를 FFmpeg에 맡길 때 쿠키 값을 명령 인자로 넘기기 때문이다(문서 03 §6). 시작 전에 예상 크기를 보여 주고 확인받으며, 받은 파일은 7일 캐시에 남기지 않는다.
 - 구간 프록시는 `(platform, media_id, 형식 키, 창 범위)`로 캐시하고(형식 키의 정의는 문서 03 §7), 겹치는 창은 다시 받지 않는다. 실제 시작 시각은 요청한 값이 아니라 파일에서 읽어 `media_origin_ms`로 전달한다. `-copyts`로 받은 구간은 파일의 시작 시각이 0이 아니어서 WebView2가 탐색 위치를 잘못 계산하므로, 재생용 파일은 0초에서 시작하도록 다시 담는다(문서 04 §6.13).
-- **이어 재생**: L 등급을 재생하는 동안 창 끝까지 20초(배속을 곱한 값) 안으로 들어오면 창이 다음 60초 창을 미리 `prepare_preview`로 준비하고, 끝에 닿으면 이어서 재생한다. 구간 반복이 창을 넘으면 되돌아갈 창을 같은 방식으로 준비한다. 준비 요청은 한 번에 하나만 두고, 다른 위치로 옮기면 취소한다. 실패한 창은 미리 준비하기를 반복하지 않고, 재생이 끝에 닿았을 때 한 번 더 요청해 오류를 보여 준다. 멈춘 영상은 다음 창을 받지 않으며, 창을 닫으면(숨기면) 재생을 멈춘다.
+- **바로 재생**(`path: stream`): L 등급이고 YouTube이며 로그인이 필요 없으면, 조회 결과에 있는 H.264/AAC 단일 MP4(형식 18, 360p)의 주소를 Rust가 직접 읽어 전체 길이를 바로 재생한다. WebView는 지금처럼 `a2cmedia` 토큰만 알고, Rust가 `<video>`가 달라는 범위만 512 KiB씩 받는다. 파일 앞의 색인(`moov`, 최대 32 MiB)은 열 때 한 번에 받아 메모리에 두며, 창마다 최근 2개만 남긴다. 주소가 없거나 5초 안에 답이 없거나 재생 중 오류가 나면 아래의 구간 프록시로 돌아가고, 그 영상은 다시 불러올 때까지 바로 재생을 시도하지 않는다. 파형을 그릴 파일이 없으므로 재생 위치가 0.6초 동안 멈춰 있으면 그 위치의 구간 프록시를 뒤에서 받아 파형만 쓴다.
+- **이어 재생**: 구간 프록시로 L 등급을 재생하는 동안 창 끝까지 20초(배속을 곱한 값) 안으로 들어오면 창이 다음 60초 창을 미리 `prepare_preview`로 준비하고, 끝에 닿으면 이어서 재생한다. 구간 반복이 창을 넘으면 되돌아갈 창을 같은 방식으로 준비한다. 준비 요청은 한 번에 하나만 두고, 다른 위치로 옮기면 취소한다. 실패한 창은 미리 준비하기를 반복하지 않고, 재생이 끝에 닿았을 때 한 번 더 요청해 오류를 보여 준다. 멈춘 영상은 다음 창을 받지 않으며, 창을 닫으면(숨기면) 재생을 멈춘다.
 - L 등급의 "원본 전체 타임라인 열기"는 전체 파일 재생이 아니라 **전체 길이 타임라인 + 위치별 프록시 재생**이다. 공식 임베드 플레이어 사용 여부는 Slice 0 실측 후 결정한다(문서 04 OQ-3).
 
 ### 5.2 코덱 프로브와 프록시
@@ -630,6 +631,7 @@ interface AiResult {
 - Rust가 비동기 커스텀 URI 스킴(예: `a2cmedia`)을 등록해 캐시 파일을 제공한다. Windows에서는 `http://a2cmedia.localhost/…`, macOS에서는 `a2cmedia://localhost/…` 형태다.
 - URL에는 파일 경로 대신 세션 범위의 **128비트 이상 암호학적 난수(CSPRNG) 불투명 토큰**만 담고, 토큰 조회는 상수 시간 비교를 쓴다. 토큰은 창 세션이 끝나면 무효화한다.
 - 스킴 핸들러는 `GET`·`HEAD` 읽기 전용만 허용하고, 1차 방어로 세션별 128비트 CSPRNG 불투명 토큰(상수 시간 비교)과 기대 `Host`(`a2cmedia.localhost` / `localhost`) 일치를 필수로 검증한다. `<video>`·`<img>`의 기본 `no-cors` GET 요청은 `Origin` 헤더를 생략할 수 있으므로 `Origin`은 **헤더가 존재할 때 앱 WebView 출처와 반드시 일치**하도록 검사하고 외부 출처는 거부한다(CORS 와일드카드 `*` 금지, `crossorigin` 사용 시 앱 출처만 제한 응답). HTTP `Range` 요청(206 응답)의 경계를 엄격 검증(범위 이탈 시 416)하고, 단일 206 응답 크기를 상한(초기값 4 MiB, macOS WKWebView 실재생 동작은 Slice 0 스파이크 ④에서 실측)으로 잘라 대용량 영상이 Rust 메모리에 통째 적재되는 것을 막는다. 허용 `Content-Type`(`video/mp4`, `video/webm`, `image/jpeg`, `image/png`, `image/webp`), `X-Content-Type-Options: nosniff`, 그리고 **`Cache-Control: no-store`**를 고정해 쿠키로 받은 세션 미디어·썸네일이 WebView HTTP 디스크 캐시에 잔존하지 않게 한다.
+- **바로 재생의 원격 수신**: 아래 SSRF 방어에 더해 `https`, 기본 포트, `*.googlevideo.com`만 허용하고 리다이렉트(최대 3회)마다 다시 검사한다. 쿠키와 계정 정보는 보내지 않고 로그인이 필요한 소스에는 쓰지 않는다. 답은 `206`과 요청한 것과 같은 `Content-Range`, 정확한 길이, 첫 부분의 `ftyp`를 확인한 뒤에만 전달한다. 서명된 주소는 로그·이벤트·디스크에 남기지 않는다.
 - **썸네일·스토리보드 원격 수신 SSRF 방어**: `yt-dlp -J`가 돌려준 이미지 URL은 비신뢰 메타데이터로 다룬다. Rust가 받을 때는 다음을 모두 강제한다.
   - `https`만 허용하고, **시스템·환경변수 프록시를 거치지 않는다**(프록시 경유 시 IP 차단이 우회됨; 프록시 환경에서 썸네일 수신이 실패해도 기본 자리표시자로 대체하며 내보내기는 막지 않는다).
   - **DNS 재바인딩 차단**: 커스텀 리졸버로 DNS를 해석한 뒤 차단 대역이 아닌 IP를 검증하고, HTTP 클라이언트가 **그 검증된 IP로만 직접 연결**하도록 고정한다(TLS SNI·`Host` 헤더는 원래 호스트 유지). 리다이렉트(최대 3회) hop마다 동일 검증을 반복한다.

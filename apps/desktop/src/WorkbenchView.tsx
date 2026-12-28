@@ -64,6 +64,7 @@ import {
   type PreviewWaveformEvent,
   useNextPreview,
   usePauseOnClose,
+  useStreamWaveform,
 } from './useNextPreview';
 
 type WorkbenchTab = 'board' | 'onboarding' | 'settings' | 'doctor' | 'about';
@@ -152,7 +153,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [activeHandle, setActiveHandle] = useState<'in' | 'out'>('in');
 
   const [previewToken, setPreviewToken] = useState<string | null>(null);
-  const [previewPath, setPreviewPath] = useState<'native' | 'proxy' | null>(null);
+  const [previewPath, setPreviewPath] = useState<PreviewReadyEvent['path'] | null>(null);
   const [previewWindow, setPreviewWindow] = useState<PreviewWindow | null>(null);
   const [mediaOriginMs, setMediaOriginMs] = useState(0);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -217,11 +218,19 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const playWhenLoadedRef = useRef(false);
   /** Unlike `paused`, still true when playback has just reached the end of the file. */
   const wasPlayingRef = useRef(false);
+  /** The long video that has to be downloaded in parts, because streaming it failed. */
+  const notStreamableRef = useRef<string | null>(null);
   const nextPreview = useNextPreview();
   usePauseOnClose(videoRef, playWhenLoadedRef);
   const nudgeCommitTimerRef = useRef<number | null>(null);
 
   const selectedSource = selectedSourceKey ? (probedMap[selectedSourceKey] ?? null) : null;
+  useStreamWaveform(
+    selectedSource,
+    previewPath === 'stream' && !playing,
+    currentMs,
+    activeWaveformJobIdRef,
+  );
   useEffect(() => {
     selectedSourceRef.current = selectedSource;
   }, [selectedSource]);
@@ -327,6 +336,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       requestedWindowRef.current = null;
       setPreviewToken(ready.media_token);
       setPreviewPath(ready.path);
+      if (ready.window && ready.path !== 'stream') notStreamableRef.current = ready.source_key;
       setPreviewWindow(ready.window ?? null);
       setMediaOriginMs(ready.media_origin_ms);
       setWaveform(nextWaveform);
@@ -347,6 +357,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           sourceKey: info.source_key,
           windowRange,
           forceProxy,
+          stream: notStreamableRef.current !== info.source_key,
         });
         if (previewPendingRef.current) {
           activePreviewJobIdRef.current = jobId;
@@ -489,6 +500,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     async (info: SourceInfo, startAtMs = 0) => {
       setSelectedSourceKey(info.source_key);
       setPreviewToken(null);
+      notStreamableRef.current = null;
       setPreviewPath(null);
       setPreviewWindow(null);
       setMediaOriginMs(0);
@@ -1633,6 +1645,18 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                         }
                       }}
                       onError={() => {
+                        if (selectedSource && previewPath === 'stream') {
+                          notStreamableRef.current = selectedSource.source_key;
+                          pendingSeekMsRef.current ??= currentMs;
+                          playWhenLoadedRef.current ||= wasPlayingRef.current;
+                          const target = pendingSeekMsRef.current;
+                          void requestPreview(
+                            selectedSource,
+                            previewWindowForTarget(target, selectedSource.duration_ms),
+                            false,
+                          );
+                          return;
+                        }
                         if (selectedSource && previewToken && previewPath !== 'proxy') {
                           pendingSeekMsRef.current ??= currentMs;
                           void requestPreview(
@@ -1671,7 +1695,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   heatmap={selectedSource.heatmap}
                   waveform={waveform}
                   chapters={selectedSource.chapters}
-                  previewWindow={previewWindow}
+                  previewWindow={previewPath === 'stream' ? null : previewWindow}
                   storyboards={storyboards}
                   t={t}
                   onActiveHandleChange={setActiveHandle}

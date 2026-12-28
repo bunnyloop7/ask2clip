@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::dto::{AppError, ErrorCode, PreviewTier};
+use crate::remote_media::RemoteMedia;
 use crate::storage::encode_hex;
 
 pub const MAX_THUMB_BYTES: usize = 5 * 1024 * 1024;
@@ -196,9 +198,15 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+pub enum MediaFile {
+    Local(PathBuf),
+    Remote(Arc<RemoteMedia>),
+}
+
+#[derive(Debug, Clone)]
 pub struct MediaEntry {
-    pub path: PathBuf,
+    pub file: MediaFile,
     pub mime: &'static str,
     pub session_id: String,
 }
@@ -229,6 +237,10 @@ impl MediaTokenStore {
             }
         }
         found
+    }
+
+    pub fn remove(&mut self, token: &str) {
+        self.entries.remove(token);
     }
 
     pub fn revoke_session(&mut self, session_id: &str) {
@@ -444,7 +456,7 @@ mod tests {
                 .insert(
                     "short".into(),
                     MediaEntry {
-                        path: PathBuf::from("a.mp4"),
+                        file: MediaFile::Local(PathBuf::from("a.mp4")),
                         mime: "video/mp4",
                         session_id: "s1".into(),
                     }
@@ -456,7 +468,7 @@ mod tests {
             .insert(
                 token.clone(),
                 MediaEntry {
-                    path: PathBuf::from("a.mp4"),
+                    file: MediaFile::Local(PathBuf::from("a.mp4")),
                     mime: "video/mp4",
                     session_id: "s1".into(),
                 },

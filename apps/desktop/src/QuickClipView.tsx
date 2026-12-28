@@ -71,6 +71,7 @@ import {
   type PreviewWaveformEvent,
   useNextPreview,
   usePauseOnClose,
+  useStreamWaveform,
 } from './useNextPreview';
 
 interface DetectResult {
@@ -134,7 +135,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [currentMs, setCurrentMs] = useState(0);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [previewToken, setPreviewToken] = useState<string | null>(null);
-  const [previewPath, setPreviewPath] = useState<'native' | 'proxy' | null>(null);
+  const [previewPath, setPreviewPath] = useState<PreviewReadyEvent['path'] | null>(null);
   const [previewWindow, setPreviewWindow] = useState<PreviewWindow | null>(null);
   const [mediaOriginMs, setMediaOriginMs] = useState(0);
   const [previewLoading, setPreviewLoading] = useState(false);
@@ -175,8 +176,16 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const playWhenLoadedRef = useRef(false);
   /** Unlike `paused`, still true when playback has just reached the end of the file. */
   const wasPlayingRef = useRef(false);
+  /** The long video that has to be downloaded in parts, because streaming it failed. */
+  const notStreamableRef = useRef<string | null>(null);
   const nextPreview = useNextPreview();
   usePauseOnClose(videoRef, playWhenLoadedRef);
+  useStreamWaveform(
+    source,
+    previewPath === 'stream' && !playing,
+    currentMs,
+    activeWaveformJobIdRef,
+  );
   const pendingTranscriptJobIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -235,6 +244,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       requestedWindowRef.current = null;
       setPreviewToken(ready.media_token);
       setPreviewPath(ready.path);
+      if (ready.window && ready.path !== 'stream') notStreamableRef.current = ready.source_key;
       setPreviewWindow(ready.window ?? null);
       setMediaOriginMs(ready.media_origin_ms);
       setWaveform(nextWaveform);
@@ -255,6 +265,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           sourceKey: info.source_key,
           windowRange,
           forceProxy,
+          stream: notStreamableRef.current !== info.source_key,
         });
         if (previewPendingRef.current) {
           activePreviewJobIdRef.current = jobId;
@@ -408,6 +419,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       setNotice(null);
       setPendingSwitchUrl(null);
       setPreviewToken(null);
+      notStreamableRef.current = null;
       setPreviewPath(null);
       setPreviewWindow(null);
       setMediaOriginMs(0);
@@ -1196,6 +1208,18 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 }
               }}
               onError={() => {
+                if (source && previewPath === 'stream') {
+                  notStreamableRef.current = source.source_key;
+                  pendingSeekMsRef.current ??= currentMs;
+                  playWhenLoadedRef.current ||= wasPlayingRef.current;
+                  const target = pendingSeekMsRef.current;
+                  void requestPreview(
+                    source,
+                    previewWindowForTarget(target, source.duration_ms),
+                    false,
+                  );
+                  return;
+                }
                 if (source && previewToken && previewPath !== 'proxy') {
                   pendingSeekMsRef.current ??= currentMs;
                   void requestPreview(
@@ -1232,7 +1256,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             heatmap={source.heatmap}
             waveform={waveform}
             chapters={source.chapters}
-            previewWindow={previewWindow}
+            previewWindow={previewPath === 'stream' ? null : previewWindow}
             storyboards={storyboards}
             markers={timelineMarkers}
             t={t}

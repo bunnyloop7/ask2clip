@@ -20,6 +20,7 @@ pub mod nle;
 pub mod preview;
 pub mod process;
 pub mod qc;
+pub mod remote_media;
 pub mod schema;
 pub mod sound_and_gif;
 pub mod source;

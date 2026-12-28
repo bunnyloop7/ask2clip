@@ -1,4 +1,10 @@
-import { isTargetInPreviewWindow, type JobSummary, type PreviewWindow } from '@ask2clip/core';
+import {
+  isTargetInPreviewWindow,
+  type JobSummary,
+  type PreviewWindow,
+  previewWindowForTarget,
+  type SourceInfo,
+} from '@ask2clip/core';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef } from 'react';
@@ -7,7 +13,8 @@ export interface PreviewReadyEvent {
   job_id?: string;
   source_key: string;
   media_token: string;
-  path: 'native' | 'proxy';
+  /** `stream`: all of a long video, fetched as it plays. */
+  path: 'native' | 'proxy' | 'stream';
   window?: PreviewWindow | null;
   media_origin_ms: number;
 }
@@ -120,6 +127,54 @@ export function useNextPreview() {
   }, [drop]);
 
   return useMemo(() => ({ drop, prepare, take }), [drop, prepare, take]);
+}
+
+const WAVEFORM_DELAY_MS = 600;
+
+/** A streamed video has no file to draw the sound from, so where the player rests, a part is
+ * downloaded in the background. `waveformJobIdRef` then names the job whose waveform is shown. */
+export function useStreamWaveform(
+  source: SourceInfo | null | undefined,
+  isResting: boolean,
+  currentMs: number,
+  waveformJobIdRef: { current: string | null },
+) {
+  const askedRef = useRef<{ key: string; window: PreviewWindow; jobId: string | null } | null>(
+    null,
+  );
+
+  useEffect(() => {
+    if (!source || !isResting) return;
+    const { source_key: key, duration_ms: durationMs } = source;
+    const before = askedRef.current;
+    if (
+      before?.key === key &&
+      before.jobId === waveformJobIdRef.current &&
+      isTargetInPreviewWindow(currentMs, before.window, durationMs)
+    ) {
+      return;
+    }
+    const window = previewWindowForTarget(currentMs, durationMs);
+    if (!window) return;
+    const timer = setTimeout(() => {
+      if (before?.jobId) void invoke('job_cancel', { jobId: before.jobId });
+      const asked = { key, window, jobId: null as string | null };
+      askedRef.current = asked;
+      waveformJobIdRef.current = null;
+      invoke<string>('prepare_preview', { sourceKey: key, windowRange: window, forceProxy: false })
+        .then((jobId) => {
+          if (askedRef.current === asked && waveformJobIdRef.current === null) {
+            asked.jobId = jobId;
+            waveformJobIdRef.current = jobId;
+          } else {
+            void invoke('job_cancel', { jobId });
+          }
+        })
+        // Without a waveform everything else still works.
+        .catch(() => {});
+    }, WAVEFORM_DELAY_MS);
+    return () => clearTimeout(timer);
+  }, [source, isResting, currentMs, waveformJobIdRef]);
 }
 
 /** A closed window is only hidden, and would play on where nobody can stop it. */

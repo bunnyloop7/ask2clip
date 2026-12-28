@@ -26,6 +26,7 @@ use ask2clip_core::media_pipeline::{
 };
 use ask2clip_core::net::fetch_pinned_image_blocking;
 use ask2clip_core::nle::{generate_board_fcpxml, generate_board_srt, generate_range_srt};
+use ask2clip_core::preview::MediaFile;
 use ask2clip_core::process::{CancelToken, Running};
 use ask2clip_core::source::{
     NormalizedUrl, ProbedSource, SourceUrl, UrlInputOrigin, normalize_url, parse_probe_json,
@@ -534,7 +535,7 @@ fn probe_source_blocking(
             };
             let file_path = thumbs_dir.join(format!("{}.{ext}", sha256_hex(thumb_url.as_bytes())));
             if fs::write(&file_path, &img.bytes).is_ok()
-                && let Ok(token) = state.register_media_file(file_path, img.mime)
+                && let Ok(token) = state.register_media_file(MediaFile::Local(file_path), img.mime)
             {
                 probed.info.thumb_token = Some(token);
             }
@@ -709,6 +710,7 @@ pub fn prepare_preview(
     source_key: String,
     window_range: Option<TimeRangeArg>,
     force_proxy: Option<bool>,
+    stream: Option<bool>,
 ) -> Result<String, AppError> {
     check_window_allowed(window.label(), WindowScope::Common)?;
     state.require_onboarding()?;
@@ -737,7 +739,7 @@ pub fn prepare_preview(
                 output_dir: paths.proxies_cache_dir(),
                 output_name: "preview.mp4".into(),
                 estimated_bytes: None,
-                payload: serde_json::json!({ "window": req_window, "force_proxy": force_proxy.unwrap_or(false) }).to_string(),
+                payload: serde_json::json!({ "window": req_window, "force_proxy": force_proxy.unwrap_or(false), "stream": stream }).to_string(),
             }],
         },
         available_space_override: None,
@@ -754,6 +756,8 @@ pub fn prepare_preview(
             source,
             window: req_window,
             force_proxy: force_proxy.unwrap_or(false),
+            stream_on: (stream == Some(true))
+                .then(|| tauri::async_runtime::handle().inner().clone()),
             codec_support,
             tools,
             paths,
@@ -764,7 +768,10 @@ pub fn prepare_preview(
                 let prepared = run_prepare_preview(ctx, &cache, &params)?;
                 if let Some(app_state) = app.try_state::<AppState>() {
                     let token = app_state
-                        .register_media_file(prepared.file_path.clone(), prepared.mime)?;
+                        .register_media_file(prepared.file.clone(), prepared.mime)?;
+                    if matches!(prepared.file, MediaFile::Remote(_)) {
+                        app_state.keep_newest_streams(&target_window, &token);
+                    }
                     let payload = serde_json::json!({
                         "job_id": job_id_bg,
                         "source_key": params.source.source_key,
@@ -774,7 +781,9 @@ pub fn prepare_preview(
                         "media_origin_ms": prepared.media_origin_ms,
                     });
                     let _ = app.emit_to(&target_window, "preview://ready", payload);
-                    prepared_for_wf = Some((prepared.file_path.clone(), prepared.media_origin_ms));
+                    if let MediaFile::Local(path) = &prepared.file {
+                        prepared_for_wf = Some((path.clone(), prepared.media_origin_ms));
+                    }
                 }
                 Ok(ItemOutcome {
                     output_name: None,
@@ -1360,7 +1369,8 @@ pub async fn fetch_storyboard(
                 };
                 let file_path = dir.join(format!("sb_{}.{ext}", sha256_hex(sheet.url.as_bytes())));
                 if fs::write(&file_path, &img.bytes).is_ok()
-                    && let Ok(token) = state.register_media_file(file_path, img.mime)
+                    && let Ok(token) =
+                        state.register_media_file(MediaFile::Local(file_path), img.mime)
                 {
                     sprites.push(StoryboardSprite {
                         media_token: token,

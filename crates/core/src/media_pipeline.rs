@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use tokio::runtime::Handle;
 
 use crate::dto::{
     AppError, Crop, Cut, DurationPrecision, ErrorCode, ExportFormat, JobState, Platform,
@@ -24,9 +25,12 @@ use crate::engine::ytdlp::{Fetch, Pick, YtDlp};
 use crate::jobs::engine::DEFAULT_STALL_TIMEOUT;
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind};
 use crate::loudness;
-use crate::preview::{CodecSupport, PreviewPath, decide_preview_path, preview_mime_for_ext};
+use crate::preview::{
+    CodecSupport, MediaFile, PreviewPath, decide_preview_path, preview_mime_for_ext,
+};
 use crate::process::{CancelToken, Finished, Running, STALL_SAMPLE, StallMonitor};
 use crate::qc::{ExtendedQcInput, evaluate_stream_start, run_extended_qc};
+use crate::remote_media::{RemoteMedia, single_file_address};
 use crate::sound_and_gif;
 use crate::source::SourceUrl;
 use crate::storage::cache::{CacheKey, CacheKind, CacheLease, CacheLookup, CacheStore};
@@ -238,6 +242,8 @@ pub struct QuickExportParams {
 pub enum PreviewReadyPath {
     Native,
     Proxy,
+    /// All of a long video, fetched as it plays.
+    Stream,
 }
 
 #[derive(Debug, Clone)]
@@ -245,6 +251,8 @@ pub struct PreviewParams {
     pub source: SourceDescriptor,
     pub window: Option<(u64, u64)>,
     pub force_proxy: bool,
+    /// Set if a long video may be shown without a download. Fetches its parts.
+    pub stream_on: Option<Handle>,
     pub codec_support: CodecSupport,
     pub tools: ToolRuntime,
     pub paths: StoragePaths,
@@ -252,7 +260,7 @@ pub struct PreviewParams {
 
 #[derive(Debug, Clone)]
 pub struct PreparedPreview {
-    pub file_path: PathBuf,
+    pub file: MediaFile,
     pub mime: &'static str,
     pub ready_path: PreviewReadyPath,
     pub media_origin_ms: u64,
@@ -957,6 +965,9 @@ pub fn run_prepare_preview(
             prepare_playable_file(ctx, cache, &source_path, &ext, params, None, 0, &private)
         }
         PreviewTier::L => {
+            if let Some(whole) = open_stream(ctx, params)? {
+                return Ok(whole);
+            }
             let window = clamp_l_preview_window(params.window, params.source.duration_ms)
                 .ok_or_else(|| AppError {
                     code: ErrorCode::RangeInvalid,
@@ -1058,6 +1069,44 @@ pub fn run_prepare_preview(
     }
 }
 
+/// `None` if the video cannot be played this way. Then a part of it is downloaded as usual.
+fn open_stream(
+    ctx: &ItemContext<'_>,
+    params: &PreviewParams,
+) -> Result<Option<PreparedPreview>, AppError> {
+    let source = &params.source;
+    let codecs = &params.codec_support;
+    let Some(runtime) = &params.stream_on else {
+        return Ok(None);
+    };
+    if source.platform != Platform::Youtube
+        || source.login_required
+        || params.force_proxy
+        || !(codecs.mp4_h264 && codecs.mp4_aac)
+    {
+        return Ok(None);
+    }
+    let saved = source.saved_lookup.load(ctx.cancel_token())?;
+    let Some(address) = saved.as_deref().and_then(single_file_address) else {
+        return Ok(None);
+    };
+    let media = match RemoteMedia::open(runtime, address) {
+        Ok(media) => media,
+        Err(error) => {
+            tracing::warn!(detail = %error.detail_redacted, "could not play without a download");
+            return Ok(None);
+        }
+    };
+    ctx.check_cancelled()?;
+    Ok(Some(PreparedPreview {
+        file: MediaFile::Remote(Arc::new(media)),
+        mime: "video/mp4",
+        ready_path: PreviewReadyPath::Stream,
+        media_origin_ms: 0,
+        window: Some((0, source.duration_ms)),
+    }))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_playable_file(
     ctx: &mut ItemContext<'_>,
@@ -1095,7 +1144,7 @@ fn prepare_playable_file(
                 detail_redacted: "unsupported native preview container".into(),
             })?;
             Ok(PreparedPreview {
-                file_path: input_path.to_path_buf(),
+                file: MediaFile::Local(input_path.to_path_buf()),
                 mime,
                 ready_path: PreviewReadyPath::Native,
                 media_origin_ms,
@@ -1115,7 +1164,7 @@ fn prepare_playable_file(
             };
             if let CacheLookup::Hit(hit) = cache.lookup(CacheKind::Proxies, &key, now_utc_secs()) {
                 return Ok(PreparedPreview {
-                    file_path: hit.lease.path().to_path_buf(),
+                    file: MediaFile::Local(hit.lease.path().to_path_buf()),
                     mime,
                     ready_path: PreviewReadyPath::Native,
                     media_origin_ms,
@@ -1145,7 +1194,7 @@ fn prepare_playable_file(
                 _ => staged,
             };
             Ok(PreparedPreview {
-                file_path: final_path,
+                file: MediaFile::Local(final_path),
                 mime,
                 ready_path: PreviewReadyPath::Native,
                 media_origin_ms,
@@ -1174,7 +1223,7 @@ fn prepare_playable_file(
             };
             if let CacheLookup::Hit(hit) = proxy_lookup {
                 return Ok(PreparedPreview {
-                    file_path: hit.lease.path().to_path_buf(),
+                    file: MediaFile::Local(hit.lease.path().to_path_buf()),
                     mime: "video/mp4",
                     ready_path: PreviewReadyPath::Proxy,
                     media_origin_ms,
@@ -1218,7 +1267,7 @@ fn prepare_playable_file(
                 _ => staged,
             };
             Ok(PreparedPreview {
-                file_path: final_path,
+                file: MediaFile::Local(final_path),
                 mime: "video/mp4",
                 ready_path: PreviewReadyPath::Proxy,
                 media_origin_ms,
@@ -2640,6 +2689,7 @@ pub(crate) mod tests {
             },
             window: Some(window),
             force_proxy: true,
+            stream_on: None,
             codec_support: CodecSupport::default(),
             tools: ToolRuntime {
                 yt_dlp: PathBuf::from("yt-dlp-unused"),
@@ -2699,15 +2749,13 @@ pub(crate) mod tests {
         let prepared = result_holder.lock().unwrap().take().unwrap();
         assert_eq!(prepared.ready_path, PreviewReadyPath::Proxy);
         assert_eq!(prepared.mime, "video/mp4");
-        assert_ne!(prepared.file_path, cached_raw_path);
+        let MediaFile::Local(prepared_path) = &prepared.file else {
+            panic!("a forced proxy is a local file");
+        };
+        assert_ne!(*prepared_path, cached_raw_path);
 
-        let info = probe_media_info(
-            &ffprobe,
-            &prepared.file_path,
-            &root,
-            &CancelToken::default(),
-        )
-        .unwrap();
+        let info =
+            probe_media_info(&ffprobe, prepared_path, &root, &CancelToken::default()).unwrap();
         assert_eq!(info.video[0].codec, "h264");
 
         let _ = fs::remove_dir_all(&root);
