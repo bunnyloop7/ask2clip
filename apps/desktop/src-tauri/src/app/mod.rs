@@ -30,15 +30,19 @@ use ask2clip_core::doctor::{Doctor, ScanReport, SearchEnv};
 use ask2clip_core::dto::{
     AiMode, AiPreview, AiRequestKind, AiResult, AiSettings, AppError, AppStatus, Bootstrap,
     CacheLimits, CookieFiles, Cue, DetectSettings, ErrorCode, FeatureId, FeatureState, JobKind,
-    JobState, JobSummary, JsRuntime, LinkId, Locale, Os, Platform, QuickPrefs, Settings, ToolId,
-    ToolManager, ToolReport, ToolState, ToolStatus,
+    JobState, JobSummary, JsRuntime, LinkId, Locale, Os, Platform, QuickPrefs, Settings,
+    SourceInfo, ToolId, ToolManager, ToolReport, ToolState, ToolStatus,
 };
 use ask2clip_core::edl::ClipEdl;
 use ask2clip_core::jobs::{JobEngine, JobEvent, is_terminal};
-use ask2clip_core::media_pipeline::{QuickExportParams, SourceDescriptor, ToolRuntime};
+use ask2clip_core::media_pipeline::{
+    QuickExportParams, RenewLookup, SavedLookup, SourceDescriptor, ToolRuntime,
+};
 use ask2clip_core::preview::{CodecSupport, MediaEntry, MediaTokenStore, generate_media_token};
 use ask2clip_core::process::CancelToken;
-use ask2clip_core::source::{ProbedSource, SourceRegistry};
+use ask2clip_core::source::{
+    NormalizedUrl, ProbedSource, RenewalTurn, SourceRegistry, SourceRenewals,
+};
 use ask2clip_core::storage::cache::{CacheKind, CacheStore, CacheUsage};
 use ask2clip_core::storage::log::{LogRing, RedactionConfig};
 use ask2clip_core::storage::safe_fs::compute_fingerprint;
@@ -127,6 +131,7 @@ struct AppInner {
 
 pub struct AppState {
     inner: Mutex<AppInner>,
+    source_renewals: SourceRenewals,
     job_engine: JobEngine,
     cache: CacheStore,
     vault: OsKeychainVault,
@@ -174,6 +179,7 @@ impl AppState {
                 logs,
                 ai,
             }),
+            source_renewals: SourceRenewals::default(),
             job_engine,
             cache,
             vault: OsKeychainVault,
@@ -402,8 +408,33 @@ impl AppState {
         self.lock().sources.get_fresh(source_key).cloned()
     }
 
-    pub fn source_descriptor(&self, source_key: &str) -> Option<SourceDescriptor> {
-        let probed = self.get_fresh_probed_source(source_key)?;
+    /// Whatever its age. Its media addresses may have expired.
+    pub fn get_probed_source(&self, source_key: &str) -> Option<ProbedSource> {
+        self.lock().sources.get(source_key).cloned()
+    }
+
+    pub fn recent_lookup(&self, url: &NormalizedUrl) -> Option<SourceInfo> {
+        self.lock().sources.recent_lookup(url)
+    }
+
+    pub fn wait_renewal_turn(
+        &self,
+        source_key: &str,
+        cancel: &CancelToken,
+    ) -> Result<RenewalTurn<'_>, AppError> {
+        self.source_renewals.wait_turn(source_key, cancel)
+    }
+
+    pub fn source_descriptor(
+        &self,
+        source_key: &str,
+        renew: RenewLookup,
+    ) -> Option<SourceDescriptor> {
+        let (probed, is_recent) = {
+            let inner = self.lock();
+            let probed = inner.sources.get(source_key)?.clone();
+            (probed, inner.sources.get_fresh(source_key).is_some())
+        };
         Some(SourceDescriptor {
             source_key: probed.info.source_key,
             platform: probed.info.platform,
@@ -415,7 +446,11 @@ impl AppState {
             preview_tier: probed.info.preview_tier,
             login_required: probed.info.login_required,
             has_hdr: Some(probed.info.has_hdr),
-            raw_lookup_json: Some(probed.raw_json),
+            saved_lookup: if is_recent {
+                SavedLookup::Recent(probed.raw_json)
+            } else {
+                SavedLookup::Expired(renew)
+            },
         })
     }
 
@@ -580,7 +615,7 @@ impl AppState {
                 _ => None,
             })
             .filter_map(|key| {
-                inner.sources.get_fresh(&key).map(|probed| {
+                inner.sources.get(&key).map(|probed| {
                     (
                         key.clone(),
                         ResolvedSourceInput {
@@ -607,7 +642,7 @@ impl AppState {
                 let props = result.proposals?;
                 let mut verified = Vec::new();
                 for p in props {
-                    if let Some(probed) = inner.sources.get_fresh(&p.source_key) {
+                    if let Some(probed) = inner.sources.get(&p.source_key) {
                         verified.push(VerifiedProposalInput {
                             proposal_id: p.proposal_id,
                             source: ResolvedSourceInput {
@@ -704,7 +739,7 @@ impl AppState {
             }
             if let Some(preferred_lang) = inner
                 .sources
-                .get_fresh(source_key)
+                .get(source_key)
                 .and_then(|p| p.info.subtitles.first())
                 .map(|sub| sub.lang.as_str())
                 && let Some(preferred_cues) = inner
@@ -1011,7 +1046,7 @@ impl AppState {
                 }
                 let mut candidates = Vec::new();
                 for (i, key) in source_keys.iter().enumerate() {
-                    let probed = inner.sources.get_fresh(key).ok_or_else(|| AppError {
+                    let probed = inner.sources.get(key).ok_or_else(|| AppError {
                         code: ErrorCode::SourceNotProbed,
                         retryable: true,
                         detail_redacted: "source must be probed before AI analysis".into(),

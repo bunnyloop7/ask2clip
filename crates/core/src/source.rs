@@ -1,6 +1,7 @@
 //! Video addresses.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -11,6 +12,7 @@ use crate::dto::{
     OriginalContainer, Platform, SourceInfo, SubtitleKind, SubtitleTrack,
 };
 use crate::preview::classify_preview_tier;
+use crate::process::CancelToken;
 
 pub const MAX_HEATMAP_POINTS: usize = 200;
 pub const MAX_CLIPBOARD_BYTES: usize = 8 * 1024;
@@ -552,7 +554,9 @@ fn strip_rolling_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     None
 }
 
+/// How long the media addresses of a lookup are used. What it says about the video stays valid.
 pub const SOURCE_REGISTRY_TTL: Duration = Duration::from_secs(10 * 60);
+const RENEWAL_WAIT_STEP: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone)]
 pub struct ProbedSource {
@@ -927,7 +931,7 @@ fn sanitize_metadata_text(raw: &str, max_chars: usize) -> String {
 #[derive(Debug, Clone)]
 struct RegistryEntry {
     probed: ProbedSource,
-    inserted_at: Instant,
+    expires_at: Instant,
 }
 
 #[derive(Debug, Default)]
@@ -945,7 +949,7 @@ impl SourceRegistry {
             key,
             RegistryEntry {
                 probed,
-                inserted_at: Instant::now(),
+                expires_at: Instant::now() + SOURCE_REGISTRY_TTL,
             },
         );
     }
@@ -967,13 +971,89 @@ impl SourceRegistry {
 
     pub fn get_fresh(&self, source_key: &str) -> Option<&ProbedSource> {
         let entry = self.entries.get(source_key)?;
-        (entry.inserted_at.elapsed() <= SOURCE_REGISTRY_TTL).then_some(&entry.probed)
+        (Instant::now() < entry.expires_at).then_some(&entry.probed)
+    }
+
+    /// Whatever its age, for everything but media addresses.
+    pub fn get(&self, source_key: &str) -> Option<&ProbedSource> {
+        self.entries.get(source_key).map(|entry| &entry.probed)
+    }
+
+    /// The recent lookup of the same video. The start time belongs to the address, not to the video.
+    pub fn recent_lookup(&self, url: &NormalizedUrl) -> Option<SourceInfo> {
+        let media_id = url.media_id.as_deref()?;
+        let known = self.entries.values().find(|entry| {
+            entry.probed.info.platform == url.platform && entry.probed.info.media_id == media_id
+        })?;
+        (Instant::now() < known.expires_at).then(|| SourceInfo {
+            start_hint_ms: url.start_hint_ms,
+            ..known.probed.info.clone()
+        })
     }
 
     pub fn known_url(&self, source_key: &str) -> Option<(Platform, &str)> {
         self.known_urls
             .get(source_key)
             .map(|(p, u)| (*p, u.as_str()))
+    }
+
+    #[cfg(test)]
+    fn expire(&mut self, source_key: &str) {
+        self.entries.get_mut(source_key).unwrap().expires_at = Instant::now();
+    }
+}
+
+/// Lets only one lookup of a video run at a time, so that the others can use its result.
+#[derive(Debug, Default)]
+pub struct SourceRenewals {
+    active: Mutex<HashSet<String>>,
+    changed: Condvar,
+}
+
+#[derive(Debug)]
+pub struct RenewalTurn<'a> {
+    renewals: &'a SourceRenewals,
+    source_key: String,
+}
+
+impl SourceRenewals {
+    pub fn wait_turn(
+        &self,
+        source_key: &str,
+        cancel: &CancelToken,
+    ) -> Result<RenewalTurn<'_>, AppError> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if cancel.is_cancelled() {
+                return Err(AppError {
+                    code: ErrorCode::JobCancelled,
+                    retryable: false,
+                    detail_redacted: "cancelled while waiting for a lookup".into(),
+                });
+            }
+            if active.insert(source_key.to_owned()) {
+                return Ok(RenewalTurn {
+                    renewals: self,
+                    source_key: source_key.to_owned(),
+                });
+            }
+            (active, _) = self
+                .changed
+                .wait_timeout(active, RENEWAL_WAIT_STEP)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
+impl Drop for RenewalTurn<'_> {
+    fn drop(&mut self) {
+        let mut active = self
+            .renewals
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.source_key);
+        self.renewals.changed.notify_all();
     }
 }
 
@@ -1010,6 +1090,25 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn a_video_is_looked_up_once_at_a_time() {
+        let renewals = SourceRenewals::default();
+        let cancel = CancelToken::default();
+        let first = renewals.wait_turn("youtube:a", &cancel).unwrap();
+        let other = renewals.wait_turn("youtube:b", &cancel).unwrap();
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| renewals.wait_turn("youtube:a", &cancel).is_ok());
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!waiting.is_finished());
+            drop(first);
+            assert!(waiting.join().unwrap());
+        });
+        cancel.cancel();
+        let refused = renewals.wait_turn("youtube:b", &cancel).unwrap_err();
+        assert_eq!(refused.code, ErrorCode::JobCancelled);
+        drop(other);
     }
 
     #[test]
@@ -1427,6 +1526,19 @@ mod tests {
                 "https://www.youtube.com/watch?v=EXAMPLE0001"
             ))
         );
+
+        let same = |address: &str| normalize_url(address, UrlInputOrigin::Manual).unwrap();
+        let again = same("https://youtu.be/EXAMPLE0001?t=42");
+        let reused = registry.recent_lookup(&again).unwrap();
+        assert_eq!(reused.start_hint_ms, Some(42_000));
+        assert_eq!(reused.title, "Sample Talk");
+        let other = same("https://youtu.be/EXAMPLE0002");
+        assert!(registry.recent_lookup(&other).is_none());
+
+        registry.expire("youtube:EXAMPLE0001");
+        assert!(registry.get_fresh("youtube:EXAMPLE0001").is_none());
+        assert!(registry.recent_lookup(&again).is_none());
+        assert!(registry.get("youtube:EXAMPLE0001").is_some());
 
         let live = serde_json::to_vec(&json!({ "is_live": true })).unwrap();
         assert_eq!(

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -155,6 +157,46 @@ fn written_bytes(folder: &Path) -> u64 {
         .sum()
 }
 
+pub type RenewLookup = Arc<dyn Fn(&CancelToken) -> Result<Vec<u8>, AppError> + Send + Sync>;
+
+/// The output of an earlier lookup, which spares a download its own.
+#[derive(Clone, Default)]
+pub enum SavedLookup {
+    #[default]
+    Missing,
+    Recent(Vec<u8>),
+    /// Renewed only when something has to be downloaded, not for what is in the cache.
+    Expired(RenewLookup),
+}
+
+impl fmt::Debug for SavedLookup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Missing => "Missing",
+            Self::Recent(_) => "Recent",
+            Self::Expired(_) => "Expired",
+        })
+    }
+}
+
+impl SavedLookup {
+    /// Without a result the download looks the video up itself.
+    fn load(&self, cancel: &CancelToken) -> Result<Option<Cow<'_, [u8]>>, AppError> {
+        match self {
+            Self::Missing => Ok(None),
+            Self::Recent(raw) => Ok(Some(Cow::Borrowed(raw))),
+            Self::Expired(renew) => match renew(cancel) {
+                Ok(raw) => Ok(Some(Cow::Owned(raw))),
+                Err(error) if cancel.is_cancelled() => Err(error),
+                Err(error) => {
+                    tracing::warn!(code = ?error.code, "could not renew the lookup");
+                    Ok(None)
+                }
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SourceDescriptor {
     pub source_key: String,
@@ -167,7 +209,7 @@ pub struct SourceDescriptor {
     pub preview_tier: PreviewTier,
     pub login_required: bool,
     pub has_hdr: Option<bool>,
-    pub raw_lookup_json: Option<Vec<u8>>,
+    pub saved_lookup: SavedLookup,
 }
 
 #[derive(Debug, Clone)]
@@ -878,6 +920,7 @@ pub fn run_prepare_preview(
                     }
                     CacheLookup::Changed(err) => return Err(err),
                     CacheLookup::Miss => {
+                        let saved = params.source.saved_lookup.load(ctx.cancel_token())?;
                         let (dl_path, fmt_id, ext) = download_source(
                             ctx,
                             &params.tools,
@@ -885,7 +928,7 @@ pub fn run_prepare_preview(
                             &source_url,
                             Pick::Copy(Quality::Original),
                             DownloadRange::Whole,
-                            params.source.raw_lookup_json.as_deref(),
+                            saved.as_deref(),
                             &mut false,
                         )?;
                         let _ = cache.put(
@@ -944,6 +987,7 @@ pub fn run_prepare_preview(
                 CacheLookup::Miss => {
                     ctx.set_stage(JobState::Fetching)?;
                     let _net = ctx.acquire_slot(SlotKind::Download)?;
+                    let saved = params.source.saved_lookup.load(ctx.cancel_token())?;
                     let (dl_path, fmt_id, ext, end_ms) = download_section(
                         ctx,
                         &params.tools,
@@ -951,7 +995,7 @@ pub fn run_prepare_preview(
                         &source_url,
                         Pick::Preview,
                         window,
-                        params.source.raw_lookup_json.as_deref(),
+                        saved.as_deref(),
                     )?;
                     drop(_net);
                     // What is not there must be neither shown nor cached as a part of the window.
@@ -1259,6 +1303,7 @@ pub fn acquire_source_for_cut(
                 CacheLookup::Hit(hit) => Ok((hit.lease.path().to_path_buf(), Some(hit.lease))),
                 CacheLookup::Changed(err) => Err(err),
                 CacheLookup::Miss => {
+                    let saved = source.saved_lookup.load(ctx.cancel_token())?;
                     let (dl_path, fmt_id, ext) = download_source(
                         ctx,
                         tools,
@@ -1266,7 +1311,7 @@ pub fn acquire_source_for_cut(
                         &source_url,
                         pick,
                         DownloadRange::Whole,
-                        source.raw_lookup_json.as_deref(),
+                        saved.as_deref(),
                         &mut false,
                     )?;
                     if source.preview_tier == PreviewTier::S {
@@ -1338,6 +1383,7 @@ pub fn acquire_source_for_cut(
                 return Ok((hit.lease.path().to_path_buf(), Some(hit.lease)));
             }
 
+            let saved = source.saved_lookup.load(ctx.cancel_token())?;
             let (dl_path, fmt_id, ext, _) = download_section(
                 ctx,
                 tools,
@@ -1345,7 +1391,7 @@ pub fn acquire_source_for_cut(
                 &source_url,
                 pick,
                 (sec_from, sec_to),
-                source.raw_lookup_json.as_deref(),
+                saved.as_deref(),
             )?;
             let is_small =
                 fs::metadata(&dl_path).is_ok_and(|file| file.len() <= CACHED_SECTION_MAX_BYTES);
@@ -1944,7 +1990,7 @@ pub(crate) mod tests {
             preview_tier: PreviewTier::L,
             login_required: false,
             has_hdr: Some(false),
-            raw_lookup_json: None,
+            saved_lookup: SavedLookup::Missing,
         }
     }
 
@@ -2551,7 +2597,7 @@ pub(crate) mod tests {
                 preview_tier: PreviewTier::L,
                 login_required: false,
                 has_hdr: Some(false),
-                raw_lookup_json: None,
+                saved_lookup: SavedLookup::Missing,
             },
             window: Some(window),
             force_proxy: true,
