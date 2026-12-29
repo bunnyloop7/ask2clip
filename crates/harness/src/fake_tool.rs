@@ -138,7 +138,8 @@ fn run_download(spec: &FakeDownload, folder: &Path, section: Option<(f64, f64)>)
     let record = |line: String| {
         let file = File::options().create(true).append(true).open(&spec.log);
         if let Ok(mut file) = file {
-            let _ = writeln!(file, "{line}");
+            // In one write: two of these processes can run at once.
+            let _ = file.write_all(format!("{line}\n").as_bytes());
         }
     };
     let rule = section.and_then(|(from, to)| {
