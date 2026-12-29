@@ -33,6 +33,7 @@ use crate::qc::{ExtendedQcInput, evaluate_stream_start, run_extended_qc};
 use crate::remote_media::{RemoteMedia, single_file_address};
 use crate::sound_and_gif;
 use crate::source::SourceUrl;
+use crate::still;
 use crate::storage::cache::{CacheKey, CacheKind, CacheLease, CacheLookup, CacheStore};
 use crate::storage::{StoragePaths, now_utc_secs};
 use crate::target_size;
@@ -227,9 +228,11 @@ pub struct SourceDescriptor {
 pub struct QuickExportParams {
     pub source: SourceDescriptor,
     pub range: Option<(u64, u64)>,
+    /// The time of a picture. Only for `Png`, which has no range.
+    pub at_ms: Option<u64>,
     pub cut: Cut,
     pub quality: Quality,
-    /// `cut`, `quality` and `target_size` only matter for `Video`.
+    /// `cut` and `target_size` only matter for `Video`, `quality` also for `Png`.
     pub format: ExportFormat,
     /// Only for precise cuts.
     pub target_size: Option<TargetSize>,
@@ -466,6 +469,23 @@ pub fn run_quick_export(
         });
     }
 
+    let is_picture = params.format == ExportFormat::Png;
+    if is_picture != params.at_ms.is_some()
+        || (is_picture && params.range.is_some())
+        || params
+            .at_ms
+            .is_some_and(|at| at > params.source.duration_ms)
+    {
+        return Err(AppError {
+            code: ErrorCode::RangeInvalid,
+            retryable: false,
+            detail_redacted: "a picture needs one time and nothing else does".into(),
+        });
+    }
+
+    if is_picture {
+        return still::run(ctx, cache, params);
+    }
     if params.format != ExportFormat::Video {
         return sound_and_gif::run(ctx, cache, params, params.format);
     }

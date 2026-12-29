@@ -432,7 +432,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `fetch_storyboard` | 공통 | `{ source_key }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색용(가용 시). 이미지 6장 안에서 영상 전체를 덮는 가장 큰 크기를 고른다 |
 | `prepare_preview` | 공통 | `{ source_key, window?, force_proxy?, stream? }` → `job_id` | 완료 시 `preview://ready`. `stream`이 `true`면 L 등급을 받지 않고 바로 재생할 수 있는지 먼저 본다(§5.1) |
 | `quick_draft_save` / `quick_draft_get` | quick | `{ source_key, draft }` / `{ source_key }` → `{ draft? }` | 5분 메모리 초안 보관·복원(디스크 미저장, 비밀값 금지) |
-| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size?, crop?, format? }` → `job_id` | 연타 중복 제출 방지. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2). `crop`(`{ aspect, position }`)도 구간이 있는 정밀 컷에만 쓴다 |
+| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size?, crop?, format?, at_ms? }` → `job_id` | 연타 중복 제출 방지. `at_ms`는 `format: png`에 반드시 있어야 하고 그때 `range`는 없어야 한다. 다른 형식에 있으면 `RANGE_INVALID`. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2). `crop`(`{ aspect, position }`)도 구간이 있는 정밀 컷에만 쓴다 |
 | `edl_get_board` | 공통 | → `{ rev, edl }` | 정본 손상 시 `EDL_CORRUPTED` |
 | `edl_recover_board` | workbench | `{ action: restore_backup \| start_fresh }` → `{ rev, edl }` | 손상본을 `.corrupt.<ts>`로 격리 보존 후 복구·초기화 |
 | `edl_apply_ops` | 공통 | `{ base_rev, ops[] }` → `{ rev, affected_clip_ids?, affected_source_ids? }` | 충돌 시 `EDL_REVISION_CONFLICT` |
@@ -467,7 +467,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `settings_get` / `settings_update` | workbench | → `Settings` / `{ patch }` → `Settings` | §8.2의 필드만. 경로·쿠키·단축키는 전용 명령으로만 바꾼다 |
 | `settings_reset` | workbench | → `Settings` | §8.2. 기존 파일은 격리 보존 |
 | `settings_pick_output_dir` / `settings_reset_output_dir` | workbench | → 마스킹한 표시 경로 | 폴더 선택은 Rust 대화상자. 쓰기 시험을 통과해야 저장 |
-| `quick_prefs_update` | quick | `{ cut, quality }` | 마지막 컷 방식·화질 기억 |
+| `quick_prefs_update` | quick | `{ cut, quality, copy_when_done }` | 마지막 컷 방식·화질, 완료 시 파일 복사 기억 |
 | `secrets_has_key` / `secrets_set_key` / `secrets_clear_key` | workbench | | 키 값은 반환하지 않음 |
 | `cookies_set_file` / `cookies_clear` | workbench | `{ platform }` · 파일 선택은 Rust 대화상자 | 플랫폼별 옵트인 범위 고정. 경로는 WebView에 마스킹해 표시 |
 | `shortcut_set` | workbench | `{ accelerator }` → 등록 결과 | 실제 OS 등록으로 판정 |
@@ -478,6 +478,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | --- | --- |
 | `job://state` | `JobSummary` (항목별 상태·`qc`는 `items[]`에 있다. 단일 Job은 항목이 1개) |
 | `job://progress` | `{ job_id, item_index, stage, pct?, bytes?, eta_s? }` (초당 최대 10회) |
+| `job://copied` | `{ job_id }`. `copy_when_done`이 켜져 있어 끝난 `quick_export` 파일을 클립보드에 복사했을 때 |
 | `edl://changed` | `{ rev }` |
 | `preview://ready` | `{ source_key, media_token, path: native \| proxy \| stream, window?, media_origin_ms }`. `media_origin_ms`는 미디어 0초에 해당하는 원본 시각이며, UI는 이 값으로만 원본 시각을 계산한다 |
 | `preview://waveform` | `{ job_id, source_key, start_ms, end_ms, peaks, silences }`. 로컬 미리보기 파일이 준비된 뒤 온다. `peaks`는 0~1000, `silences`는 250ms 이상 말이 멈춘 구간 `{ start_ms, end_ms }`(원본 시각, 정렬·비중첩, 최대 2,000개)이다. 85Hz 이상을 8kHz 모노로 한 번 디코드해 10ms RMS로 판정하고, 문턱은 평균 음량 −12dB(−50~−28 dBFS)다. 소리가 없거나 계속 이어지면 비어 있다 |
@@ -519,7 +520,7 @@ interface AppStatus {
 }
 type FeatureId = "probe" | "youtube_full" | "cut_fast" | "cut_precise" | "composite" | "hdr_to_sdr" | "ai";
 type Quality = "original" | { max_short_edge: 2160 | 1440 | 1080 | 720 | 480 };
-type ExportFormat = "video" | "m4a" | "mp3" | "gif"; // EDL에는 넣지 않는다
+type ExportFormat = "video" | "m4a" | "mp3" | "gif" | "png"; // EDL에는 넣지 않는다
 type TargetSize = "mb10" | "mb25" | "mb50"; // 1 MB = 1,000,000바이트. EDL에는 넣지 않는다
 
 interface SourceInfo {
@@ -655,6 +656,7 @@ interface AiResult {
 | 원본 화질 | 형식 선택자 `bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`, 정렬 `-S "res,fps,proto"`, `--merge-output-format mp4/mkv` |
 | 화질 상한 | 위에서 정렬만 `-S "res:<짧은 변>,fps,proto"`로 바꾼다. `res`는 짧은 변 기준이고, 상한 이하가 없으면 가장 작은 화질을 고른다. **재인코딩하지 않고 1080p 이하로 저장할 때**는 끝에 `,vext,aext,vcodec:h264`를 붙여, 해상도와 프레임 속도가 같은 형식 중 MP4에 담기는 것과 H.264를 먼저 고른다(D29) |
 
+- **장면 저장**(`format: png`, `at_ms`): `at_ms`보다 늦지 않은 마지막 프레임(없으면 첫 프레임) 하나를 저장한다. 긴 영상은 `at_ms` 250ms 전부터 500ms(영상 끝에서는 앞으로 당김)를 `quality`의 정밀 컷용 소스로 받는다. 색 변환과 자르기는 정밀 컷과 같고, 크기는 원본(자르면 그 영역)에 화소 비율을 곱한 값이다. 디코드, 프레임 1장, 크기를 확인한다. 결과에는 `actual_in_ms`(프레임 시각)만 있다.
 - **소리와 GIF**(`quick_export`의 `format`이 `m4a`·`mp3`·`gif`): `cut`·`quality`·`target_size`는 쓰지 않는다. 구간이 없거나 GIF가 15초를 넘으면 `RANGE_INVALID`다. 화면이 필요 없거나 작아지므로 짧은 변 480 이하의 정밀 컷용 소스를 받고, S 등급은 미리보기용으로 받은 원본을 쓴다(HDR일 수 있는 영상의 GIF는 제외). 소리는 정밀 컷과 같은 필터로 구간 길이에 정확히 맞춘다. GIF는 긴 변·초당 장수를 `480·15 → 400·12 → 320·10 → 240·10` 순으로 줄이며 10,000,000바이트 이하가 되면 멈추고, 파일 크기로 보아 역시 넘을 단계는 건너뛴다.
 - 실제 인자 전체는 문서 03 §3.3의 템플릿이 정본이다. 이 절은 그렇게 하는 이유와 계산 규칙을 정한다.
 - **스트림 선택과 메타데이터 제거**: 모든 출력은 첫 영상·첫 오디오만 담고(`-map 0:v:0 -map 0:a:0? -sn -dn`) 원본의 제목·챕터·태그를 지운다(`-map_metadata -1 -map_chapters -1`). 지우지 않으면 원본 제목과 잘라 낸 부분의 챕터가 결과 파일에 남는다(문서 04 §6 실측). 회전 정보는 스트림 쪽에 있어 유지된다.
@@ -797,7 +799,7 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
   "autostart": false,
   "shortcut_global": "Ctrl+Alt+C",
   "output_dir": null,
-  "quick_prefs": { "cut": "fast", "quality": "original" },
+  "quick_prefs": { "cut": "fast", "quality": "original", "copy_when_done": false },
   "detect": { "address_bar": true },
   "cookies": { "youtube": null, "tiktok": null, "x": null },
   "tools": {

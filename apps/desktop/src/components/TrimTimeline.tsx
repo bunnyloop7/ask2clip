@@ -47,6 +47,8 @@ export interface TrimTimelineProps {
   previewWindow?: PreviewWindow | null;
   storyboards?: readonly StoryboardSprite[];
   markers?: readonly TimelineProposalMarker[];
+  /** Ranges of this video that are on the board already. */
+  boardMarks?: readonly TimelineProposalMarker[];
   t: MessageCatalog;
   onActiveHandleChange: (edge: 'in' | 'out') => void;
   onSeek: (targetMs: number) => void;
@@ -81,6 +83,7 @@ export function TrimTimeline({
   previewWindow,
   storyboards,
   markers,
+  boardMarks,
   t,
   onActiveHandleChange,
   onSeek,
@@ -546,6 +549,23 @@ export function TrimTimeline({
               className="timeline-chapter-tick"
               style={{ left: toPct(ch.start_ms) }}
               title={`${formatTime(ch.start_ms)} ${ch.title}`}
+            />
+          ))}
+
+        {boardMarks
+          ?.filter((m) => m.out_ms > view.startMs && m.in_ms < view.endMs)
+          .map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              className="timeline-board-mark"
+              style={{ left: toPct(m.in_ms), width: toWidth(m.in_ms, m.out_ms) }}
+              title={`${m.label} (${formatTime(m.in_ms)} - ${formatTime(m.out_ms)})`.trim()}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onMarkerClick?.(m);
+              }}
             />
           ))}
 

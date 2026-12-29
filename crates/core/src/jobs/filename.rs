@@ -21,11 +21,33 @@ pub fn clip_output_name(
     range_ms: Option<(u64, u64)>,
     ext: &str,
 ) -> String {
-    let ext = sanitize_ext(ext);
     let range_part =
         range_ms.map(|(in_ms, out_ms)| format!("_{}-{}", format_hms(in_ms), format_hms(out_ms)));
-    let suffix = match &range_part {
-        Some(range) => format!("{range}.{ext}"),
+    named(title, platform, media_id, range_part, ext)
+}
+
+/// Like [`clip_output_name`], with the one time of a picture.
+pub fn still_output_name(
+    title: &str,
+    platform: Platform,
+    media_id: &str,
+    at_ms: u64,
+    ext: &str,
+) -> String {
+    let time_part = Some(format!("_{}", format_hms(at_ms)));
+    named(title, platform, media_id, time_part, ext)
+}
+
+fn named(
+    title: &str,
+    platform: Platform,
+    media_id: &str,
+    time_part: Option<String>,
+    ext: &str,
+) -> String {
+    let ext = sanitize_ext(ext);
+    let suffix = match &time_part {
+        Some(time) => format!("{time}.{ext}"),
         None => format!(".{ext}"),
     };
     let clean_title = sanitize_stem(title);
@@ -243,6 +265,18 @@ mod tests {
 
         let partial = partial_path(Path::new("."), &generated, "01JEXAMPLE0000000000000001");
         assert!(partial.file_name().unwrap().len() <= 255);
+    }
+
+    #[test]
+    fn pictures_are_named_after_one_time() {
+        assert_eq!(
+            still_output_name("Title", Platform::Youtube, "abc", 615_999, "png"),
+            "Title_00h10m15s.png"
+        );
+        assert_eq!(
+            still_output_name("///", Platform::X, "123", 0, "png"),
+            "x_123_00h00m00s.png"
+        );
     }
 
     #[test]

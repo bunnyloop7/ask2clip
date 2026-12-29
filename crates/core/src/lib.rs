@@ -24,6 +24,7 @@ pub mod remote_media;
 pub mod schema;
 pub mod sound_and_gif;
 pub mod source;
+pub mod still;
 pub mod storage;
 pub mod target_size;
 pub mod time;

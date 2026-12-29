@@ -90,6 +90,7 @@ export function ShortcutsModal({
           { keys: 'C', label: t.shortcutToggleCut },
           { keys: `${mod}+Enter`, label: t.shortcutExportNow },
           { keys: 'W', label: t.sendToWorkbench },
+          { keys: 'F', label: t.savePicture },
           { keys: 'Esc', label: t.close },
         ]
       : [

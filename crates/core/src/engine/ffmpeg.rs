@@ -432,6 +432,40 @@ pub fn gif(source: &Source, from_us: u64, length_us: u64, size: GifSize, output:
         .output(output)
 }
 
+/// The one frame at `from_us`, which counts from the start of the file. `size` is that of the
+/// picture with square pixels.
+pub fn still(source: &Source, from_us: u64, size: (u32, u32), output: &Path) -> Args {
+    let (width, height) = size;
+    let crop = source.crop.map_or(String::new(), |area| {
+        let CropArea {
+            width,
+            height,
+            x,
+            y,
+        } = area;
+        format!("crop={width}:{height}:{x}:{y},")
+    });
+    let matrix = match source.color {
+        Color::Tagged => "",
+        Color::AssumeBt601 => ":in_color_matrix=bt601",
+        Color::AssumeBt709 | Color::Hdr => ":in_color_matrix=bt709",
+    };
+    // Without colour tags, viewers show the picture like any other one.
+    let video = format!(
+        "{crop}{}scale={width}:{height}{matrix}:flags=accurate_rnd+full_chroma_int,setsar=1,format=rgb24,\
+         setparams=color_primaries=unknown:color_trc=unknown",
+        source.color.first(),
+    );
+    common()
+        .option("-ss", seconds(from_us))
+        .option("-i", source.file)
+        .with(["-map", "0:v:0"])
+        .without_tags()
+        .option("-vf", video)
+        .with(["-frames:v", "1", "-update", "1"])
+        .output(output)
+}
+
 /// What all clips of a composite have in common.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Canvas {

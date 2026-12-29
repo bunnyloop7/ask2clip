@@ -368,6 +368,27 @@ fn ffmpeg_cases() -> Cases {
         case("GIF", gif(&source)),
         case("GIF, HDR", gif(&hdr)),
         case(
+            "picture",
+            ffmpeg::still(
+                &source,
+                10_250_000,
+                (1920, 1080),
+                Path::new("<job>/out.png"),
+            ),
+        ),
+        case(
+            "picture, cropped, HDR",
+            ffmpeg::still(
+                &Source {
+                    color: Color::Hdr,
+                    ..cropped
+                },
+                10_250_000,
+                (608, 1080),
+                Path::new("<job>/out.png"),
+            ),
+        ),
+        case(
             "preview copy, no audio, HDR",
             ffmpeg::proxy(
                 &Source {

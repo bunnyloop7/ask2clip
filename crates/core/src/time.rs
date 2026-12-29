@@ -123,6 +123,36 @@ pub struct HeldFrame {
     pub rate: FrameRate,
 }
 
+/// The frame that a player shows at some time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShownFrame {
+    pub time_us: i64,
+    pub end_us: i64,
+}
+
+/// The last frame that is not later than `at_ms`, the first one if there is none. The order of
+/// `frames` does not matter.
+pub fn frame_on_screen(frames: &[SourceFrame], base: TimeBase, at_ms: u64) -> Option<ShownFrame> {
+    if base.den == 0 {
+        return None;
+    }
+    // Compared in ticks, because rounded times would move a frame across `at_ms`.
+    let is_reached = |frame: &&SourceFrame| {
+        i128::from(frame.pts) * i128::from(base.num) * 1000
+            <= i128::from(at_ms) * i128::from(base.den)
+    };
+    let frame = frames
+        .iter()
+        .filter(is_reached)
+        .max_by_key(|frame| frame.pts)
+        .or_else(|| frames.iter().min_by_key(|frame| frame.pts))?;
+    let micros = |ticks| i64::try_from(base.micros(ticks)).ok();
+    Some(ShownFrame {
+        time_us: micros(frame.pts)?,
+        end_us: micros(frame.pts.saturating_add(frame.duration))?,
+    })
+}
+
 /// Picks the frames from `in_ms` up to but not including `out_ms`. The order of `frames` does not
 /// matter. `None` if the source shows nothing in that range.
 pub fn precise_cut(

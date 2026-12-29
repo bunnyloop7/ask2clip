@@ -18,7 +18,7 @@ use ask2clip_core::engine::failure::{Private, ytdlp_error};
 use ask2clip_core::engine::ytdlp::YtDlp;
 use ask2clip_core::jobs::{
     ItemContext, ItemOutcome, JobRequest, JobSnapshot, JobSnapshotItem, JobWorkspace,
-    clip_output_name, composite_output_name,
+    clip_output_name, composite_output_name, still_output_name,
 };
 use ask2clip_core::media_pipeline::{
     PreviewParams, QuickExportParams, SavedLookup, SourceDescriptor, ToolRuntime,
@@ -445,23 +445,8 @@ pub async fn job_copy_output(
 ) -> Result<(), AppError> {
     check_window_allowed(window.label(), WindowScope::Common)?;
     run_blocking(move || {
-        let mut paths = app.state::<AppState>().job_output_paths(&job_id);
-        paths.retain(|path| path.is_file());
-        if paths.is_empty() {
-            return Err(output_unavailable());
-        }
-        #[cfg(windows)]
-        let copied = window
-            .hwnd()
-            .map_err(|_| "window is gone")
-            .and_then(|owner| copy_files(owner.0 as isize, &paths));
-        #[cfg(not(windows))]
-        let copied = copy_files(&paths);
-        copied.map_err(|detail| AppError {
-            code: ErrorCode::OutputWriteFailed,
-            retryable: true,
-            detail_redacted: detail.into(),
-        })
+        let paths = app.state::<AppState>().job_output_paths(&job_id);
+        copy_outputs(&window, paths)
     })
     .await
 }
@@ -842,6 +827,7 @@ pub fn quick_export(
     target_size: Option<TargetSize>,
     crop: Option<Crop>,
     format: Option<ExportFormat>,
+    at_ms: Option<u64>,
 ) -> Result<String, AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
     state.require_onboarding()?;
@@ -855,13 +841,22 @@ pub fn quick_export(
     let output_dir = state.resolve_output_dir();
     let range_tuple = range.map(|r| (r.in_ms, r.out_ms));
     let format = format.unwrap_or_default();
-    let output_name = clip_output_name(
-        &source.title,
-        source.platform,
-        &source.media_id,
-        range_tuple,
-        format.extension(),
-    );
+    let output_name = match at_ms {
+        Some(at_ms) => still_output_name(
+            &source.title,
+            source.platform,
+            &source.media_id,
+            at_ms,
+            format.extension(),
+        ),
+        None => clip_output_name(
+            &source.title,
+            source.platform,
+            &source.media_id,
+            range_tuple,
+            format.extension(),
+        ),
+    };
 
     let engine = state.job_engine();
     let norm_loudness = normalize_loudness.unwrap_or(false);
@@ -886,6 +881,7 @@ pub fn quick_export(
                     "target_size": target_size,
                     "crop": crop,
                     "format": format,
+                    "at_ms": at_ms,
                 })
                 .to_string(),
             }],
@@ -898,6 +894,7 @@ pub fn quick_export(
         let params = QuickExportParams {
             source,
             range: range_tuple,
+            at_ms,
             cut,
             quality,
             format,
@@ -940,10 +937,57 @@ fn start_export_job(app: AppHandle, state: &AppState, job_id: String, params: Jo
         if let Some(folder) = folder
             && let Some(app_state) = app.try_state::<AppState>()
         {
-            app_state.register_job_outputs(job_id, completed_files(&summary, folder));
+            let files = completed_files(&summary, folder);
+            app_state.register_job_outputs(job_id.clone(), files.clone());
             app_state.enforce_cache_limits();
+            if summary.kind == JobKind::QuickExport
+                && summary.state == JobState::Completed
+                && app_state.settings_snapshot().quick_prefs.copy_when_done
+            {
+                copy_finished(app.clone(), job_id, files);
+            }
         }
     });
+}
+
+/// Copies on the same kind of thread as `job_copy_output`. Only success is reported.
+fn copy_finished(app: AppHandle, job_id: String, files: Vec<PathBuf>) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(window) = app.get_webview_window("quick") else {
+            return;
+        };
+        match copy_outputs(&window, files) {
+            Ok(()) => {
+                let _ = app.emit("job://copied", serde_json::json!({ "job_id": job_id }));
+            }
+            Err(error) => {
+                tracing::warn!(detail = %error.detail_redacted, "finished file was not copied");
+            }
+        }
+    });
+}
+
+/// Puts those of `paths` that still exist on the clipboard. `window` owns it on Windows.
+fn copy_outputs(window: &WebviewWindow, mut paths: Vec<PathBuf>) -> Result<(), AppError> {
+    paths.retain(|path| path.is_file());
+    if paths.is_empty() {
+        return Err(output_unavailable());
+    }
+    #[cfg(windows)]
+    let copied = window
+        .hwnd()
+        .map_err(|_| "window is gone")
+        .and_then(|owner| copy_files(owner.0 as isize, &paths));
+    #[cfg(not(windows))]
+    let copied = {
+        let _ = window;
+        copy_files(&paths)
+    };
+    copied.map_err(|detail| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: true,
+        detail_redacted: detail.into(),
+    })
 }
 
 #[tauri::command]
@@ -1878,6 +1922,7 @@ pub fn export_board(
                 cut: edl.export.cut,
                 quality: edl.export.quality,
                 format: ExportFormat::Video,
+                at_ms: None,
                 target_size: None,
                 crop: None,
                 normalize_loudness: edl.export.normalize_loudness.unwrap_or(false),

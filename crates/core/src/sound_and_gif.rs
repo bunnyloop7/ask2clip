@@ -133,7 +133,9 @@ pub(crate) fn run(
     let extension = format.extension();
     let staged = ctx.workspace_dir().join(format!("staged.{extension}"));
     let codec = match format {
-        ExportFormat::Video => return Err(error(ErrorCode::InternalStateError, "not a video")),
+        ExportFormat::Video | ExportFormat::Png => {
+            return Err(error(ErrorCode::InternalStateError, "not sound or GIF"));
+        }
         ExportFormat::M4a => Some(SoundCodec::Aac),
         ExportFormat::Mp3 => Some(SoundCodec::Mp3),
         ExportFormat::Gif => None,
@@ -419,6 +421,7 @@ mod tests {
             let params = QuickExportParams {
                 source,
                 range,
+                at_ms: None,
                 cut: Cut::Fast,
                 quality: Quality::Original,
                 format,

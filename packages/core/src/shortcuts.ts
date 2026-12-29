@@ -27,6 +27,7 @@ export type ShortcutAction =
   | { kind: 'step_playback_rate'; delta: -1 | 1 }
   | { kind: 'toggle_cut_mode' }
   | { kind: 'send_to_workbench' }
+  | { kind: 'save_picture' }
   | { kind: 'close_quick' }
   | { kind: 'export_now' }
   | { kind: 'delete_clip' }
@@ -148,6 +149,8 @@ export function resolveShortcut(
       return scope === 'quick' ? { kind: 'toggle_cut_mode' } : null;
     case 'KeyW':
       return scope === 'quick' ? { kind: 'send_to_workbench' } : null;
+    case 'KeyF':
+      return scope === 'quick' ? { kind: 'save_picture' } : null;
     case 'Enter':
       return scope === 'quick' ? { kind: 'export_now' } : null;
     case 'Delete':

@@ -73,7 +73,7 @@ pub struct Crop {
     pub position: u16,
 }
 
-/// What a quick export writes. Everything but `Video` needs a range.
+/// What a quick export writes. `M4a`, `Mp3` and `Gif` need a range, `Png` a single time.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ExportFormat {
@@ -82,6 +82,7 @@ pub enum ExportFormat {
     M4a,
     Mp3,
     Gif,
+    Png,
 }
 
 impl ExportFormat {
@@ -92,6 +93,7 @@ impl ExportFormat {
             Self::M4a => "m4a",
             Self::Mp3 => "mp3",
             Self::Gif => "gif",
+            Self::Png => "png",
         }
     }
 

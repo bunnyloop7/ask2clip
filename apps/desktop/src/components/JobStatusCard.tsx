@@ -33,6 +33,8 @@ export interface JobStatusCardProps {
   /** Resolves when the command has run. */
   onRetryFailed?: (jobId: string) => Promise<void>;
   onAdjustRange?: (jobId: string) => void;
+  /** The app has copied the files on its own. */
+  isAutoCopied?: boolean;
 }
 
 function formatBytesShort(bytes: number): string {
@@ -150,6 +152,7 @@ export function JobStatusCard({
   onCopy,
   onRetryFailed,
   onAdjustRange,
+  isAutoCopied,
 }: JobStatusCardProps) {
   const [isRetrying, setIsRetrying] = useState(false);
   const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
@@ -194,7 +197,7 @@ export function JobStatusCard({
                 )
               }
             >
-              {copiedJobId === job.job_id ? t.outputCopied : t.copyOutput}
+              {isAutoCopied || copiedJobId === job.job_id ? t.outputCopied : t.copyOutput}
             </button>
           )}
           {hasOutput && (
@@ -261,6 +264,10 @@ export function JobStatusCard({
                 {t.actualCutRange}: {formatTime(item.actual_in_ms)} –{' '}
                 {formatTime(item.actual_out_ms)}
               </p>
+            )}
+            {/* A picture has a time and no range. */}
+            {item.actual_in_ms != null && item.actual_out_ms == null && (
+              <p className="muted mono">{formatTime(item.actual_in_ms)}</p>
             )}
             {qcSummary && (
               <div className="qc-block">

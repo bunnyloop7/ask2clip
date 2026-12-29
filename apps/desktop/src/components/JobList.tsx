@@ -16,6 +16,8 @@ export interface JobListProps {
   onAdjustRange?: (jobId: string) => void;
   /** The jobs whose range can be adjusted again, by id. */
   ranges?: Readonly<Record<string, unknown>>;
+  /** The job whose file the app has put on the clipboard on its own. */
+  autoCopiedJobId?: string | null;
 }
 
 export function JobList({
@@ -25,6 +27,7 @@ export function JobList({
   ranges,
   onRetryFailed,
   onAdjustRange,
+  autoCopiedJobId,
   ...actions
 }: JobListProps) {
   const { recent, older } = splitJobs(jobs);
@@ -40,6 +43,7 @@ export function JobList({
           : onRetryFailed
       }
       onAdjustRange={ranges?.[job.job_id] ? onAdjustRange : undefined}
+      isAutoCopied={job.job_id === autoCopiedJobId}
       {...actions}
     />
   );

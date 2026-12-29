@@ -33,6 +33,8 @@ pub struct Onboarding {
 pub struct QuickPrefs {
     pub cut: Cut,
     pub quality: Quality,
+    /// Put the file of a finished quick export on the clipboard.
+    pub copy_when_done: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -109,6 +111,7 @@ impl Default for Settings {
             quick_prefs: QuickPrefs {
                 cut: Cut::Fast,
                 quality: Quality::Original,
+                copy_when_done: false,
             },
             detect: DetectSettings { address_bar: true },
             cookies: CookieFiles {

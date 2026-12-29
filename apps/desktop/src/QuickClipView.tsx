@@ -5,6 +5,8 @@ import {
   type AppStatus,
   adjustRangeBoundary,
   type Bootstrap,
+  boardRangesOfSource,
+  type ClipEdl,
   CROP_ASPECTS,
   type Crop,
   type Cue,
@@ -178,7 +180,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [aiRequestId, setAiRequestId] = useState<string | null>(null);
   const [aiResult, setAiResult] = useState<AiResult | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; opensBoard?: boolean } | null>(null);
+  const [copyWhenDone, setCopyWhenDone] = useState(bootstrap.quick_prefs.copy_when_done);
+  const [autoCopiedJobId, setAutoCopiedJobId] = useState<string | null>(null);
+  const [boardEdl, setBoardEdl] = useState<ClipEdl | null>(null);
+  /** A ref, so that the callbacks that save the preferences stay the same. */
+  const copyWhenDoneRef = useRef(bootstrap.quick_prefs.copy_when_done);
+  const lastAddedRef = useRef('');
+  /** One addition after the other, each on the board that the one before has left. */
+  const addQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showChapters, setShowChapters] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
@@ -251,7 +261,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     setCut(nextCut);
     setQuality(nextQuality);
     void invoke('quick_prefs_update', {
-      prefs: { cut: nextCut, quality: nextQuality },
+      prefs: { cut: nextCut, quality: nextQuality, copy_when_done: copyWhenDoneRef.current },
     });
   }, []);
 
@@ -402,18 +412,22 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     [previewWindow, seekTo, selectionPlayback, source],
   );
 
+  /** The time of the picture on screen. `currentMs` lags behind a video that plays. */
+  const shownMs = useCallback(() => {
+    const video = videoRef.current;
+    const isPlaying = video !== null && !video.paused;
+    return isPlaying ? mediaOriginMs + video.currentTime * 1000 : currentMs;
+  }, [currentMs, mediaOriginMs]);
+
   const stepFrame = useCallback(
     (delta: -1 | 1) => {
       const info = source;
       if (!info) return;
-      const video = videoRef.current;
-      // `currentMs` lags behind a video that plays.
-      const isPlaying = video !== null && !video.paused;
-      const fromMs = isPlaying ? mediaOriginMs + video.currentTime * 1000 : currentMs;
-      video?.pause();
+      const fromMs = shownMs();
+      videoRef.current?.pause();
       seekTo(stepFrameMs(fromMs, info.fps_milli, delta, info.duration_ms), false);
     },
-    [currentMs, mediaOriginMs, seekTo, source],
+    [seekTo, shownMs, source],
   );
 
   const playSelection = useCallback(
@@ -570,29 +584,66 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     }
   }, []);
 
-  const sendToWorkbench = useCallback(async () => {
+  const sendToWorkbench = useCallback(() => {
     if (!source || !rangeValid || inMs === null || outMs === null) return;
     setErrorCode(null);
+    const key = `${source.source_key} ${inMs} ${outMs}`;
+    const add = async () => {
+      const board = await invoke<{ rev: number; edl: ClipEdl }>('edl_get_board');
+      // The same range again is a slip, unless it has left the board in the meantime.
+      const isRepeat =
+        lastAddedRef.current === key &&
+        boardRangesOfSource(board.edl, source).some(
+          (range) => range.in_ms === inMs && range.out_ms === outMs,
+        );
+      if (!isRepeat) {
+        await invoke('edl_apply_ops', {
+          baseRev: board.rev,
+          ops: [
+            {
+              op: 'add_clip',
+              source: { source_key: source.source_key },
+              in_ms: inMs,
+              out_ms: outMs,
+              label: null,
+              before_clip_id: null,
+            },
+          ],
+        });
+        lastAddedRef.current = key;
+      }
+      const count = board.edl.clips.length + (isRepeat ? 0 : 1);
+      setNotice({ text: `${t.boardAdded} ${count}`, opensBoard: true });
+    };
+    addQueueRef.current = addQueueRef.current
+      .then(add)
+      .catch((err: unknown) => setErrorCode(parseAppError(err)));
+  }, [inMs, outMs, rangeValid, source, t.boardAdded]);
+
+  const savePicture = useCallback(async () => {
+    if (!source) return;
+    // Rounded down, apart from the error of the player's seconds.
+    const atMs = Math.max(0, Math.min(source.duration_ms, Math.floor(shownMs() + 0.01)));
+    setErrorCode(null);
+    setNotice(null);
     try {
-      const board = await invoke<{ rev: number }>('edl_get_board');
-      await invoke('edl_apply_ops', {
-        baseRev: board.rev,
-        ops: [
-          {
-            op: 'add_clip',
-            source: { source_key: source.source_key },
-            in_ms: inMs,
-            out_ms: outMs,
-            label: null,
-            before_clip_id: null,
-          },
-        ],
+      const jobId = await invoke<string>('quick_export', {
+        idempotencyKey: `qe_${source.source_key}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        sourceKey: source.source_key,
+        range: null,
+        quality,
+        cut,
+        normalizeLoudness: false,
+        targetSize: null,
+        crop: activeCrop,
+        format: 'png' satisfies ExportFormat,
+        atMs,
       });
-      await invoke('window_open_workbench', { route: 'board' });
+      setJobLabels((prev) => ({ ...prev, [jobId]: `${source.title} · ${formatTime(atMs)}` }));
     } catch (err: unknown) {
       setErrorCode(parseAppError(err));
     }
-  }, [inMs, outMs, rangeValid, source]);
+  }, [activeCrop, cut, quality, shownMs, source]);
 
   const startExport = useCallback(
     async (fullVideo: boolean) => {
@@ -833,6 +884,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         }
       }
     });
+    const unlistenCopied = listen<{ job_id: string }>('job://copied', (event) => {
+      setAutoCopiedJobId(event.payload.job_id);
+    });
     const unlistenProg = listen<JobProgressEvent>('job://progress', (event) => {
       setJobProgressById((prev) => ({
         ...prev,
@@ -864,6 +918,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       void unlistenWaveform.then((fn) => fn());
       void unlistenJob.then((fn) => fn());
       void unlistenProg.then((fn) => fn());
+      void unlistenCopied.then((fn) => fn());
       void unlistenDoctor.then((fn) => fn());
       void unlistenAi.then((fn) => fn());
     };
@@ -894,6 +949,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       );
       if (!action) return;
       event.preventDefault();
+      // A held key must not export, add or save over and over.
+      if (
+        event.repeat &&
+        (action.kind === 'export_now' ||
+          action.kind === 'send_to_workbench' ||
+          action.kind === 'save_picture')
+      ) {
+        return;
+      }
       switch (action.kind) {
         case 'close_quick':
           if (showShortcuts) {
@@ -962,7 +1026,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           if (canExportClip) void startExport(false);
           break;
         case 'send_to_workbench':
-          if (canSendToWorkbench) void sendToWorkbench();
+          if (canSendToWorkbench) sendToWorkbench();
+          break;
+        case 'save_picture':
+          void savePicture();
           break;
         default:
           break;
@@ -987,6 +1054,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     seekTo,
     selectionPlayback,
     sendToWorkbench,
+    savePicture,
     snapToPauses,
     showShortcuts,
     source,
@@ -999,7 +1067,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     const text = formatCitation(source, inMs ?? currentMs);
     if (!text) return;
     await navigator.clipboard.writeText(text);
-    setNotice(t.citationCopied);
+    setNotice({ text: t.citationCopied });
   };
 
   const jumpPeak = (direction: -1 | 1) => {
@@ -1022,9 +1090,29 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     [aiResult, source],
   );
 
+  const sourceKey = source?.source_key;
+  useEffect(() => {
+    if (!sourceKey) return;
+    const loadBoard = () =>
+      void invoke<{ edl: ClipEdl }>('edl_get_board')
+        .then((view) => setBoardEdl(view.edl))
+        // Without the board, there are just no marks.
+        .catch(() => setBoardEdl(null));
+    loadBoard();
+    const unlistenBoard = listen('edl://changed', loadBoard);
+    return () => {
+      void unlistenBoard.then((fn) => fn());
+    };
+  }, [sourceKey]);
+
+  const boardMarks = useMemo(
+    () => (source && boardEdl ? boardRangesOfSource(boardEdl, source) : []),
+    [boardEdl, source],
+  );
+
   useEffect(() => {
     if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 3500);
+    const timer = window.setTimeout(() => setNotice(null), notice.opensBoard ? 6000 : 3500);
     return () => window.clearTimeout(timer);
   }, [notice]);
 
@@ -1269,15 +1357,26 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       )}
       {notice && (
         <div className="toast-bar" role="status">
-          <span>{notice}</span>
-          <button
-            type="button"
-            className="btn-ghost btn-sm"
-            aria-label={t.dismissNotice}
-            onClick={() => setNotice(null)}
-          >
-            ×
-          </button>
+          <span>{notice.text}</span>
+          <div className="row row-tight">
+            {notice.opensBoard && (
+              <button
+                type="button"
+                className="btn-sm"
+                onClick={() => void invoke('window_open_workbench', { route: 'board' })}
+              >
+                {t.quickOpenWorkbench}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              aria-label={t.dismissNotice}
+              onClick={() => setNotice(null)}
+            >
+              ×
+            </button>
+          </div>
         </div>
       )}
 
@@ -1427,6 +1526,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             previewWindow={previewPath === 'stream' ? null : previewWindow}
             storyboards={storyboards}
             markers={timelineMarkers}
+            boardMarks={boardMarks}
             t={t}
             onActiveHandleChange={setActiveHandle}
             onSeek={seekTo}
@@ -1468,6 +1568,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 ))}
               </select>
             </label>
+            <button
+              type="button"
+              className="pill-btn"
+              title={`${t.savePicture} (F)`}
+              onClick={() => void savePicture()}
+            >
+              {t.savePicture}
+            </button>
             <button
               type="button"
               className={`pill-btn ${abLoop ? 'pill-active' : ''}`}
@@ -1564,16 +1672,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                   <option value="mp3">{t.formatSound} · MP3</option>
                   <option value="gif">GIF</option>
                 </select>
-                {format !== 'gif' && (
-                  <button
-                    type="button"
-                    className={`pill-btn ${showAdvanced ? 'pill-active' : ''}`}
-                    onClick={() => setShowAdvanced((prev) => !prev)}
-                  >
-                    {t.quickOptionsToggle}
-                    {hasAdvancedActive && <span className="dot-indicator" />}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className={`pill-btn ${showAdvanced ? 'pill-active' : ''}`}
+                  onClick={() => setShowAdvanced((prev) => !prev)}
+                >
+                  {t.quickOptionsToggle}
+                  {hasAdvancedActive && <span className="dot-indicator" />}
+                </button>
               </div>
             </div>
 
@@ -1671,7 +1777,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                   type="button"
                   disabled={!canSendToWorkbench}
                   title={isTooLongForWorkbench ? t.boardClipTooLong : `${t.sendToWorkbench} (W)`}
-                  onClick={() => void sendToWorkbench()}
+                  onClick={sendToWorkbench}
                 >
                   {t.sendToWorkbench}
                 </button>
@@ -1697,8 +1803,20 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             {isTooLongForGif && <p className="warn">{t.gifTooLong}</p>}
             {showMkvWarning && <p className="warn">{t.mkvWarning}</p>}
 
-            {showAdvanced && format !== 'gif' && (
+            {showAdvanced && (
               <div className="disclosure-body">
+                <label className="row">
+                  <input
+                    type="checkbox"
+                    checked={copyWhenDone}
+                    onChange={(event) => {
+                      copyWhenDoneRef.current = event.target.checked;
+                      setCopyWhenDone(event.target.checked);
+                      persistPrefs(cut, quality);
+                    }}
+                  />
+                  <span>{t.copyWhenDone}</span>
+                </label>
                 {isVideo && cut === 'fast' && <p className="muted">{t.cutFastHint}</p>}
                 {canNormalize && (
                   <div className="row wrap">
@@ -1975,6 +2093,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         progressById={jobProgressById}
         labels={jobLabels}
         ranges={sentRanges}
+        autoCopiedJobId={autoCopiedJobId}
         onRetryFailed={retryJob}
         onAdjustRange={adjustRange}
         locale={bootstrap.locale}

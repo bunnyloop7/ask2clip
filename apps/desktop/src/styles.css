@@ -549,6 +549,12 @@ kbd {
 }
 
 .toast-bar {
+  /* Shortcuts also work further down the page. */
+  position: fixed;
+  right: 14px;
+  bottom: 12px;
+  left: 14px;
+  z-index: 30;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -556,7 +562,7 @@ kbd {
   padding: 6px 10px;
   border-radius: var(--radius-md);
   border: 1px solid transparent;
-  background: var(--success-soft);
+  background: linear-gradient(var(--success-soft), var(--success-soft)), var(--bg);
   color: var(--success);
   font-size: 0.83rem;
   font-weight: 500;
@@ -725,6 +731,21 @@ kbd {
   border: 1px solid var(--accent);
   border-radius: 3px;
   background: var(--accent-soft);
+  cursor: pointer;
+  z-index: 4;
+}
+
+.timeline-board-mark {
+  position: absolute;
+  bottom: 1px;
+  min-width: 3px;
+  min-height: 0;
+  height: 5px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: var(--accent);
+  opacity: 0.45;
   cursor: pointer;
   z-index: 4;
 }
