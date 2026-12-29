@@ -25,6 +25,8 @@ export interface JobStatusCardProps {
   job: JobSummary;
   /** Shown until there is a file name. */
   label?: string;
+  /** The clips of a joined video as text, to be copied once the video is there. */
+  clipList?: string;
   locale: Locale;
   progress: JobProgressView | null;
   t: MessageCatalog;
@@ -133,6 +135,7 @@ function labelQcCheck(id: QcCheckId, t: MessageCatalog): string {
 export function JobStatusCard({
   job,
   label,
+  clipList,
   locale,
   progress,
   t,
@@ -145,6 +148,7 @@ export function JobStatusCard({
 }: JobStatusCardProps) {
   const [isRetrying, setIsRetrying] = useState(false);
   const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
+  const [isListCopied, setIsListCopied] = useState(false);
   const isTerminal = isJobFinished(job.state);
   const pct = progress?.pct ?? null;
   const completedCount = job.items.filter((item) => item.state === 'completed').length;
@@ -192,6 +196,20 @@ export function JobStatusCard({
           {hasOutput && (
             <button type="button" className="btn-sm" onClick={() => onReveal(job.job_id)}>
               {t.revealOutput}
+            </button>
+          )}
+          {hasOutput && job.kind === 'board_composite' && clipList && (
+            <button
+              type="button"
+              className="btn-sm"
+              onClick={() =>
+                void navigator.clipboard.writeText(clipList).then(
+                  () => setIsListCopied(true),
+                  () => setIsListCopied(false),
+                )
+              }
+            >
+              {isListCopied ? t.clipListCopied : t.copyClipList}
             </button>
           )}
           {canRetryJob(job) && onRetryFailed && (

@@ -22,6 +22,11 @@ export function formatTime(ms: number): string {
   return `${start}:${pad(seconds % 60)}.${pad(ms % 1000, 3)}`;
 }
 
+/** Without fractions, as in a list of chapters. */
+export function formatClock(ms: number): string {
+  return formatTime(Math.max(0, ms)).replace(/\.\d+$/, '');
+}
+
 /** A time as a screen reader should say it, in the language of the app. */
 export function spokenTime(ms: number, locale: string): string {
   const tenths = Math.floor(ms / 100);

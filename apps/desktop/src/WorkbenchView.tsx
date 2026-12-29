@@ -9,14 +9,21 @@ import {
   buildFixedFrame,
   type Candidate,
   type ClipEdl,
+  type ClipSelection,
+  type ClipStep,
   type Cut,
   chapterClips,
   clampClipRange,
+  clipAfterRemoval,
+  clipListEntries,
+  clipListText,
   describeCompositeOutput,
+  duplicateClipOps,
   extractDroppedUrls,
   type Fit,
   FPS_PRESETS,
   type Fps,
+  formatClock,
   formatDurationSeconds,
   formatTime,
   formatViewCount,
@@ -25,11 +32,15 @@ import {
   isYtDlpOutdated,
   type JobSummary,
   type JsRuntime,
+  keepNewest,
   type Locale,
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
+  MAX_BOARD_CLIPS,
   messagesFor,
+  moveBlockOps,
   NEXT_PREVIEW_LEAD_MS,
+  NO_SELECTION,
   nextPlaybackJump,
   nudgeRangeEdge,
   PLAYBACK_RATES,
@@ -47,9 +58,13 @@ import {
   type ShortcutTargetKind,
   type SourceInfo,
   type StoryboardSprite,
+  selectedClipIds,
   selectionPlaySpan,
+  selectionReducer,
   snapRangeToCues,
   snapRangeToSilences,
+  sortBySourceAndTimeOps,
+  stepClipId,
   stepFrameMs,
   stepPlaybackRate,
   type ToolReport,
@@ -59,7 +74,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AddClipsButton, type BoardAddHandlers } from './components/AddClipsButton';
-import { ClipPicture } from './components/ClipPicture';
+import { type ClipPick, ClipRow, type ClipRowActions } from './components/ClipRow';
 import { ErrorAlert } from './components/ErrorAlert';
 import { JobAnnouncer } from './components/JobAnnouncer';
 import { JobList } from './components/JobList';
@@ -81,6 +96,7 @@ import {
   type NextPreview,
   type PreviewReadyEvent,
   type PreviewWaveformEvent,
+  startPlaying,
   useNextPreview,
   usePauseOnClose,
   useStreamWaveform,
@@ -123,16 +139,39 @@ interface WorkbenchViewProps {
   bootstrap: Bootstrap;
 }
 
+const NO_IDS: readonly string[] = [];
+const NO_SPRITES: readonly StoryboardSprite[] = [];
+/** How long a note about the board stays. */
+const BOARD_NOTICE_MS = 6_000;
+/** Finished videos whose clip list can still be copied. */
+const KEPT_CLIP_LISTS = 50;
+
+/** What the keys of the workbench do with the clip list. */
+interface BoardActions {
+  /** `false` leaves the key to the page. */
+  takes(key: 'select_clip' | 'select_all_clips' | 'collapse_selection'): boolean;
+  select(to: ClipStep, extend: boolean): void;
+  selectAll(): void;
+  collapse(): void;
+  deleteKey(): void;
+  move(direction: -1 | 1): void;
+  history(command: 'edl_undo' | 'edl_redo'): void;
+}
+
 function classifyTarget(target: EventTarget | null): ShortcutTargetKind {
   if (!(target instanceof HTMLElement)) return 'none';
   const tag = target.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || target.isContentEditable) {
-    return target instanceof HTMLInputElement &&
-      (target.type === 'checkbox' || target.type === 'radio' || target.type === 'range')
-      ? 'interactive'
-      : 'text_input';
+    if (!(target instanceof HTMLInputElement)) return 'text_input';
+    // A checkbox needs Space and no other key of the clip list.
+    if (target.type === 'checkbox') return 'button';
+    return target.type === 'radio' || target.type === 'range' ? 'interactive' : 'text_input';
   }
-  if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'A') return 'interactive';
+  // The handles of the timeline are buttons that move with the arrow keys.
+  if (tag === 'BUTTON') {
+    return target.getAttribute('role') === 'slider' ? 'interactive' : 'button';
+  }
+  if (tag === 'SELECT' || tag === 'A') return 'interactive';
   return 'none';
 }
 
@@ -222,6 +261,14 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [clipEndText, setClipEndText] = useState('');
   const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ clipId: string; after: boolean } | null>(null);
+  const [selection, setSelection] = useState<ClipSelection>(NO_SELECTION);
+  const [boardNotice, setBoardNotice] = useState<string | null>(null);
+  /** The clip list of each joined video that was exported since the app started. */
+  const [jobClipLists, setJobClipLists] = useState<Record<string, string>>({});
+  const boardRevRef = useRef(0);
+  /** Removals run one after the other, each on the board that the one before has left. */
+  const removalQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const boardActionsRef = useRef<BoardActions | null>(null);
   const [compositeFramePreview, setCompositeFramePreview] = useState(true);
   const [showSafeZone, setShowSafeZone] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
@@ -263,9 +310,17 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   useEffect(() => {
     selectedSourceRef.current = selectedSource;
   }, [selectedSource]);
+  // A selection belongs to the clip that was open when it was made.
   useEffect(() => {
     selectedClipIdRef.current = selectedClipId;
+    setSelection(NO_SELECTION);
   }, [selectedClipId]);
+
+  useEffect(() => {
+    if (!boardNotice) return;
+    const timer = window.setTimeout(() => setBoardNotice(null), BOARD_NOTICE_MS);
+    return () => window.clearTimeout(timer);
+  }, [boardNotice]);
 
   const cancelPendingNudge = useCallback(() => {
     if (nudgeCommitTimerRef.current !== null) {
@@ -309,6 +364,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const loadBoard = useCallback(async () => {
     try {
       const view = await invoke<BoardView>('edl_get_board');
+      boardRevRef.current = view.rev;
       setBoard(view);
       setBoardCorrupted(false);
       setClipDraftRange(null);
@@ -321,12 +377,14 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           setSelectedClipId(null);
         }
       }
+      return view;
     } catch (err: unknown) {
       const code = parseErrorCode(err);
       if (code === 'EDL_CORRUPTED') {
         setBoardCorrupted(true);
       }
       setErrorCode(code);
+      return null;
     }
   }, []);
 
@@ -491,7 +549,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       playWhenLoadedRef.current = false;
       if (video) {
         video.currentTime = Math.max(0, (clamped - mediaOriginMs) / 1000);
-        if (isPlaying && video.paused) void video.play();
+        if (isPlaying && video.paused) startPlaying(video);
       }
     },
     [
@@ -651,14 +709,16 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
   const applyBoardOps = useCallback(
     async (ops: Record<string, unknown>[]) => {
-      if (!board) return;
+      if (!board) return false;
       cancelPendingNudge();
       try {
         await invoke('edl_apply_ops', { baseRev: board.rev, ops });
         await loadBoard();
         setErrorCode(null);
+        return true;
       } catch (err: unknown) {
         setErrorCode(parseErrorCode(err));
+        return false;
       }
     },
     [board, cancelPendingNudge, loadBoard],
@@ -734,9 +794,10 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const selectClipForEdit = async (
     clipId: string,
     run?: { isCurrent: () => boolean },
+    edl: ClipEdl | undefined = board?.edl,
   ): Promise<boolean> => {
-    const clip = board?.edl.clips.find((c) => c.clip_id === clipId);
-    const src = board?.edl.sources.find((s) => s.source_id === clip?.source_id);
+    const clip = edl?.clips.find((c) => c.clip_id === clipId);
+    const src = edl?.sources.find((s) => s.source_id === clip?.source_id);
     if (!clip || !src) return false;
     if (!run) boardPlaybackRef.current?.stop();
     cancelPendingNudge();
@@ -744,6 +805,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     const turn = openTurnRef.current;
     const sourceKey = `${src.platform}:${src.media_id}`;
     setSelectedClipId(clip.clip_id);
+    // At once, so that a board that reloads meanwhile does not drop the selection.
+    selectedClipIdRef.current = clip.clip_id;
     setClipDraftRange({ inMs: clip.in_ms, outMs: clip.out_ms });
     setClipLabelDraft(clip.label);
 
@@ -770,6 +833,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     }
     return true;
   };
+
+  const selectClipRef = useRef(selectClipForEdit);
+  selectClipRef.current = selectClipForEdit;
 
   /** Loads what the next clip of the board will need. A failure shows when its turn comes. */
   const prepareClip = async (clipId: string, isCurrent: () => boolean) => {
@@ -829,6 +895,19 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       videoRef.current?.pause();
     },
     prepare: (clipId, isCurrent) => void prepareClip(clipId, isCurrent),
+    interrupt: () => {
+      selectionPlayback.cancel();
+      playWhenLoadedRef.current = false;
+      videoRef.current?.pause();
+    },
+    onLastRemoved: (clipId) => {
+      if (clipId) {
+        void selectClipRef.current(clipId);
+      } else {
+        setSelectedClipId(null);
+        setClipDraftRange(null);
+      }
+    },
     onEnd: () => {
       playWhenLoadedRef.current = false;
       boardNext.drop();
@@ -848,6 +927,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     }
     if (boardClips.length === 0) return;
     setErrorCode(null);
+    setSelection(NO_SELECTION);
     playback.dispatch({ type: 'start', clips: boardClips, fromId: selectedClipId });
   }, [boardClips, selectedClipId]);
 
@@ -1133,17 +1213,31 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         bootstrap.os,
       );
       if (!action) return;
+      const board = boardActionsRef.current;
+      if (
+        action.kind === 'select_clip' ||
+        action.kind === 'select_all_clips' ||
+        action.kind === 'collapse_selection'
+      ) {
+        // A control that has used the key keeps it.
+        if (event.defaultPrevented || !board?.takes(action.kind)) return;
+      }
       event.preventDefault();
       switch (action.kind) {
         case 'undo':
-          cancelPendingNudge();
-          setClipDraftRange(null);
-          void invoke('edl_undo');
+          board?.history('edl_undo');
           break;
         case 'redo':
-          cancelPendingNudge();
-          setClipDraftRange(null);
-          void invoke('edl_redo');
+          board?.history('edl_redo');
+          break;
+        case 'select_clip':
+          board?.select(action.to, action.extend);
+          break;
+        case 'select_all_clips':
+          board?.selectAll();
+          break;
+        case 'collapse_selection':
+          board?.collapse();
           break;
         case 'toggle_shortcuts_help':
           setShowShortcuts((prev) => !prev);
@@ -1168,7 +1262,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           selectionPlayback.cancel();
           if (previewPendingRef.current && pendingSeekMsRef.current !== null) {
             playWhenLoadedRef.current = !playWhenLoadedRef.current;
-          } else if (el.paused) void el.play();
+          } else if (el.paused) startPlaying(el);
           else el.pause();
           break;
         }
@@ -1185,36 +1279,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           stepFrame(action.delta);
           break;
         case 'delete_clip':
-          if (selectedClipId) {
-            cancelPendingNudge();
-            void applyBoardOps([{ op: 'remove_clip', clip_id: selectedClipId }]);
-            setSelectedClipId(null);
-            setClipDraftRange(null);
-          }
+          board?.deleteKey();
           break;
-        case 'move_clip': {
-          if (!board || !selectedClipId) break;
-          const idx = board.edl.sequence.indexOf(selectedClipId);
-          if (idx < 0) break;
-          if (action.direction < 0 && idx > 0) {
-            void applyBoardOps([
-              {
-                op: 'move_clip',
-                clip_id: selectedClipId,
-                before_clip_id: board.edl.sequence[idx - 1] ?? null,
-              },
-            ]);
-          } else if (action.direction > 0 && idx < board.edl.sequence.length - 1) {
-            void applyBoardOps([
-              {
-                op: 'move_clip',
-                clip_id: selectedClipId,
-                before_clip_id: board.edl.sequence[idx + 2] ?? null,
-              },
-            ]);
-          }
+        case 'move_clip':
+          board?.move(action.direction);
           break;
-        }
         case 'set_in':
         case 'set_out': {
           if (!selectedClip || !selectedSource) break;
@@ -1239,11 +1308,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     activeHandle,
-    applyBoardOps,
-    board,
     bootstrap.os,
     nudge,
-    cancelPendingNudge,
     clipDraftRange,
     commitClipRange,
     currentMs,
@@ -1252,7 +1318,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     selectionPlayback,
     snapToPauses,
     selectedClip,
-    selectedClipId,
     selectedSource,
     showShortcuts,
     stepFrame,
@@ -1439,6 +1504,265 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     probedMap[sourceKey]?.thumb_token ??
     candidates.find((c) => c.source_key === sourceKey)?.thumb_token ??
     null;
+
+  const clipOrder = board?.edl.sequence ?? NO_IDS;
+  const clipById = useMemo(
+    () => new Map((board?.edl.clips ?? []).map((clip) => [clip.clip_id, clip])),
+    [board],
+  );
+  const chosenClipIds = selectedClipIds(selection, clipOrder, selectedClipId);
+  const chosenSet = new Set(chosenClipIds);
+  const isMultiSelection = chosenClipIds.length >= 2;
+  const chosenDurationMs = chosenClipIds.reduce((sum, id) => {
+    const clip = clipById.get(id);
+    return clip ? sum + Math.max(0, clip.out_ms - clip.in_ms) : sum;
+  }, 0);
+  const selectionContext = { order: clipOrder, currentId: selectedClipId };
+
+  const showRow = (clipId: string) => {
+    const row = document.querySelector<HTMLElement>(`[data-clip-id="${CSS.escape(clipId)}"]`);
+    row?.scrollIntoView({ block: 'nearest' });
+    // The focus follows, so that a screen reader names the clip and Enter opens the right one.
+    if (row && document.activeElement?.closest('[role="grid"]')) {
+      row.querySelector<HTMLElement>('.clip-title-btn')?.focus({ preventScroll: true });
+    }
+  };
+
+  const pickClip = (clipId: string, how: ClipPick) => {
+    if (how === 'open') {
+      setSelection(NO_SELECTION);
+      void selectClipForEdit(clipId);
+      return;
+    }
+    setSelection((prev) =>
+      selectionReducer(
+        prev,
+        { type: how === 'toggle' ? 'toggle' : 'extend_to', id: clipId },
+        selectionContext,
+      ),
+    );
+  };
+
+  const selectByKey = (to: ClipStep, extend: boolean) => {
+    if (extend) {
+      const delta = to === 'next' ? 1 : -1;
+      const next = selectionReducer(selection, { type: 'extend_by', delta }, selectionContext);
+      setSelection(next);
+      if (next.lead) showRow(next.lead);
+      return;
+    }
+    setSelection(NO_SELECTION);
+    const playback = boardPlaybackRef.current;
+    if (playback?.isRunning() && (to === 'previous' || to === 'next')) {
+      playback.dispatch({ type: to });
+      const playing = playback.playingId();
+      if (playing) showRow(playing);
+      return;
+    }
+    const lead = selection.lead && clipById.has(selection.lead) ? selection.lead : selectedClipId;
+    const id = stepClipId(clipOrder, lead, to);
+    if (!id) return;
+    if (id !== selectedClipId) void selectClipForEdit(id);
+    showRow(id);
+  };
+
+  /** `false` if the board has not changed. */
+  const queueRemoval = (clipIds: readonly string[]): Promise<boolean> => {
+    cancelPendingNudge();
+    const removal = removalQueueRef.current.then(async () => {
+      let isRemoved = false;
+      try {
+        await invoke('edl_apply_ops', {
+          baseRev: boardRevRef.current,
+          ops: clipIds.map((id) => ({ op: 'remove_clip', clip_id: id })),
+        });
+        isRemoved = true;
+        setErrorCode(null);
+      } catch (err: unknown) {
+        setErrorCode(parseErrorCode(err));
+      }
+      await loadBoard();
+      return isRemoved;
+    });
+    removalQueueRef.current = removal.then(() => {});
+    return removal;
+  };
+
+  const removeClips = (clipIds: readonly string[]): Promise<boolean> => {
+    if (clipIds.length === 0) return Promise.resolve(false);
+    setSelection(NO_SELECTION);
+    if (selectedClipId && clipIds.includes(selectedClipId)) {
+      const next = clipAfterRemoval(clipOrder, clipIds, selectedClipId);
+      if (next) {
+        void selectClipForEdit(next);
+      } else {
+        setSelectedClipId(null);
+        setClipDraftRange(null);
+      }
+    }
+    return queueRemoval(clipIds);
+  };
+
+  const deleteByKey = () => {
+    const playback = boardPlaybackRef.current;
+    const playing = playback?.playingId();
+    if (playback && playing) {
+      setSelection(NO_SELECTION);
+      playback.dispatch({ type: 'removed' });
+      void queueRemoval([playing]);
+      return;
+    }
+    void removeClips(chosenClipIds);
+  };
+
+  const moveClips = (clipIds: readonly string[], direction: -1 | 1) => {
+    const ops = moveBlockOps(clipOrder, clipIds, direction);
+    if (ops.length > 0) void applyBoardOps(ops);
+  };
+
+  const duplicateClips = (clipIds: readonly string[]) => {
+    if (!board) return;
+    const room = MAX_BOARD_CLIPS - board.edl.clips.length;
+    const { ops, leftOut } = duplicateClipOps(board.edl, clipIds, room);
+    if (leftOut > 0) setBoardNotice(t.clipsLeftOut.replace('{n}', String(leftOut)));
+    if (ops.length > 0) void applyBoardOps(ops);
+  };
+
+  const sortClips = () => {
+    const clips = clipOrder.flatMap((id) => clipById.get(id) ?? []);
+    const ops = sortBySourceAndTimeOps(clips);
+    if (ops.length === 0) return;
+    void applyBoardOps(ops).then((isSorted) => isSorted && setBoardNotice(t.boardSorted));
+  };
+
+  const clearBoard = () =>
+    void removeClips(clipOrder).then((isCleared) => isCleared && setBoardNotice(t.boardCleared));
+
+  /** Undo while the board plays ends playing and selects the clip that comes back. */
+  const stepHistory = async (command: 'edl_undo' | 'edl_redo') => {
+    cancelPendingNudge();
+    setClipDraftRange(null);
+    setBoardNotice(null);
+    const playback = boardPlaybackRef.current;
+    const isEndingRun = command === 'edl_undo' && Boolean(playback?.isRunning());
+    if (isEndingRun) {
+      playback?.stop();
+      videoRef.current?.pause();
+    }
+    await removalQueueRef.current;
+    const before = isEndingRun ? await loadBoard() : null;
+    await invoke(command).catch(() => {});
+    if (!before) return;
+    const after = await loadBoard();
+    const restored = after?.edl.sequence.find((id) => !before.edl.sequence.includes(id));
+    if (after && restored) void selectClipRef.current(restored, undefined, after.edl);
+  };
+
+  boardActionsRef.current = {
+    takes: (key) =>
+      key === 'collapse_selection' ? selection.ids.length > 0 : clipOrder.length > 0,
+    select: selectByKey,
+    selectAll: () =>
+      setSelection((prev) => selectionReducer(prev, { type: 'all' }, selectionContext)),
+    collapse: () => setSelection(NO_SELECTION),
+    deleteKey: deleteByKey,
+    move: (direction) => moveClips(chosenClipIds, direction),
+    history: (command) => void stepHistory(command),
+  };
+
+  const dragClip = (draggedId: string) => {
+    const seqSnapshot = clipOrder;
+    let latestTarget: { clipId: string; after: boolean } | null = null;
+    setDraggedClipId(draggedId);
+
+    const onMove = (ev: PointerEvent) => {
+      const rows = document.querySelectorAll<HTMLElement>('[data-clip-id]');
+      let found: { clipId: string; after: boolean } | null = null;
+      for (const row of rows) {
+        const cid = row.dataset.clipId;
+        if (!cid || cid === draggedId) continue;
+        const rect = row.getBoundingClientRect();
+        if (ev.clientY >= rect.top && ev.clientY <= rect.bottom) {
+          found = { clipId: cid, after: ev.clientY > rect.top + rect.height / 2 };
+          break;
+        }
+      }
+      latestTarget = found;
+      setDropTarget(found);
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      setDraggedClipId(null);
+      setDropTarget(null);
+      if (!latestTarget) return;
+      const beforeId = reorderBeforeClipId(
+        seqSnapshot,
+        draggedId,
+        latestTarget.clipId,
+        latestTarget.after,
+      );
+      if (beforeId !== undefined) {
+        void applyBoardOps([{ op: 'move_clip', clip_id: draggedId, before_clip_id: beforeId }]);
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const rowActionsRef = useRef<ClipRowActions | null>(null);
+  rowActionsRef.current = {
+    pick: pickClip,
+    drag: dragClip,
+    move: (clipId, direction) => moveClips([clipId], direction),
+    duplicate: (clipId) => duplicateClips([clipId]),
+    remove: (clipId) => void removeClips([clipId]),
+  };
+  const rowActions = useMemo<ClipRowActions>(
+    () => ({
+      pick: (clipId, how) => rowActionsRef.current?.pick(clipId, how),
+      drag: (clipId) => rowActionsRef.current?.drag(clipId),
+      move: (clipId, direction) => rowActionsRef.current?.move(clipId, direction),
+      duplicate: (clipId) => rowActionsRef.current?.duplicate(clipId),
+      remove: (clipId) => rowActionsRef.current?.remove(clipId),
+    }),
+    [],
+  );
+
+  const clipListFor = (clipIds: readonly string[]): string => {
+    if (!board) return '';
+    const channelOf = (sourceKey: string) =>
+      probedMap[sourceKey]?.channel ?? candidates.find((c) => c.source_key === sourceKey)?.channel;
+    return clipListText(clipListEntries(board.edl, clipIds, channelOf));
+  };
+
+  const copyClipList = () =>
+    void navigator.clipboard.writeText(clipListFor(clipOrder)).then(
+      () => setBoardNotice(t.clipListCopied),
+      () => setErrorCode('INTERNAL_STATE_ERROR'),
+    );
+
+  const startExport = async (onlyClipIds?: readonly string[]) => {
+    if (!board) return;
+    // Taken now: the finished video belongs to the board as it was exported.
+    const isJoined = board.edl.export.mode === 'composite';
+    const list = isJoined ? clipListFor(onlyClipIds ?? clipOrder) : null;
+    try {
+      const { job_id } = await invoke<{ job_id: string }>('export_board', {
+        idempotencyKey: `bd_${board.rev}_${Date.now()}`,
+        baseRev: board.rev,
+        ...(onlyClipIds && { onlyClipIds }),
+      });
+      if (list) setJobClipLists((prev) => keepNewest(prev, job_id, list, KEPT_CLIP_LISTS));
+      setErrorCode(null);
+    } catch (err: unknown) {
+      setErrorCode(parseErrorCode(err));
+    }
+  };
 
   const compositeSettings =
     board?.edl.export.mode === 'composite' ? (board.edl.export.composite ?? null) : null;
@@ -2009,7 +2333,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                           pendingSeekMsRef.current = null;
                           if (playWhenLoadedRef.current) {
                             playWhenLoadedRef.current = false;
-                            void event.currentTarget.play();
+                            startPlaying(event.currentTarget);
                           }
                         }
                       }}
@@ -2566,9 +2890,12 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 </div>
                 <div className="row row-tight">
                   {boardRun && (
-                    <span className="badge mono">
-                      {boardRun.index + 1}/{boardRun.clips.length}
-                    </span>
+                    <>
+                      <span className="badge mono">
+                        {boardRun.index + 1}/{boardRun.clips.length}
+                      </span>
+                      <span className="muted">{t.boardPlayHint}</span>
+                    </>
                   )}
                   <button
                     type="button"
@@ -2583,11 +2910,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     type="button"
                     className="btn-sm"
                     title={`${t.boardUndo} (${bootstrap.os === 'macos' ? '⌘+Z' : 'Ctrl+Z'})`}
-                    onClick={() => {
-                      cancelPendingNudge();
-                      setClipDraftRange(null);
-                      void invoke('edl_undo');
-                    }}
+                    onClick={() => void stepHistory('edl_undo')}
                   >
                     {t.boardUndo}
                   </button>
@@ -2595,11 +2918,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     type="button"
                     className="btn-sm"
                     title={`${t.boardRedo} (${bootstrap.os === 'macos' ? '⌘+Shift+Z' : 'Ctrl+Y'})`}
-                    onClick={() => {
-                      cancelPendingNudge();
-                      setClipDraftRange(null);
-                      void invoke('edl_redo');
-                    }}
+                    onClick={() => void stepHistory('edl_redo')}
                   >
                     {t.boardRedo}
                   </button>
@@ -2607,196 +2926,107 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               </div>
 
               {board && board.edl.sequence.length > 0 ? (
-                <div className="wb-scroll-list">
-                  {board.edl.sequence.map((clipId, index) => {
-                    const clip = board.edl.clips.find((c) => c.clip_id === clipId);
-                    if (!clip) return null;
-                    const src = board.edl.sources.find((s) => s.source_id === clip.source_id);
-                    const sourceKey = src ? `${src.platform}:${src.media_id}` : '';
-                    const thumbToken = sourceKey ? thumbTokenForSourceKey(sourceKey) : null;
-                    const isSelected = selectedClipId === clip.clip_id;
-                    const isDragging = draggedClipId === clip.clip_id;
-                    const dropClass =
-                      dropTarget?.clipId === clip.clip_id
-                        ? dropTarget.after
-                          ? 'clip-drop-after'
-                          : 'clip-drop-before'
-                        : '';
-                    return (
-                      <section
-                        key={clip.clip_id}
-                        data-clip-id={clip.clip_id}
-                        aria-label={clip.label || src?.title || clip.clip_id}
-                        className={`clip-row ${isSelected ? 'clip-row-selected' : ''} ${isDragging ? 'clip-row-dragging' : ''} ${dropClass}`}
+                <>
+                  <div className="row wrap row-tight">
+                    <button type="button" className="btn-ghost btn-sm" onClick={sortClips}>
+                      {t.sortBySource}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-sm btn-danger"
+                      title={t.clearBoardHint}
+                      onClick={clearBoard}
+                    >
+                      {t.clearBoard}
+                    </button>
+                  </div>
+                  {isMultiSelection && (
+                    <div className="selection-bar row wrap row-tight">
+                      <strong role="status">
+                        {t.selectedCount.replace('{n}', String(chosenClipIds.length))} ·{' '}
+                        {formatClock(chosenDurationMs)}
+                      </strong>
+                      <button
+                        type="button"
+                        className="btn-sm btn-danger"
+                        onClick={() => void removeClips(chosenClipIds)}
                       >
-                        <button
-                          type="button"
-                          className="btn-ghost drag-grip"
-                          aria-label={t.dragClipHandle}
-                          title={t.dragClipHandle}
-                          onPointerDown={(event) => {
-                            event.preventDefault();
-                            const draggedId = clip.clip_id;
-                            const seqSnapshot = board.edl.sequence;
-                            let latestTarget: { clipId: string; after: boolean } | null = null;
-                            setDraggedClipId(draggedId);
-
-                            const onMove = (ev: PointerEvent) => {
-                              const rows =
-                                document.querySelectorAll<HTMLElement>('section[data-clip-id]');
-                              let found: { clipId: string; after: boolean } | null = null;
-                              for (const row of rows) {
-                                const cid = row.dataset.clipId;
-                                if (!cid || cid === draggedId) continue;
-                                const rect = row.getBoundingClientRect();
-                                if (ev.clientY >= rect.top && ev.clientY <= rect.bottom) {
-                                  found = {
-                                    clipId: cid,
-                                    after: ev.clientY > rect.top + rect.height / 2,
-                                  };
-                                  break;
-                                }
-                              }
-                              latestTarget = found;
-                              setDropTarget(found);
-                            };
-
-                            const onUp = () => {
-                              window.removeEventListener('pointermove', onMove);
-                              window.removeEventListener('pointerup', onUp);
-                              window.removeEventListener('pointercancel', onUp);
-                              setDraggedClipId(null);
-                              setDropTarget(null);
-                              if (!latestTarget) return;
-                              const beforeId = reorderBeforeClipId(
-                                seqSnapshot,
-                                draggedId,
-                                latestTarget.clipId,
-                                latestTarget.after,
-                              );
-                              if (beforeId !== undefined) {
-                                void applyBoardOps([
-                                  {
-                                    op: 'move_clip',
-                                    clip_id: draggedId,
-                                    before_clip_id: beforeId,
-                                  },
-                                ]);
-                              }
-                            };
-
-                            window.addEventListener('pointermove', onMove);
-                            window.addEventListener('pointerup', onUp);
-                            window.addEventListener('pointercancel', onUp);
-                          }}
-                        >
-                          ⋮⋮
-                        </button>
-                        <strong className="mono muted">#{index + 1}</strong>
-                        <ClipPicture
+                        {t.deleteSelected}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-sm"
+                        onClick={() => duplicateClips(chosenClipIds)}
+                      >
+                        {t.duplicateClip}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-sm"
+                        onClick={() => void startExport(chosenClipIds)}
+                      >
+                        {t.saveSelected}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        onClick={() => setSelection(NO_SELECTION)}
+                      >
+                        {t.selectNone}
+                      </button>
+                    </div>
+                  )}
+                  {/* biome-ignore lint/a11y/useSemanticElements: a table cannot be laid out so. */}
+                  <div
+                    role="grid"
+                    aria-multiselectable="true"
+                    aria-label={t.boardClipsHeading}
+                    className={`wb-scroll-list wb-clip-list ${isMultiSelection ? 'clip-list-multi' : ''}`}
+                  >
+                    {board.edl.sequence.map((clipId, index) => {
+                      const clip = clipById.get(clipId);
+                      if (!clip) return null;
+                      const src = board.edl.sources.find((s) => s.source_id === clip.source_id);
+                      const sourceKey = src ? `${src.platform}:${src.media_id}` : '';
+                      return (
+                        <ClipRow
+                          key={clipId}
+                          clipId={clipId}
+                          number={index + 1}
+                          label={clip.label}
+                          title={src?.title ?? ''}
+                          inMs={clip.in_ms}
+                          outMs={clip.out_ms}
                           os={bootstrap.os}
-                          sprites={clipPictures[sourceKey] ?? []}
-                          atMs={clip.in_ms}
-                          thumbToken={thumbToken}
+                          sprites={clipPictures[sourceKey] ?? NO_SPRITES}
+                          thumbToken={sourceKey ? thumbTokenForSourceKey(sourceKey) : null}
+                          isSelected={chosenSet.has(clipId)}
+                          isCurrent={selectedClipId === clipId}
+                          isDragging={draggedClipId === clipId}
+                          drop={
+                            dropTarget?.clipId === clipId
+                              ? dropTarget.after
+                                ? 'after'
+                                : 'before'
+                              : null
+                          }
+                          isFirst={index === 0}
+                          isLast={index === board.edl.sequence.length - 1}
+                          t={t}
+                          actions={rowActions}
                         />
-                        <div className="clip-info-col">
-                          <button
-                            type="button"
-                            className="clip-title-btn ellipsis"
-                            title={clip.label || src?.title || clip.clip_id}
-                            onClick={() => void selectClipForEdit(clip.clip_id)}
-                          >
-                            {clip.label || src?.title || clip.clip_id}
-                          </button>
-                          <div className="row row-tight muted mono">
-                            <span>
-                              {formatTime(clip.in_ms)}–{formatTime(clip.out_ms)}
-                            </span>
-                            <span className="badge mono">
-                              {formatTime(Math.max(0, clip.out_ms - clip.in_ms))}
-                            </span>
-                          </div>
-                        </div>
-                        <div className="row row-tight">
-                          <button
-                            type="button"
-                            className="btn-ghost btn-sm"
-                            aria-label={t.moveUp}
-                            title={t.moveUp}
-                            disabled={index === 0}
-                            onClick={() =>
-                              void applyBoardOps([
-                                {
-                                  op: 'move_clip',
-                                  clip_id: clip.clip_id,
-                                  before_clip_id: board.edl.sequence[index - 1] ?? null,
-                                },
-                              ])
-                            }
-                          >
-                            ↑
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-ghost btn-sm"
-                            aria-label={t.moveDown}
-                            title={t.moveDown}
-                            disabled={index === board.edl.sequence.length - 1}
-                            onClick={() =>
-                              void applyBoardOps([
-                                {
-                                  op: 'move_clip',
-                                  clip_id: clip.clip_id,
-                                  before_clip_id: board.edl.sequence[index + 2] ?? null,
-                                },
-                              ])
-                            }
-                          >
-                            ↓
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-ghost btn-sm"
-                            title={t.duplicateClip}
-                            onClick={() =>
-                              void applyBoardOps([
-                                {
-                                  op: 'add_clip',
-                                  source: { source_id: clip.source_id },
-                                  in_ms: clip.in_ms,
-                                  out_ms: clip.out_ms,
-                                  label: clip.label || null,
-                                  before_clip_id: board.edl.sequence[index + 1] ?? null,
-                                },
-                              ])
-                            }
-                          >
-                            {t.duplicateClip}
-                          </button>
-                          <button
-                            type="button"
-                            className="btn-ghost btn-sm btn-danger"
-                            aria-label={t.removeClip}
-                            title={t.removeClip}
-                            onClick={() => {
-                              if (selectedClipId === clip.clip_id) {
-                                setSelectedClipId(null);
-                                setClipDraftRange(null);
-                              }
-                              void applyBoardOps([{ op: 'remove_clip', clip_id: clip.clip_id }]);
-                            }}
-                          >
-                            ×
-                          </button>
-                        </div>
-                      </section>
-                    );
-                  })}
-                </div>
+                      );
+                    })}
+                  </div>
+                </>
               ) : (
                 <p className="muted">{t.boardClipsEmpty}</p>
               )}
-
+              {boardNotice && (
+                <p className="muted" role="status">
+                  {boardNotice}
+                </p>
+              )}
               <div className="row wrap row-tight">
                 <button
                   type="button"
@@ -2843,6 +3073,14 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   }
                 >
                   {t.boardExportSrt}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  disabled={!board || board.edl.sequence.length === 0}
+                  onClick={copyClipList}
+                >
+                  {t.copyClipList}
                 </button>
               </div>
             </section>
@@ -3151,17 +3389,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   type="button"
                   className="btn-primary btn-block"
                   disabled={board.edl.sequence.length === 0}
-                  onClick={async () => {
-                    try {
-                      await invoke('export_board', {
-                        idempotencyKey: `bd_${board.rev}_${Date.now()}`,
-                        baseRev: board.rev,
-                      });
-                      setErrorCode(null);
-                    } catch (err: unknown) {
-                      setErrorCode(parseErrorCode(err));
-                    }
-                  }}
+                  onClick={() => void startExport()}
                 >
                   {t.exportClip}
                 </button>
@@ -3171,6 +3399,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
             <JobList
               jobs={boardJobs}
               progressById={jobProgressById}
+              clipLists={jobClipLists}
               locale={bootstrap.locale}
               t={t}
               onCancel={(jobId) => void invoke('job_cancel', { jobId })}
@@ -3188,9 +3417,13 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 // Before the call, so that an error of the new job is not cleared.
                 setErrorCode(null);
                 try {
-                  await invoke('job_retry_failed', {
+                  const retried = await invoke<{ job_id: string }>('job_retry_failed', {
                     idempotencyKey: `retry_${jobId}_${Date.now()}`,
                     jobId,
+                  });
+                  setJobClipLists((prev) => {
+                    const list = prev[jobId];
+                    return list ? keepNewest(prev, retried.job_id, list, KEPT_CLIP_LISTS) : prev;
                   });
                 } catch (err: unknown) {
                   setErrorCode(parseErrorCode(err));

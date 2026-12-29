@@ -336,7 +336,15 @@ fn ffmpeg_cases() -> Cases {
         case("clip, blur, HDR", clip(&hdr, &cut, Fit::BlurPad, ntsc)),
         case(
             "joined clips",
-            ffmpeg::join_clips(Path::new("<job>/list.txt"), mp4),
+            ffmpeg::join_clips(Path::new("<job>/list.txt"), None, mp4),
+        ),
+        case(
+            "joined clips, with chapters",
+            ffmpeg::join_clips(
+                Path::new("<job>/list.txt"),
+                Some(Path::new("<job>/chapters.txt")),
+                mp4,
+            ),
         ),
         case("decode check", ffmpeg::decode_check(mp4)),
         case(

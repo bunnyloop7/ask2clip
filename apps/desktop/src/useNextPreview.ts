@@ -185,6 +185,11 @@ export function useStreamWaveform(
   }, [source, isResting, currentMs, waveformJobIdRef]);
 }
 
+/** A pause or another video that comes before the first frame rejects `play()`: not an error. */
+export function startPlaying(video: HTMLVideoElement): void {
+  video.play().catch(() => {});
+}
+
 /** A closed window is only hidden, and would play on where nobody can stop it. */
 export function usePauseOnClose(
   videoRef: { readonly current: HTMLVideoElement | null },

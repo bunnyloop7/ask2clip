@@ -32,6 +32,10 @@ export interface BoardPlaybackContext {
   /** Drops a load that did not lead to playing. */
   abandonLoad: () => void;
   prepare: (clipId: string, isCurrent: () => boolean) => void;
+  /** Silences the clip that plays, before a jump within the board or after a removal. */
+  interrupt: () => void;
+  /** The last clip of the run was removed. `clipId` is the one before it. */
+  onLastRemoved: (clipId: string | null) => void;
   onEnd: () => void;
   onTimeout: () => void;
 }
@@ -56,12 +60,16 @@ export function useBoardPlayback(context: BoardPlaybackContext) {
       setRun(step.run);
       window.clearTimeout(watchdogRef.current);
       const current = step.run;
+      if (event.type === 'next' || event.type === 'previous' || event.type === 'removed') {
+        contextRef.current.interrupt();
+      }
       if (!current || !step.playId) {
         // After the last clip the player stays where it stopped.
         if (event.type === 'stop' || event.type === 'board') {
           contextRef.current.selectionPlayback.cancel();
         }
         contextRef.current.onEnd();
+        if (event.type === 'removed') contextRef.current.onLastRemoved(step.selectId ?? null);
         return;
       }
       watch();
@@ -87,6 +95,8 @@ export function useBoardPlayback(context: BoardPlaybackContext) {
       fail,
       stop: () => dispatch({ type: 'stop' }),
       isRunning: () => runRef.current !== null,
+      /** The clip of the run, also before the workbench shows it. */
+      playingId: () => runRef.current?.clips[runRef.current.index]?.id ?? null,
       /** Call when the player has moved on. */
       progress() {
         if (runRef.current && contextRef.current.selectionPlayback.isActive()) watch();

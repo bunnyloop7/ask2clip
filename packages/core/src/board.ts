@@ -64,6 +64,8 @@ export interface BoardRunClip {
 export interface BoardRun {
   clips: readonly BoardRunClip[];
   index: number;
+  /** Clips that were removed during the run. The board may still show them for a moment. */
+  removed?: readonly string[];
 }
 
 export type BoardRunEvent =
@@ -71,6 +73,10 @@ export type BoardRunEvent =
   | { type: 'ended' }
   /** The clip cannot be played. It is skipped. */
   | { type: 'failed' }
+  | { type: 'next' }
+  | { type: 'previous' }
+  /** The clip that plays is being removed from the board. */
+  | { type: 'removed' }
   | { type: 'stop' }
   | { type: 'board'; clips: readonly BoardRunClip[] };
 
@@ -78,6 +84,8 @@ export interface BoardStep {
   run: BoardRun | null;
   /** The clip to load and play now. */
   playId: string | null;
+  /** The clip to select, after the last one of the run was removed. */
+  selectId?: string | null;
 }
 
 export function boardClipsInOrder(edl: {
@@ -91,9 +99,14 @@ export function boardClipsInOrder(edl: {
   });
 }
 
-function playAt(clips: readonly BoardRunClip[], index: number): BoardStep {
+function playAt(
+  clips: readonly BoardRunClip[],
+  index: number,
+  removed?: readonly string[],
+): BoardStep {
   const clip = clips[index];
-  return clip ? { run: { clips, index }, playId: clip.id } : { run: null, playId: null };
+  if (!clip) return { run: null, playId: null };
+  return { run: { clips, index, ...(removed && { removed }) }, playId: clip.id };
 }
 
 export function nextBoardStep(run: BoardRun | null, event: BoardRunEvent): BoardStep {
@@ -107,13 +120,24 @@ export function nextBoardStep(run: BoardRun | null, event: BoardRunEvent): Board
     );
   }
   if (run && (event.type === 'ended' || event.type === 'failed')) {
-    return playAt(run.clips, run.index + 1);
+    return playAt(run.clips, run.index + 1, run.removed);
+  }
+  if (run && (event.type === 'next' || event.type === 'previous')) {
+    const index = run.index + (event.type === 'next' ? 1 : -1);
+    return run.clips[index] ? playAt(run.clips, index, run.removed) : { run, playId: null };
+  }
+  if (run && event.type === 'removed') {
+    const gone = run.clips[run.index]?.id ?? '';
+    const left = run.clips.filter((clip) => clip.id !== gone);
+    if (run.index < left.length) return playAt(left, run.index, [...(run.removed ?? []), gone]);
+    return { run: null, playId: null, selectId: left.at(-1)?.id ?? null };
   }
   if (run && event.type === 'board') {
+    const clips = event.clips.filter((clip) => !run.removed?.includes(clip.id));
     const isSame =
-      run.clips.length === event.clips.length &&
+      run.clips.length === clips.length &&
       run.clips.every((clip, i) => {
-        const now = event.clips[i];
+        const now = clips[i];
         return now?.id === clip.id && now.in_ms === clip.in_ms && now.out_ms === clip.out_ms;
       });
     if (isSame) return { run, playId: null };

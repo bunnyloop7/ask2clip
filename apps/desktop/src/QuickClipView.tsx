@@ -82,6 +82,7 @@ import {
 import {
   type PreviewReadyEvent,
   type PreviewWaveformEvent,
+  startPlaying,
   useNextPreview,
   usePauseOnClose,
   useStreamWaveform,
@@ -386,7 +387,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       playWhenLoadedRef.current = false;
       if (video) {
         video.currentTime = Math.max(0, (clamped - mediaOriginMs) / 1000);
-        if (isPlaying && video.paused) void video.play();
+        if (isPlaying && video.paused) startPlaying(video);
       }
     },
     [
@@ -1039,7 +1040,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           selectionPlayback.cancel();
           if (previewPendingRef.current && pendingSeekMsRef.current !== null) {
             playWhenLoadedRef.current = !playWhenLoadedRef.current;
-          } else if (el.paused) void el.play();
+          } else if (el.paused) startPlaying(el);
           else el.pause();
           break;
         }
@@ -1572,7 +1573,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                   pendingSeekMsRef.current = null;
                   if (playWhenLoadedRef.current) {
                     playWhenLoadedRef.current = false;
-                    void event.currentTarget.play();
+                    startPlaying(event.currentTarget);
                   }
                 }
               }}

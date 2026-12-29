@@ -606,13 +606,24 @@ pub fn clip_list(rate: FrameRate, clips: &[u64]) -> String {
     list
 }
 
-/// Stage C: joins the clips of a composite.
-pub fn join_clips(list: &Path, output: &Path) -> Args {
-    common()
+/// Stage C: joins the clips of a composite. `chapters` is an FFmpeg metadata file.
+pub fn join_clips(list: &Path, chapters: Option<&Path>, output: &Path) -> Args {
+    let input = common()
         .with(["-f", "concat", "-safe", "1"])
-        .option("-i", list)
-        .with(["-map", "0:v:0", "-map", "0:a:0"])
-        .without_tags()
+        .option("-i", list);
+    let streams = ["-map", "0:v:0", "-map", "0:a:0"];
+    let mapped = match chapters {
+        None => input.with(streams).without_tags(),
+        // `-map_metadata -1` would drop the titles of the chapters too. Only those of the file
+        // and of its streams are left out.
+        Some(file) => input
+            .with(["-f", "ffmetadata"])
+            .option("-i", file)
+            .with(streams)
+            .with(["-map_metadata:g", "-1", "-map_metadata:s", "-1"])
+            .with(["-map_chapters", "1"]),
+    };
+    mapped
         .with(["-c:v", "copy", "-video_track_timescale", TIME_SCALE])
         .with(["-c:a", "aac", "-b:a", "192k"])
         .output(output)

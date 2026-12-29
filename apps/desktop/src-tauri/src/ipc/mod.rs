@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ask2clip_core::ai_runtime::{BackendGateStatus, execute_mode1_blocking};
-use ask2clip_core::board::{BoardApplyResult, BoardOp, BoardView, RecoverAction};
+use ask2clip_core::board::{BoardApplyResult, BoardOp, BoardView, RecoverAction, clips_to_export};
 use ask2clip_core::composite::{CompositeClipInput, CompositeExportParams, run_composite_export};
 use ask2clip_core::doctor::plan::{DoctorAction, DoctorPlanPreview, filtered_manager_env};
 use ask2clip_core::dto::{
@@ -1940,6 +1940,7 @@ pub fn export_board(
     state: State<'_, AppState>,
     idempotency_key: String,
     base_rev: u64,
+    only_clip_ids: Option<Vec<String>>,
 ) -> Result<Value, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
     state.require_onboarding()?;
@@ -1951,13 +1952,7 @@ pub fn export_board(
             detail_redacted: "board revision changed; reload before exporting".into(),
         });
     }
-    if edl.sequence.is_empty() {
-        return Err(AppError {
-            code: ErrorCode::RangeInvalid,
-            retryable: false,
-            detail_redacted: "board has no clips to export".into(),
-        });
-    }
+    let wanted = clips_to_export(&edl.sequence, only_clip_ids.as_deref())?;
     let tools = state.resolve_tool_runtime()?;
     let paths = state.storage_paths();
     let output_dir = state.resolve_output_dir();
@@ -1966,7 +1961,8 @@ pub fn export_board(
     let mut clip_inputs: Vec<(QuickExportParams, CompositeClipInput)> = Vec::new();
     let mut snap_items: Vec<JobSnapshotItem> = Vec::new();
 
-    for (idx, clip_id) in edl.sequence.iter().enumerate() {
+    // Numbered after the choice, because a retry finds its clips by these numbers.
+    for (idx, clip_id) in wanted.iter().enumerate() {
         let clip = edl
             .clips
             .iter()

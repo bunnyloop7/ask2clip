@@ -101,6 +101,14 @@ export function ShortcutsModal({
           { keys: os === 'macos' ? '⌘+Shift+Z' : 'Ctrl+Y', label: t.boardRedo },
           { keys: `${alt}+↑ / ↓`, label: t.shortcutMoveClip },
           { keys: 'Delete', label: t.removeClip },
+          { keys: '↑ / ↓', label: t.shortcutSelectClip },
+          { keys: 'Home / End', label: t.shortcutSelectEnds },
+          { keys: 'Shift+↑ / ↓', label: t.shortcutExtendSelection },
+          { keys: `${mod}+Click`, label: t.shortcutToggleClip },
+          { keys: 'Shift+Click', label: t.shortcutSelectRange },
+          { keys: `${mod}+A`, label: t.shortcutSelectAll },
+          { keys: 'Esc', label: t.shortcutCollapseSelection },
+          { keys: 'Delete / ↑ ↓', label: t.shortcutBoardPlaying },
           { keys: `${mod}+V`, label: t.shortcutPasteRanges },
         ];
 

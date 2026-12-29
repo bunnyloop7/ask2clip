@@ -1120,6 +1120,50 @@ kbd {
   background: var(--accent-soft);
 }
 
+/* The clip that is open in the player, which need not be one of the selected ones. */
+.clip-row-current {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.board-clip {
+  gap: 6px;
+  /* A Shift click selects rows, not their text. */
+  user-select: none;
+}
+
+.board-clip .btn-sm {
+  padding-inline: 6px;
+}
+
+.clip-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Hidden to the eye only: it stays in the tab order and known to a screen reader. */
+.clip-check {
+  opacity: 0;
+}
+
+.clip-list-multi .clip-check,
+.board-clip:hover .clip-check,
+.board-clip:focus-within .clip-check {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .clip-check {
+    opacity: 1;
+  }
+}
+
+.selection-bar {
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+}
+
 .candidate-open {
   display: flex;
   flex: 1;
@@ -1209,6 +1253,10 @@ kbd {
   .wb-rail {
     position: sticky;
     top: 10px;
+    /* A long clip list must not push the export settings out of reach. */
+    align-content: start;
+    max-height: calc(100vh - 20px);
+    overflow-y: auto;
   }
 }
 
@@ -1219,6 +1267,12 @@ kbd {
   overflow-y: auto;
   padding-right: 2px;
   grid-template-columns: minmax(0, 1fr);
+}
+
+/* Five clips and more at the smallest window, and more of them in a larger one. */
+.wb-clip-list {
+  max-height: clamp(340px, calc(100vh - 420px), 900px);
+  align-content: start;
 }
 
 .wb-notices-scroll {
@@ -1311,9 +1365,6 @@ kbd {
 .clip-info-col .badge {
   min-height: 0;
   padding-block: 0;
-}
-
-.clip-info-col .row > span {
   white-space: nowrap;
 }
 
@@ -1564,6 +1615,10 @@ kbd {
   .cue-active {
     outline: 2px solid Highlight;
     outline-offset: -2px;
+  }
+
+  .clip-row-current {
+    border-left: 4px solid Highlight;
   }
 
   .cue-in-range {

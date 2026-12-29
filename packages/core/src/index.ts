@@ -1,4 +1,5 @@
 export * from './board';
+export * from './clip-list';
 export * from './errors';
 export * from './errors/qc';
 export type * from './generated/contracts';
@@ -11,6 +12,7 @@ export * from './recent';
 export * from './review';
 export * from './scene';
 export * from './search';
+export * from './selection';
 export * from './shortcuts';
 export * from './time';
 export * from './timeline';

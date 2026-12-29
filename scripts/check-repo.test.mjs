@@ -6,6 +6,7 @@ import { expect, test } from 'vitest';
 import {
   checkCoreTree,
   checkDocs,
+  checkEncoding,
   checkFiles,
   checkGeneratedTypes,
   checkI18nCatalogs,
@@ -54,6 +55,13 @@ test.each([
   ['docs/a.md', 'C:\\Users\\<name>\\x, /home/<name>, https://example.com/home/alice, task-list'],
 ])('private data: allows %s', (file, text) => {
   expect(checkPrivateData(one(file, text))).toEqual([]);
+});
+
+test('encoding: finds what is left of a broken character', () => {
+  const broken = String.fromCharCode(0xfffd);
+  expect(checkEncoding(one('a.tsx', `ok ×\n<b>${broken}${broken}</b>\n`))).toEqual([
+    'a.tsx:2 broken character',
+  ]);
 });
 
 test.each([

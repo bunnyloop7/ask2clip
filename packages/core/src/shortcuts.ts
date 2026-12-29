@@ -1,7 +1,8 @@
 import type { Os } from './generated/contracts';
 
 export type ShortcutScope = 'quick' | 'workbench';
-export type ShortcutTargetKind = 'none' | 'text_input' | 'interactive';
+/** A `button` needs Enter, Space and the sideways arrows, but not the keys of the clip list. */
+export type ShortcutTargetKind = 'none' | 'text_input' | 'button' | 'interactive';
 
 export interface KeyInput {
   code: string;
@@ -32,6 +33,9 @@ export type ShortcutAction =
   | { kind: 'export_now' }
   | { kind: 'delete_clip' }
   | { kind: 'move_clip'; direction: -1 | 1 }
+  | { kind: 'select_clip'; to: 'previous' | 'next' | 'first' | 'last'; extend: boolean }
+  | { kind: 'select_all_clips' }
+  | { kind: 'collapse_selection' }
   | { kind: 'undo' }
   | { kind: 'redo' }
   | { kind: 'play_board' }
@@ -78,25 +82,38 @@ export function resolveShortcut(
     ) {
       return { kind: 'redo' };
     }
+    if (primaryMod && !input.altKey && !input.shiftKey && input.code === 'KeyA') {
+      return { kind: 'select_all_clips' };
+    }
     if (input.altKey && !input.ctrlKey && !input.metaKey && !input.shiftKey) {
       if (input.code === 'ArrowUp') return { kind: 'move_clip', direction: -1 };
       if (input.code === 'ArrowDown') return { kind: 'move_clip', direction: 1 };
     }
   }
 
+  const isOfControl =
+    input.code === 'Enter' ||
+    input.code === 'Space' ||
+    input.code === 'ArrowLeft' ||
+    input.code === 'ArrowRight';
+  if (input.targetKind === 'button' && isOfControl) return null;
   if (
     input.targetKind === 'interactive' &&
-    (input.code === 'Enter' ||
-      input.code === 'Space' ||
-      input.code === 'ArrowLeft' ||
-      input.code === 'ArrowRight' ||
+    (isOfControl ||
       input.code === 'ArrowUp' ||
-      input.code === 'ArrowDown')
+      input.code === 'ArrowDown' ||
+      input.code === 'Home' ||
+      input.code === 'End')
   ) {
     return null;
   }
 
   if (!noMod) return null;
+
+  const select = (
+    to: 'previous' | 'next' | 'first' | 'last',
+    extend = false,
+  ): ShortcutAction | null => (scope === 'workbench' ? { kind: 'select_clip', to, extend } : null);
 
   if (input.shiftKey) {
     switch (input.code) {
@@ -118,6 +135,10 @@ export function resolveShortcut(
         return { kind: 'play_selection', edgeOnly: true };
       case 'Space':
         return scope === 'workbench' ? { kind: 'play_board' } : null;
+      case 'ArrowUp':
+        return select('previous', true);
+      case 'ArrowDown':
+        return select('next', true);
       default:
         return null;
     }
@@ -156,6 +177,16 @@ export function resolveShortcut(
       return scope === 'quick' ? { kind: 'save_picture' } : null;
     case 'Enter':
       return scope === 'quick' ? { kind: 'export_now' } : null;
+    case 'ArrowUp':
+      return select('previous');
+    case 'ArrowDown':
+      return select('next');
+    case 'Home':
+      return select('first');
+    case 'End':
+      return select('last');
+    case 'Escape':
+      return scope === 'workbench' ? { kind: 'collapse_selection' } : null;
     case 'Delete':
     case 'Backspace':
       return scope === 'workbench' ? { kind: 'delete_clip' } : null;

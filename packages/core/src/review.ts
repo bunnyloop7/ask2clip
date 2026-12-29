@@ -123,8 +123,9 @@ export function isCanonicalSourceUrl(platform: Platform, url: string): boolean {
   }
 }
 
-export function formatCitation(
-  source: Pick<SourceInfo, 'platform' | 'url' | 'title' | 'channel'>,
+/** The address of the source, at `atMs` where the platform takes a time. */
+export function sourceLink(
+  source: Pick<SourceInfo, 'platform' | 'url'>,
   atMs?: number | null,
 ): string | null {
   if (!isCanonicalSourceUrl(source.platform, source.url)) return null;
@@ -138,6 +139,15 @@ export function formatCitation(
   ) {
     link = `${source.url}&t=${Math.floor(atMs / 1000)}`;
   }
+  return link;
+}
+
+export function formatCitation(
+  source: Pick<SourceInfo, 'platform' | 'url' | 'title' | 'channel'>,
+  atMs?: number | null,
+): string | null {
+  const link = sourceLink(source, atMs);
+  if (link === null) return null;
   const parts = [
     sanitizeInlineText(source.title),
     source.channel ? sanitizeInlineText(source.channel) : '',

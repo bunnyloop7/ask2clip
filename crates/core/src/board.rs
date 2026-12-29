@@ -15,6 +15,32 @@ use crate::storage::{StoragePaths, now_compact_timestamp};
 
 pub const MAX_UNDO_HISTORY: usize = 200;
 
+/// The clips of an export, in the order of the board. `only` limits it to some of them.
+pub fn clips_to_export(
+    sequence: &[String],
+    only: Option<&[String]>,
+) -> Result<Vec<String>, AppError> {
+    let invalid = |detail: &str| AppError {
+        code: ErrorCode::RangeInvalid,
+        retryable: false,
+        detail_redacted: detail.into(),
+    };
+    let clips: Vec<String> = match only {
+        None => sequence.to_vec(),
+        Some(ids) => {
+            if ids.iter().any(|id| !sequence.contains(id)) {
+                return Err(invalid("clip is not on the board"));
+            }
+            let is_wanted = |id: &&String| ids.contains(id);
+            sequence.iter().filter(is_wanted).cloned().collect()
+        }
+    };
+    if clips.is_empty() {
+        return Err(invalid("board has no clips to export"));
+    }
+    Ok(clips)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RecoverAction {
@@ -729,5 +755,25 @@ mod tests {
         assert!(!corrupted_mgr.is_corrupted());
         assert!(recovered.edl.schema == "ask2clip/clip-edl");
         let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn some_clips_of_the_board_are_exported_in_its_order() {
+        let sequence = ["a", "b", "c"].map(String::from).to_vec();
+        let ids = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(clips_to_export(&sequence, None).unwrap(), sequence);
+        let only = ids(&["c", "a", "c"]);
+        assert_eq!(
+            clips_to_export(&sequence, Some(&only)).unwrap(),
+            ids(&["a", "c"])
+        );
+        for only in [ids(&["a", "x"]), ids(&[])] {
+            let error = clips_to_export(&sequence, Some(&only)).unwrap_err();
+            assert_eq!(error.code, ErrorCode::RangeInvalid);
+        }
+        assert_eq!(
+            clips_to_export(&[], None).unwrap_err().code,
+            ErrorCode::RangeInvalid
+        );
     }
 }

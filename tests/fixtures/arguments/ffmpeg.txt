@@ -895,6 +895,46 @@ aac
 +faststart
 <job>/out.mp4
 
+# joined clips, with chapters
+-nostdin
+-hide_banner
+-v
+error
+-y
+-progress
+pipe:1
+-f
+concat
+-safe
+1
+-i
+<job>/list.txt
+-f
+ffmetadata
+-i
+<job>/chapters.txt
+-map
+0:v:0
+-map
+0:a:0
+-map_metadata:g
+-1
+-map_metadata:s
+-1
+-map_chapters
+1
+-c:v
+copy
+-video_track_timescale
+120000
+-c:a
+aac
+-b:a
+192k
+-movflags
++faststart
+<job>/out.mp4
+
 # decode check
 -nostdin
 -hide_banner

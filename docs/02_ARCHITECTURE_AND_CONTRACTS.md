@@ -454,7 +454,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `ai_submit` | 공통 | `{ preview_id }` → `request_id` | 게이트 재검사. `preview_id`는 1회용(문서 03 §5.6). **백엔드 사용 동의**는 `workbench`에서 `ai_set_consent`로 한 번 하고, **이번 전송의 승인**은 미리보기를 본 뒤 이 명령을 부르는 것으로 한다. 동의가 없으면 `AI_CONSENT_REQUIRED`이며 `quick`은 설정 화면 링크를 보여 준다 |
 | `ai_get_result` | 공통 | `{ request_id }` → `AiResult` | 검증을 통과한 결과만. Mode 1 원시 응답에 사용량이 있으면 `actual_usage` 반환 |
 | `ai_cancel` | 공통 | `{ request_id }` | |
-| `export_board` | workbench | `{ idempotency_key, base_rev }` → `{ job_id, resolved_export }` | 설정은 EDL `export`가 정본. `base_rev`가 다르면 `EDL_REVISION_CONFLICT`, 빈 `sequence`는 `RANGE_INVALID` |
+| `export_board` | workbench | `{ idempotency_key, base_rev, only_clip_ids? }` → `{ job_id, resolved_export }` | 설정은 EDL `export`가 정본. `base_rev`가 다르면 `EDL_REVISION_CONFLICT`, 빈 `sequence`는 `RANGE_INVALID`. `only_clip_ids`가 있으면 그 클립만 보드 순서대로 같은 저장 방식으로 내보내며(EDL은 그대로), 보드에 없는 ID나 빈 목록은 `RANGE_INVALID` |
 | `job_list` | 공통 | → `JobSummary[]` | 창을 다시 열었을 때 상태 복원. `quick`은 자기 Job만 |
 | `job_retry_failed` | 공통 | `{ idempotency_key, job_id }` → `{ job_id, parent_job_id }` | `FAILED`·`PARTIALLY_COMPLETED` 내보내기 Job의 완료되지 않은 항목만 같은 종류·원래 스냅샷의 새 Job으로 생성(메모리 세션 범위). `quick`은 `quick_export`, `workbench`는 보드 Job만 가능하고 그 밖은 `WINDOW_NOT_ALLOWED` |
 | `job_cancel` | 공통 | `{ job_id }` | |
@@ -724,6 +724,7 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
 - 클립 소리의 양 끝은 5ms(240표본) 동안 `afade`로 0에서 올리고 0으로 내린다. 파형 중간에서 잘린 곳의 '딱' 소리를 막는다. 같은 소스를 끊김 없이 이어 붙인 경계(앞 클립의 끝 = 뒤 클립의 시작)에는 넣지 않는다. 길이와 표본 수는 바뀌지 않는다.
 - 중간 파일: MOV 컨테이너, H.264(High) 고품질, GOP `round(2 × NUM / DEN)`프레임, **`-video_track_timescale 120000`**(허용 프레임레이트 8종 `24000/1001`·`24`·`25`·`30000/1001`·`30`·`50`·`60000/1001`·`60` 모두의 프레임 길이가 정확한 정수 틱 `5005`·`5000`·`4800`·`4004`·`4000`·`2400`·`2002`·`2000`으로 나눠지는 최소 공통 타임스케일, 문서 04 §6 실측), PCM 16비트. 모든 클립이 같은 인코더와 파라미터를 써야 Stage C에서 영상 스트림 복사가 가능하다. 인코더는 합본 시작 때 하나로 고정하고 중간에 바꾸지 않는다.
 - Stage C: 작업 폴더 안의 상대 파일명(`clip_000.mov` 형식)과 클립마다 `duration <초>`를 담은 목록 파일로 concat demuxer(`-safe 1`)를 실행하고 `-c:v copy -video_track_timescale 120000 -c:a aac -b:a 192k -movflags +faststart`로 마무리한다. `duration`은 누적 프레임 위치를 소수 6자리 초로 반올림한 값의 차이다. 빼면 FFmpeg가 영상보다 최대 1표본 긴 소리를 클립 길이로 써서 다음 클립의 프레임 간격이 1틱 어긋난다(문서 04 §6.5).
+- **Stage C 챕터**: 클립마다 챕터 하나를 넣는다. 시작은 누적 프레임 수(`TIMEBASE=den/num`), 제목은 클립 이름, 없으면 원본 제목이며 120자(UTF-8 255바이트) 이내로 자른다. 같은 소스가 끊김 없이 이어지고 제목이 같은 연속 클립은 한 챕터다. 챕터가 하나뿐이면 넣지 않는다. `;FFMETADATA1` 파일(`=`·`;`·`#`·`\`·줄바꿈 이스케이프)을 두 번째 입력으로 주고 `-map_chapters 1`로 옮긴다. 이때 `-map_metadata -1`은 챕터 제목까지 지우므로 `-map_metadata:g -1 -map_metadata:s -1`로 파일·스트림 태그만 지운다. 영상은 다시 인코딩하지 않으며 `+faststart`도 그대로다.
 - **인코더 선택**: `libx264`를 우선 쓰고, 없으면 OS 하드웨어·시스템 인코더(macOS `h264_videotoolbox`, Windows `h264_nvenc`/`h264_qsv`/`h264_amf`/`h264_mf`)로 폴백한다. 모두 없으면 `ENCODER_UNAVAILABLE`.
   - **긴 작업은 하드웨어를 먼저 쓴다.** 가로 × 세로 × 프레임 수가 80억(1080p60 약 64초, 4K60 약 16초)을 넘으면 동작이 확인된 `h264_nvenc`를 먼저 쓰고, 실패하면(취소 제외) `libx264`로 처음부터 다시 한다. 합본은 모든 클립을 같은 인코더로 다시 만든다. 다른 하드웨어 인코더는 `libx264`와 속도·크기·화질을 비교하지 않아 먼저 쓰지 않는다.
   - **파일 크기 제한**(`target_size`)은 `libx264`만 쓴다. 비트레이트 = 목표 크기 ÷ 길이에서 소리와 컨테이너 몫을 뺀 값이고, 화질이 무너지지 않게 해상도를 함께 낮춘다. `-preset fast -b:v <V> -maxrate <2V> -bufsize <4V> -pass 1|2`로 2-pass 인코딩한 뒤 실제 크기를 확인하고, 넘으면 비트레이트를 줄여 최대 3번 시도한다.

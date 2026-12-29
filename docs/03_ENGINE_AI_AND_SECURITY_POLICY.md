@@ -185,6 +185,7 @@
 | 합본 Stage B | `-ss <첫 프레임 시각> -i <소스> -filter_complex "[0:v:0]<FIT>,<POST>[v];[0:a:0]<AUD>[a]" -map [v] -map [a] -map_metadata -1 -map_chapters -1 <인코더 인자> -g <GOP> -video_track_timescale 120000 -c:a pcm_s16le clip_NNN.mov` |
 | 합본 Stage B (소리 없는 소스) | 위에 `-f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000`을 두 번째 입력으로 넣고 오디오 그래프를 `[1:a:0]atrim=end_sample=<S>[a]`로 바꿈 |
 | 합본 Stage C | `-f concat -safe 1 -i list.txt -map 0:v:0 -map 0:a:0 -map_metadata -1 -map_chapters -1 -c:v copy -video_track_timescale 120000 -c:a aac -b:a 192k -movflags +faststart <결과>` |
+| 합본 Stage C (챕터 2개 이상) | 위에서 `-i list.txt` 뒤에 `-f ffmetadata -i chapters.txt`를 넣고 `-map_metadata -1 -map_chapters -1`을 `-map_metadata:g -1 -map_metadata:s -1 -map_chapters 1`로 바꿈(문서 02 §6.2) |
 | 디코딩 검사 | `-xerror -i <결과> -map 0:v:0 -map 0:a:0? -f null -`(소리 파일은 `-map 0:a:0`만) |
 | 미리보기 프록시 | `-i <소스> MAP -vf <COLOR 변환을 포함한 scale=W:H>,setsar=1,format=yuv420p -fps_mode passthrough -enc_time_base:v 1:120000 <프록시 인코더 인자> -g 30 -c:a aac -b:a 128k -ac 2 -movflags +faststart <프록시>` |
 | MKV → WebM 다시 담기 | `-i <소스.mkv> MAP -c copy <미리보기.webm>` |

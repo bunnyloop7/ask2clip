@@ -6,6 +6,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use ask2clip_core::composite::{ChapterClip, chapter_metadata};
 use ask2clip_core::dto::ErrorCode;
 use ask2clip_core::edl::Fit;
 use ask2clip_core::engine::Args;
@@ -503,6 +504,37 @@ fn pauses_are_found_in_quiet_and_loud_material() {
     assert_eq!(find_in(&short, 0), []);
 }
 
+/// Every chapter begins on the frame of its clip and keeps its title, and the file has no other
+/// tags of its own.
+fn check_chapters(file: &Path, rate: FrameRate, titles: &[String], lengths: &[u64]) {
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-of",
+            "json",
+            "-show_chapters",
+            "-show_format",
+        ])
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(probe.status.success(), "{probe:?}");
+    let probe: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let chapters = probe["chapters"].as_array().unwrap();
+    assert_eq!(chapters.len(), titles.len(), "{probe}");
+    let mut frames = 0;
+    for ((chapter, title), length) in chapters.iter().zip(titles).zip(lengths) {
+        assert_eq!(chapter["tags"]["title"], title.as_str(), "{chapter}");
+        let start: f64 = chapter["start_time"].as_str().unwrap().parse().unwrap();
+        let expected = (frames * u64::from(rate.den())) as f64 / f64::from(rate.num());
+        // An MP4 keeps chapter times in milliseconds.
+        assert!((start - expected).abs() <= 0.001, "{start} {expected}");
+        frames += length;
+    }
+    assert_eq!(probe["format"]["tags"]["title"], serde_json::Value::Null);
+}
+
 /// Joins parts of the files and checks the row "composite" of docs/02 §6.3.
 fn check_composite(name: &str, encoder: Encoder, canvas: Canvas, clips: &[(&str, (u64, u64))]) {
     let job = job(name);
@@ -549,7 +581,25 @@ fn check_composite(name: &str, encoder: Encoder, canvas: Canvas, clips: &[(&str,
     let list = job.join("list.txt");
     fs::write(&list, ffmpeg::clip_list(rate, &lengths)).unwrap();
     let output = job.join("joined.mp4");
-    ffmpeg_run(ffmpeg::join_clips(&list, &output));
+    let titles: Vec<String> = (0..lengths.len())
+        .map(|index| format!("part {index}; a=b #\\ \u{ac00}"))
+        .collect();
+    let marks: Vec<ChapterClip<'_>> = titles
+        .iter()
+        .zip(&lengths)
+        .map(|(label, &frames)| ChapterClip {
+            label,
+            source_title: "",
+            source_key: "",
+            in_ms: 0,
+            out_ms: 0,
+            frames,
+        })
+        .collect();
+    let chapters = job.join("chapters.txt");
+    fs::write(&chapters, chapter_metadata(rate, &marks).unwrap()).unwrap();
+    ffmpeg_run(ffmpeg::join_clips(&list, Some(&chapters), &output));
+    check_chapters(&output, rate, &titles, &lengths);
 
     let samples = rate.sample_at(total);
     let result = check_encoded(output, true, total, samples * 1000 / 48);

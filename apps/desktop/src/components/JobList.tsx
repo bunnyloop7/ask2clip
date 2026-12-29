@@ -7,6 +7,8 @@ export interface JobListProps {
   progressById: Readonly<Record<string, JobProgressView>>;
   /** What a job is about, as long as it has no output file. */
   labels?: Readonly<Record<string, string>>;
+  /** The clip list of a joined video as text, by job id. */
+  clipLists?: Readonly<Record<string, string>>;
   locale: Locale;
   t: MessageCatalog;
   onCancel: (jobId: string) => void;
@@ -24,6 +26,7 @@ export function JobList({
   jobs,
   progressById,
   labels,
+  clipLists,
   ranges,
   onRetryFailed,
   onAdjustRange,
@@ -36,6 +39,7 @@ export function JobList({
       key={job.job_id}
       job={job}
       label={labels?.[job.job_id]}
+      clipList={clipLists?.[job.job_id]}
       progress={progressById[job.job_id] ?? null}
       onRetryFailed={
         jobs.some((child) => child.parent_job_id === job.job_id && child.state !== 'CANCELLED')
