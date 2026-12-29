@@ -1,4 +1,4 @@
-import type { JobState, JobSummary } from './generated/contracts';
+import type { JobKind, JobState, JobSummary } from './generated/contracts';
 
 const TERMINAL_STATES: ReadonlySet<JobState> = new Set<JobState>([
   'COMPLETED',
@@ -12,6 +12,32 @@ export const RECENT_JOBS = 3;
 
 export function isJobFinished(state: JobState): boolean {
   return TERMINAL_STATES.has(state);
+}
+
+const EXPORT_KINDS: ReadonlySet<JobKind> = new Set<JobKind>([
+  'quick_export',
+  'board_individual',
+  'board_composite',
+]);
+
+/** Cancelled items are not repeated. Pending ones are those of a job that failed before them. */
+export function canRetryJob(job: JobSummary): boolean {
+  return (
+    EXPORT_KINDS.has(job.kind) &&
+    (job.state === 'FAILED' || job.state === 'PARTIALLY_COMPLETED') &&
+    job.items.some((item) => item.state === 'failed' || item.state === 'pending')
+  );
+}
+
+/** `record` with `key` as its newest entry. Keys must not look like array indexes. */
+export function keepNewest<T>(
+  record: Readonly<Record<string, T>>,
+  key: string,
+  value: T,
+  limit: number,
+): Record<string, T> {
+  const others = Object.entries(record).filter(([name]) => name !== key);
+  return Object.fromEntries([...others, [key, value] as const].slice(-limit));
 }
 
 /** Replaces the job in place, so that the order stays that of the starts. */

@@ -145,6 +145,8 @@ export const ja: MessageCatalog = {
   dismissBanner: '現在の作業を維持',
   jobsSection: '書き出しジョブ',
   jobRetryFailed: '失敗を再試行',
+  jobRetry: 'もう一度試す',
+  jobAdjustRange: '範囲を調整し直す',
   jobPartiallyCompleted: '一部完了',
   actualCutRange: '実際の保存区間',
   qcReceiptTitle: '品質チェック',

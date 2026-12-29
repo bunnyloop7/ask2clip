@@ -45,7 +45,7 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::app::shortcut::rebind_shortcut;
-use crate::app::{AppState, SettingsPatch, WorkbenchRoute, link_url, show_workbench};
+use crate::app::{AppState, JobParams, SettingsPatch, WorkbenchRoute, link_url, show_workbench};
 use crate::clipboard::copy_files;
 use crate::detect::{self, DetectResult};
 
@@ -95,7 +95,7 @@ pub const COMMAND_SCOPES: &[(&str, WindowScope)] = &[
     ("ai_cancel", WindowScope::Common),
     ("export_board", WindowScope::WorkbenchOnly),
     ("job_list", WindowScope::Common),
-    ("job_retry_failed", WindowScope::WorkbenchOnly),
+    ("job_retry_failed", WindowScope::Common),
     ("job_cancel", WindowScope::Common),
     ("job_reveal_output", WindowScope::Common),
     ("job_copy_output", WindowScope::Common),
@@ -863,7 +863,6 @@ pub fn quick_export(
     );
 
     let engine = state.job_engine();
-    let cache = state.cache();
     let norm_loudness = normalize_loudness.unwrap_or(false);
     let request = JobRequest {
         idempotency_key: Some(idempotency_key),
@@ -895,7 +894,6 @@ pub fn quick_export(
     let cookie_file = state.platform_cookie_path(source.platform);
     let (job_id, is_new) = engine.register(&request)?;
     if is_new {
-        let job_id_bg = job_id.clone();
         let params = QuickExportParams {
             source,
             range: range_tuple,
@@ -911,17 +909,40 @@ pub fn quick_export(
             tools,
             paths,
         };
-        std::thread::spawn(move || {
-            let summary = engine.execute_registered(&job_id_bg, None, |ctx, _| {
-                run_quick_export(ctx, &cache, &params)
-            });
-            if let Some(app_state) = app.try_state::<AppState>() {
-                app_state.register_job_outputs(job_id_bg, completed_files(&summary, &output_dir));
-                app_state.enforce_cache_limits();
-            }
-        });
+        let params = JobParams::Clips([(0, params)].into());
+        start_export_job(app.clone(), &state, job_id.clone(), params);
     }
     Ok(job_id)
+}
+
+/// Keeps the parameters for a retry and runs the job in the background.
+fn start_export_job(app: AppHandle, state: &AppState, job_id: String, params: JobParams) {
+    state.store_job_params(job_id.clone(), params.clone());
+    let engine = state.job_engine();
+    let cache = state.cache();
+    std::thread::spawn(move || {
+        let summary = engine.execute_registered(&job_id, None, |ctx, item| match &params {
+            JobParams::Clips(clips) => {
+                let clip = clips.get(&item.index).ok_or_else(|| AppError {
+                    code: ErrorCode::InternalStateError,
+                    retryable: false,
+                    detail_redacted: "missing export item parameters".into(),
+                })?;
+                run_quick_export(ctx, &cache, clip)
+            }
+            JobParams::Composite(composite) => run_composite_export(ctx, &cache, composite),
+        });
+        let folder = match &params {
+            JobParams::Clips(clips) => clips.values().next().map(|clip| &clip.output_dir),
+            JobParams::Composite(composite) => Some(&composite.output_dir),
+        };
+        if let Some(folder) = folder
+            && let Some(app_state) = app.try_state::<AppState>()
+        {
+            app_state.register_job_outputs(job_id, completed_files(&summary, folder));
+            app_state.enforce_cache_limits();
+        }
+    });
 }
 
 #[tauri::command]
@@ -1779,7 +1800,6 @@ pub fn export_board(
     let paths = state.storage_paths();
     let output_dir = state.resolve_output_dir();
     let engine = state.job_engine();
-    let cache = state.cache();
 
     let mut clip_inputs: Vec<(QuickExportParams, CompositeClipInput)> = Vec::new();
     let mut snap_items: Vec<JobSnapshotItem> = Vec::new();
@@ -1890,26 +1910,9 @@ pub fn export_board(
             };
             let (job_id, is_new) = engine.register(&request)?;
             if is_new {
-                let job_id_bg = job_id.clone();
-                let individual_params: Vec<QuickExportParams> =
-                    clip_inputs.into_iter().map(|(q, _)| q).collect();
-                let param_map: std::collections::HashMap<u32, QuickExportParams> =
-                    individual_params
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, p)| (idx as u32, p.clone()))
-                        .collect();
-                state.store_batch_item_params(job_id.clone(), param_map);
-                std::thread::spawn(move || {
-                    let summary = engine.execute_registered(&job_id_bg, None, |ctx, item| {
-                        run_quick_export(ctx, &cache, &individual_params[item.index as usize])
-                    });
-                    if let Some(app_state) = app.try_state::<AppState>() {
-                        let files = completed_files(&summary, &output_dir);
-                        app_state.register_job_outputs(job_id_bg, files);
-                        app_state.enforce_cache_limits();
-                    }
-                });
+                let params = (0u32..).zip(clip_inputs.into_iter().map(|(q, _)| q));
+                let params = JobParams::Clips(params.collect());
+                start_export_job(app.clone(), &state, job_id.clone(), params);
             }
             Ok(serde_json::json!({ "job_id": job_id, "resolved_export": edl.export }))
         }
@@ -1935,28 +1938,27 @@ pub fn export_board(
             };
             let (job_id, is_new) = engine.register(&request)?;
             if is_new {
-                let job_id_bg = job_id.clone();
-                let comp_params = CompositeExportParams {
+                let params = JobParams::Composite(Box::new(CompositeExportParams {
                     edl: (*edl).clone(),
                     clips: clip_inputs.into_iter().map(|(_, c)| c).collect(),
                     output_dir: output_dir.clone(),
                     tools,
                     paths,
-                };
-                std::thread::spawn(move || {
-                    let summary = engine.execute_registered(&job_id_bg, None, |ctx, _| {
-                        run_composite_export(ctx, &cache, &comp_params)
-                    });
-                    if let Some(app_state) = app.try_state::<AppState>() {
-                        let files = completed_files(&summary, &output_dir);
-                        app_state.register_job_outputs(job_id_bg, files);
-                        app_state.enforce_cache_limits();
-                    }
-                });
+                }));
+                start_export_job(app.clone(), &state, job_id.clone(), params);
             }
             Ok(serde_json::json!({ "job_id": job_id, "resolved_export": edl.export }))
         }
     }
+}
+
+/// Each window retries its own kind of export.
+fn check_retry_window(window_label: &str, kind: JobKind) -> Result<(), AppError> {
+    let scope = match kind {
+        JobKind::QuickExport => WindowScope::QuickOnly,
+        _ => WindowScope::WorkbenchOnly,
+    };
+    check_window_allowed(window_label, scope)
 }
 
 #[tauri::command]
@@ -1967,41 +1969,39 @@ pub fn job_retry_failed(
     idempotency_key: String,
     job_id: String,
 ) -> Result<Value, AppError> {
-    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    check_window_allowed(window.label(), WindowScope::Common)?;
     let engine = state.job_engine();
-    let cache = state.cache();
-    let mut stored_params = state
-        .get_batch_item_params(&job_id)
-        .ok_or_else(|| AppError {
-            code: ErrorCode::InternalStateError,
-            retryable: false,
-            detail_redacted: "original batch job parameters unavailable for retry".into(),
-        })?;
-    for params in stored_params.values_mut() {
-        params.cookie_file = state.platform_cookie_path(params.source.platform);
-    }
+    let parent = engine.summary(&job_id).ok_or_else(|| AppError {
+        code: ErrorCode::InternalStateError,
+        retryable: false,
+        detail_redacted: "parent job not found".into(),
+    })?;
+    check_retry_window(window.label(), parent.kind)?;
     let req = engine.build_retry_failed_request(&job_id, Some(idempotency_key))?;
+    let mut params = state.get_job_params(&job_id).ok_or_else(|| AppError {
+        code: ErrorCode::InternalStateError,
+        retryable: false,
+        detail_redacted: "original job parameters unavailable for retry".into(),
+    })?;
+    // A repaired tool is often why it can work now.
+    let tools = state.resolve_tool_runtime()?;
+    match &mut params {
+        JobParams::Clips(clips) => {
+            for clip in clips.values_mut() {
+                clip.tools = tools.clone();
+                clip.cookie_file = state.platform_cookie_path(clip.source.platform);
+            }
+        }
+        JobParams::Composite(composite) => {
+            composite.tools = tools;
+            for clip in &mut composite.clips {
+                clip.cookie_file = state.platform_cookie_path(clip.source.platform);
+            }
+        }
+    }
     let (new_id, is_new) = engine.register(&req)?;
     if is_new {
-        state.store_batch_item_params(new_id.clone(), stored_params.clone());
-        let new_id_bg = new_id.clone();
-        std::thread::spawn(move || {
-            let summary = engine.execute_registered(&new_id_bg, None, |ctx, item| {
-                let params = stored_params.get(&item.index).ok_or_else(|| AppError {
-                    code: ErrorCode::InternalStateError,
-                    retryable: false,
-                    detail_redacted: "missing retry item parameters".into(),
-                })?;
-                run_quick_export(ctx, &cache, params)
-            });
-            if let Some(params) = stored_params.values().next()
-                && let Some(app_state) = app.try_state::<AppState>()
-            {
-                let files = completed_files(&summary, &params.output_dir);
-                app_state.register_job_outputs(new_id_bg, files);
-                app_state.enforce_cache_limits();
-            }
-        });
+        start_export_job(app.clone(), &state, new_id.clone(), params);
     }
     Ok(serde_json::json!({ "job_id": new_id, "parent_job_id": job_id }))
 }
@@ -2358,6 +2358,24 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_is_limited_to_the_jobs_of_the_window() {
+        assert!(check_retry_window("quick", JobKind::QuickExport).is_ok());
+        for kind in [JobKind::BoardIndividual, JobKind::BoardComposite] {
+            assert!(check_retry_window("workbench", kind).is_ok());
+            assert_eq!(
+                check_retry_window("quick", kind).unwrap_err().code,
+                ErrorCode::WindowNotAllowed
+            );
+        }
+        assert_eq!(
+            check_retry_window("workbench", JobKind::QuickExport)
+                .unwrap_err()
+                .code,
+            ErrorCode::WindowNotAllowed
+        );
+    }
 
     #[test]
     fn window_guards_enforce_exact_scope_for_all_commands() {

@@ -142,6 +142,8 @@ export const en = {
   dismissBanner: 'Keep current',
   jobsSection: 'Export jobs',
   jobRetryFailed: 'Retry failed',
+  jobRetry: 'Try again',
+  jobAdjustRange: 'Adjust range again',
   jobPartiallyCompleted: 'Partially completed',
   actualCutRange: 'Saved range',
   qcReceiptTitle: 'Quality check',

@@ -1,8 +1,10 @@
 import {
   ALL_ERROR_CODES,
+  canRetryJob,
   errorGuidance,
   isFixedInToolDoctor,
   isYtDlpOutdated,
+  keepNewest,
   splitJobs,
   upsertJob,
 } from '@ask2clip/core';
@@ -33,6 +35,40 @@ describe('job list', () => {
     const { recent, older } = splitJobs(jobs, 2);
     expect(ids(recent)).toEqual(['f', 'e', 'd', 'a']);
     expect(ids(older)).toEqual(['c', 'b']);
+  });
+});
+
+describe('retry', () => {
+  const failed = (kind, state, ...items) => ({
+    kind,
+    state,
+    items: items.map((item) => ({ state: item })),
+  });
+
+  it('offers it for exports with items that did not complete because of a failure', () => {
+    for (const kind of ['quick_export', 'board_individual', 'board_composite']) {
+      expect(canRetryJob(failed(kind, 'FAILED', 'failed'))).toBe(true);
+      // Failed before anything ran.
+      expect(canRetryJob(failed(kind, 'FAILED', 'pending', 'pending'))).toBe(true);
+    }
+    expect(
+      canRetryJob(failed('board_individual', 'PARTIALLY_COMPLETED', 'completed', 'failed')),
+    ).toBe(true);
+  });
+
+  it('does not offer it for anything else', () => {
+    expect(canRetryJob(failed('quick_export', 'CANCELLED', 'cancelled'))).toBe(false);
+    expect(canRetryJob(failed('quick_export', 'COMPLETED', 'completed'))).toBe(false);
+    expect(canRetryJob(failed('quick_export', 'ROLLBACK_INCOMPLETE', 'failed'))).toBe(false);
+    expect(canRetryJob(failed('quick_export', 'FETCHING', 'pending'))).toBe(false);
+    expect(canRetryJob(failed('preview', 'FAILED', 'failed'))).toBe(false);
+    expect(canRetryJob(failed('board_composite', 'FAILED', 'completed'))).toBe(false);
+  });
+
+  it('keeps only the newest remembered entries', () => {
+    const two = keepNewest(keepNewest({}, 'a', 1, 2), 'b', 2, 2);
+    expect(keepNewest(two, 'c', 3, 2)).toEqual({ b: 2, c: 3 });
+    expect(Object.keys(keepNewest(two, 'a', 4, 2))).toEqual(['b', 'a']);
   });
 });
 

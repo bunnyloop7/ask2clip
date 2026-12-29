@@ -144,6 +144,8 @@ export const ko: MessageCatalog = {
   dismissBanner: '현재 작업 유지',
   jobsSection: '내보내기 작업',
   jobRetryFailed: '실패 클립 재시도',
+  jobRetry: '다시 시도',
+  jobAdjustRange: '구간 다시 조정',
   jobPartiallyCompleted: '부분 완료',
   actualCutRange: '실제 저장 구간',
   qcReceiptTitle: '품질 점검',

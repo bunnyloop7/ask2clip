@@ -19,6 +19,7 @@ import {
   isTargetInPreviewWindow,
   isYtDlpOutdated,
   type JobSummary,
+  keepNewest,
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
   matchQuickExportPreset,
@@ -89,6 +90,22 @@ interface JobProgressEvent {
   eta_s?: number | null;
 }
 
+/** What was asked of `quick_export`, not the key frame that a fast cut moved to. */
+interface SentRange {
+  sourceKey: string;
+  url: string;
+  inMs: number;
+  outMs: number;
+  cut: Cut;
+  quality: Quality;
+  format: ExportFormat;
+  targetSize: TargetSize | null;
+  crop: Crop | null;
+  normalizeLoudness: boolean;
+}
+
+const MAX_SENT_RANGES = 50;
+
 interface QuickClipViewProps {
   bootstrap: Bootstrap;
   status: AppStatus | null;
@@ -141,10 +158,12 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [waveform, setWaveform] = useState<TimelineWaveform | null>(null);
   const [storyboards, setStoryboards] = useState<StoryboardSprite[]>([]);
-  const storyboardRequestRef = useRef('');
+  /** The newest lookup. An older one must not change anything when it ends. */
+  const lookupRef = useRef('');
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [jobProgressById, setJobProgressById] = useState<Record<string, JobProgressView>>({});
   const [jobLabels, setJobLabels] = useState<Record<string, string>>({});
+  const [sentRanges, setSentRanges] = useState<Record<string, SentRange>>({});
   const [isYtDlpOld, setIsYtDlpOld] = useState(false);
   const [showTranscript, setShowTranscript] = useState(false);
   const [transcriptLang, setTranscriptLang] = useState('');
@@ -408,13 +427,30 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     }
   }, []);
 
+  const applySentOptions = useCallback(
+    (sent: SentRange) => {
+      persistPrefs(sent.cut, sent.quality);
+      setFormat(sent.format);
+      setTargetSize(sent.targetSize);
+      setCrop(sent.crop);
+      setNormalizeLoudness(sent.normalizeLoudness);
+      setStartText(formatTime(sent.inMs));
+      setEndText(formatTime(sent.outMs));
+    },
+    [persistPrefs],
+  );
+
   const loadSource = useCallback(
-    async (rawUrl: string) => {
+    async (rawUrl: string, restore?: SentRange) => {
       const trimmed = rawUrl.trim();
       if (!trimmed) return;
-      const requestId = `req_${Date.now()}`;
+      const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      if (lookupRef.current) {
+        void invoke('request_cancel', { requestId: lookupRef.current });
+      }
+      lookupRef.current = requestId;
+      const isNewest = () => lookupRef.current === requestId;
       setProbingId(requestId);
-      storyboardRequestRef.current = requestId;
       setErrorCode(null);
       setNotice(null);
       setPendingSwitchUrl(null);
@@ -436,17 +472,22 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       try {
         const info = await invoke<SourceInfo>('probe_source', {
           requestId,
-          url: trimmed,
-          sourceKey: null,
+          url: restore ? null : trimmed,
+          sourceKey: restore?.sourceKey ?? null,
         });
+        if (!isNewest()) return;
+        const draft = restore
+          ? null
+          : await invoke<{ in_ms?: number; out_ms?: number } | null>('quick_draft_get', {
+              sourceKey: info.source_key,
+            });
+        if (!isNewest()) return;
         setSource(info);
         setCrop((prev) => prev && { ...prev, position: 500 });
         setTranscriptLang(info.subtitles[0]?.lang ?? '');
-        const draft = await invoke<{ in_ms?: number; out_ms?: number } | null>('quick_draft_get', {
-          sourceKey: info.source_key,
-        });
-        const initialStart = draft?.in_ms ?? info.start_hint_ms ?? 0;
-        const initialEnd = draft?.out_ms ?? info.duration_ms;
+        const initialStart = restore?.inMs ?? draft?.in_ms ?? info.start_hint_ms ?? 0;
+        const initialEnd = restore?.outMs ?? draft?.out_ms ?? info.duration_ms;
+        if (restore) applySentOptions(restore);
         setStartText(formatTime(initialStart));
         setEndText(formatTime(initialEnd));
         setCurrentMs(initialStart);
@@ -457,17 +498,17 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         if (info.preview_tier === 'L' && info.has_storyboard) {
           void invoke<StoryboardSprite[]>('fetch_storyboard', { sourceKey: info.source_key })
             .then((sprites) => {
-              if (storyboardRequestRef.current === requestId) setStoryboards(sprites);
+              if (isNewest()) setStoryboards(sprites);
             })
             .catch(() => {});
         }
       } catch (err: unknown) {
-        setErrorCode(parseAppError(err));
+        if (isNewest()) setErrorCode(parseAppError(err));
       } finally {
-        setProbingId(null);
+        if (isNewest()) setProbingId(null);
       }
     },
-    [cancelPendingPreview, requestPreview],
+    [applySentOptions, cancelPendingPreview, requestPreview],
   );
 
   const restoreQuickJobs = useCallback(async () => {
@@ -522,6 +563,21 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           crop: fullVideo ? null : activeCrop,
           format: fullVideo ? 'video' : format,
         });
+        if (!fullVideo && inMs !== null && outMs !== null) {
+          const sent: SentRange = {
+            sourceKey: source.source_key,
+            url: source.url,
+            inMs,
+            outMs,
+            cut,
+            quality,
+            format,
+            targetSize: activeTargetSize,
+            crop: activeCrop,
+            normalizeLoudness: canNormalize && normalizeLoudness,
+          };
+          setSentRanges((prev) => keepNewest(prev, jobId, sent, MAX_SENT_RANGES));
+        }
         const range = fullVideo
           ? t.exportFull
           : `${formatTime(inMs ?? 0)}–${formatTime(outMs ?? 0)}`;
@@ -577,17 +633,57 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     [loadSource],
   );
 
-  const hideQuick = useCallback(() => {
+  const saveDraft = useCallback(() => {
     if (source && inMs !== null && outMs !== null) {
       void invoke('quick_draft_save', {
         sourceKey: source.source_key,
         draft: { in_ms: inMs, out_ms: outMs },
       });
     }
+  }, [source, inMs, outMs]);
+
+  const hideQuick = useCallback(() => {
+    saveDraft();
     playWhenLoadedRef.current = false;
     videoRef.current?.pause();
     void invoke('window_hide_quick');
-  }, [source, inMs, outMs]);
+  }, [saveDraft]);
+
+  const adjustRange = (jobId: string) => {
+    const sent = sentRanges[jobId];
+    if (!sent) return;
+    saveDraft();
+    setUrlInput(sent.url);
+    setPendingSwitchUrl(null);
+    // A running lookup has already cleared the preview and would replace the range.
+    if (!probingId && source?.source_key === sent.sourceKey) {
+      applySentOptions(sent);
+      seekTo(sent.inMs);
+    } else {
+      void loadSource(sent.url, sent);
+    }
+  };
+
+  const retryJob = async (jobId: string) => {
+    // Before the call, so that an error of the new job is not cleared.
+    setErrorCode(null);
+    try {
+      const retried = await invoke<{ job_id: string }>('job_retry_failed', {
+        idempotencyKey: `retry_${jobId}_${Date.now()}`,
+        jobId,
+      });
+      setJobLabels((prev) => {
+        const label = prev[jobId];
+        return label ? { ...prev, [retried.job_id]: label } : prev;
+      });
+      setSentRanges((prev) => {
+        const sent = prev[jobId];
+        return sent ? keepNewest(prev, retried.job_id, sent, MAX_SENT_RANGES) : prev;
+      });
+    } catch (err: unknown) {
+      setErrorCode(parseAppError(err));
+    }
+  };
 
   const requestQuickAiPreview = useCallback(
     async (excludeInspected: boolean) => {
@@ -1810,6 +1906,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         jobs={jobs}
         progressById={jobProgressById}
         labels={jobLabels}
+        ranges={sentRanges}
+        onRetryFailed={retryJob}
+        onAdjustRange={adjustRange}
         locale={bootstrap.locale}
         t={t}
         onCancel={(jobId) => void invoke('job_cancel', { jobId })}

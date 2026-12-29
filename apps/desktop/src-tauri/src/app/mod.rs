@@ -1,7 +1,7 @@
 pub mod placement;
 pub mod shortcut;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,6 +20,7 @@ use ask2clip_core::board::{
     BoardApplyResult, BoardManager, BoardOp, BoardView, RecoverAction, ResolvedSourceInput,
     VerifiedProposalInput,
 };
+use ask2clip_core::composite::CompositeExportParams;
 use ask2clip_core::cookies::{
     cookie_copy_path, install_isolated_cookie_file, remove_isolated_cookie_file,
 };
@@ -64,6 +65,16 @@ use tauri_plugin_notification::NotificationExt;
 use crate::media_scheme::{serve_resolved_media_entry, validate_and_lookup_media};
 
 const QUICK_DRAFT_TTL: Duration = Duration::from_secs(5 * 60);
+/// How many export jobs can still be retried.
+const MAX_JOB_PARAMS: usize = 50;
+
+/// What an export job needs to run again.
+#[derive(Debug, Clone)]
+pub enum JobParams {
+    /// By item index.
+    Clips(HashMap<u32, QuickExportParams>),
+    Composite(Box<CompositeExportParams>),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,7 +135,8 @@ struct AppInner {
     quick_drafts: HashMap<String, QuickDraftEntry>,
     last_scan: Option<ScanReport>,
     job_outputs: HashMap<String, Vec<PathBuf>>,
-    batch_item_params: HashMap<String, HashMap<u32, QuickExportParams>>,
+    /// Oldest first.
+    job_params: VecDeque<(String, JobParams)>,
     active_requests: HashMap<String, CancelToken>,
     doctor_plans: DoctorPlanStore,
     board: BoardManager,
@@ -176,7 +188,7 @@ impl AppState {
                 quick_drafts: HashMap::new(),
                 last_scan: None,
                 job_outputs: HashMap::new(),
-                batch_item_params: HashMap::new(),
+                job_params: VecDeque::new(),
                 active_requests: HashMap::new(),
                 doctor_plans: DoctorPlanStore::default(),
                 board,
@@ -299,12 +311,18 @@ impl AppState {
         }
     }
 
-    pub fn store_batch_item_params(&self, job_id: String, params: HashMap<u32, QuickExportParams>) {
-        self.lock().batch_item_params.insert(job_id, params);
+    pub fn store_job_params(&self, job_id: String, params: JobParams) {
+        let mut inner = self.lock();
+        inner.job_params.push_back((job_id, params));
+        while inner.job_params.len() > MAX_JOB_PARAMS {
+            inner.job_params.pop_front();
+        }
     }
 
-    pub fn get_batch_item_params(&self, job_id: &str) -> Option<HashMap<u32, QuickExportParams>> {
-        self.lock().batch_item_params.get(job_id).cloned()
+    pub fn get_job_params(&self, job_id: &str) -> Option<JobParams> {
+        let inner = self.lock();
+        let found = inner.job_params.iter().find(|(id, _)| id == job_id);
+        found.map(|(_, params)| params.clone())
     }
 
     pub fn cancel_job(&self, job_id: &str) -> bool {
@@ -1839,6 +1857,23 @@ mod tests {
         let (reset, _) = state.reset_settings().unwrap();
         assert!(!state.settings_unreadable());
         assert_eq!(reset.locale, Locale::En);
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn job_params_keep_only_the_newest_jobs_of_both_kinds() {
+        let paths = temp_paths("job-params");
+        let state = AppState::load(paths.clone());
+        for n in 0..=MAX_JOB_PARAMS {
+            state.store_job_params(format!("job-{n}"), JobParams::Clips(HashMap::new()));
+        }
+        assert!(state.get_job_params("job-0").is_none());
+        assert!(state.get_job_params("job-1").is_some());
+        assert!(
+            state
+                .get_job_params(&format!("job-{MAX_JOB_PARAMS}"))
+                .is_some()
+        );
         let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 

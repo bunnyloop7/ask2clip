@@ -253,22 +253,34 @@ impl JobEngine {
                 detail_redacted: "parent job not found".into(),
             });
         };
-        if parent.summary.kind != JobKind::BoardIndividual
-            || parent.summary.state != JobState::PartiallyCompleted
+        let is_export = matches!(
+            parent.summary.kind,
+            JobKind::QuickExport | JobKind::BoardIndividual | JobKind::BoardComposite
+        );
+        if !is_export
+            || !matches!(
+                parent.summary.state,
+                JobState::Failed | JobState::PartiallyCompleted
+            )
         {
             return Err(AppError {
                 code: ErrorCode::InternalStateError,
                 retryable: false,
-                detail_redacted: "only partially completed individual jobs can retry failed items"
-                    .into(),
+                detail_redacted: "only failed or partially completed exports can be retried".into(),
             });
         }
+        // Items are still pending if the job failed before it could run them.
         let failed_items: Vec<JobSnapshotItem> = parent
             .summary
             .items
             .iter()
             .zip(parent.snapshot.items.iter())
-            .filter(|(summary_item, _)| summary_item.state == JobItemState::Failed)
+            .filter(|(summary_item, _)| {
+                matches!(
+                    summary_item.state,
+                    JobItemState::Failed | JobItemState::Pending
+                )
+            })
             .map(|(_, snap_item)| snap_item.clone())
             .collect();
         if failed_items.is_empty() {
@@ -282,7 +294,7 @@ impl JobEngine {
             idempotency_key,
             parent_job_id: Some(parent_job_id.to_owned()),
             snapshot: JobSnapshot {
-                kind: JobKind::BoardIndividual,
+                kind: parent.summary.kind,
                 edl_rev: parent.snapshot.edl_rev,
                 items: failed_items,
             },
@@ -1035,6 +1047,101 @@ mod tests {
             },
             available_space_override: Some(1024 * 1024 * 1024),
         }
+    }
+
+    const PLENTY: u64 = 100 * 1024 * 1024 * 1024;
+
+    fn failed_run(engine: &JobEngine, request: &JobRequest, space: u64) -> String {
+        let (job_id, _) = engine.register(request).unwrap();
+        engine.execute_registered(&job_id, Some(space), |_, _| {
+            Err(AppError {
+                code: ErrorCode::NetworkUnavailable,
+                retryable: true,
+                detail_redacted: "offline".into(),
+            })
+        });
+        job_id
+    }
+
+    #[test]
+    fn failed_export_jobs_retry_with_the_kind_of_their_parent() {
+        let (engine, root) = temp_engine();
+        let kinds = [
+            JobKind::QuickExport,
+            JobKind::BoardIndividual,
+            JobKind::BoardComposite,
+        ];
+        for kind in kinds {
+            let parent = failed_run(&engine, &simple_request(kind, &root.join("out")), PLENTY);
+            let summary = engine.summary(&parent).unwrap();
+            assert_eq!(summary.state, JobState::Failed);
+            assert_eq!(summary.items[0].state, JobItemState::Failed);
+            let retry = engine.build_retry_failed_request(&parent, None).unwrap();
+            assert_eq!(retry.snapshot.kind, kind);
+            assert_eq!(retry.parent_job_id.as_deref(), Some(parent.as_str()));
+            assert_eq!(retry.snapshot.items.len(), 1);
+            let again = failed_run(&engine, &retry, PLENTY);
+            assert!(engine.build_retry_failed_request(&again, None).is_ok());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_job_that_failed_before_any_item_ran_retries_all_items() {
+        let (engine, root) = temp_engine();
+        let mut request = simple_request(JobKind::BoardIndividual, &root.join("out"));
+        let mut second = request.snapshot.items[0].clone();
+        second.index = 1;
+        request.snapshot.items.push(second);
+        let parent = failed_run(&engine, &request, 0);
+        let summary = engine.summary(&parent).unwrap();
+        assert_eq!(summary.state, JobState::Failed);
+        assert!(
+            summary
+                .items
+                .iter()
+                .all(|item| item.state == JobItemState::Pending)
+        );
+        let retry = engine.build_retry_failed_request(&parent, None).unwrap();
+        assert_eq!(retry.snapshot.items.len(), 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancelled_completed_and_other_jobs_are_not_retried() {
+        let (engine, root) = temp_engine();
+        let out = root.join("out");
+
+        let (cancelled, _) = engine
+            .register(&simple_request(JobKind::QuickExport, &out))
+            .unwrap();
+        engine.cancel(&cancelled);
+        engine.execute_registered(&cancelled, None, |_, _| unreachable!());
+
+        let (completed, _) = engine
+            .register(&simple_request(JobKind::QuickExport, &out))
+            .unwrap();
+        engine.execute_registered(&completed, Some(PLENTY), |ctx, _| {
+            ctx.set_stage(JobState::Processing)?;
+            Ok(ItemOutcome {
+                output_name: None,
+                actual_in_ms: None,
+                actual_out_ms: None,
+                qc: None,
+            })
+        });
+
+        assert_eq!(
+            engine.summary(&completed).unwrap().state,
+            JobState::Completed
+        );
+
+        let preview = failed_run(&engine, &simple_request(JobKind::Preview, &out), PLENTY);
+
+        for job_id in [cancelled, completed, preview] {
+            assert!(engine.build_retry_failed_request(&job_id, None).is_err());
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

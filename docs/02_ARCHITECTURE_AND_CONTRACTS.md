@@ -171,7 +171,7 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
   - 일부 클립이 실패해도 이미 확정된 출력 파일은 유지하고 실패·미완료 항목의 임시·partial 파일만 롤백한 뒤 Job을 `PARTIALLY_COMPLETED`로 마감한다.
   - 취소 시에도 이미 확정된 파일은 지우지 않고 나머지 항목을 `cancelled`, Job을 `CANCELLED`로 마감한다.
   - `PARTIALLY_COMPLETED` Job의 스냅샷은 앱 메모리 세션에만 보관한다(앱 종료 시 폐기, 재시작 후에는 보드에서 다시 내보내기).
-  - `job_retry_failed`는 기존 종단 Job을 변조하지 않고 `parent_job_id`를 연결한 **새 `job_id`**를 만들어 원래 스냅샷의 `failed` 항목만 재실행한다(`cancelled` 항목은 명시적 취소 의사이므로 재시도 대상에서 제외). 그사이 S 등급 캐시가 축출됐다면 스냅샷에 고정된 `(platform, url, format_id)`로 다시 받고, 대상 폴더에 같은 파일명이 이미 생겼으면 문서 01 §4.3 규칙대로 덮어쓰지 않고 번호를 붙인다.
+  - `job_retry_failed`는 기존 종료 Job을 변경하지 않고 `parent_job_id`를 참조하는 **새 `job_id`**를 만든다. 새 Job은 부모와 같은 종류(`quick_export`·`board_individual`·`board_composite`)이며, `FAILED`·`PARTIALLY_COMPLETED` Job의 `failed` 항목과 실행 전에 실패해 `pending`으로 남은 항목만 재실행한다(`cancelled` 항목과 취소된 Job은 사용자 취소 의사이므로 제외). 실행 파라미터는 최근 50개 Job까지만 메모리에 보관하고 외부 도구와 쿠키 파일은 다시 찾는다. 그사이 S 등급 캐시가 만료됐다면 스냅샷에 고정한 `(platform, url, format_id)`를 다시 받고, 출력 파일은 기존 파일명이 이미 존재해도 문서 01 §4.3 규칙대로 덮어쓰지 않고 번호를 붙인다.
 - **내보내기 멱등성 (`idempotency_key`)**: `quick_export`·`export_board`·`job_retry_failed`의 `idempotency_key`는 앱 메모리 세션에 보관하며(종단 후 10분 TTL), 같은 키와 같은 요청 정규화 해시가 들어오면 기존 `job_id`를 반환하고 같은 키에 다른 요청 해시가 들어오면 `IDEMPOTENCY_KEY_CONFLICT`로 거부한다.
 - **취소**: 프로세스 트리 종료(§2.4) → 임시 폴더 삭제 → 미확정 대상 폴더의 `.ask2clip-partial` 삭제 → 삭제 결과 확인.
 - **확정 시점**: 이름 변경이 성공한 순간 단일 Job은 `COMPLETED`(일괄 Job은 해당 항목 `completed`)다. 그 뒤 도착한 취소는 무시하고 완성된 파일을 지우지 않는다. 확정 뒤 임시 폴더 정리만 실패하면 완료 상태를 유지하고 남은 폴더를 정리기가 맡는다.
@@ -454,7 +454,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `ai_cancel` | 공통 | `{ request_id }` | |
 | `export_board` | workbench | `{ idempotency_key, base_rev }` → `{ job_id, resolved_export }` | 설정은 EDL `export`가 정본. `base_rev`가 다르면 `EDL_REVISION_CONFLICT`, 빈 `sequence`는 `RANGE_INVALID` |
 | `job_list` | 공통 | → `JobSummary[]` | 창을 다시 열었을 때 상태 복원. `quick`은 자기 Job만 |
-| `job_retry_failed` | workbench | `{ idempotency_key, job_id }` → `{ job_id, parent_job_id }` | `PARTIALLY_COMPLETED` 개별 일괄 Job의 `failed` 항목만 원래 스냅샷으로 새 Job 생성(메모리 세션 범위) |
+| `job_retry_failed` | 공통 | `{ idempotency_key, job_id }` → `{ job_id, parent_job_id }` | `FAILED`·`PARTIALLY_COMPLETED` 내보내기 Job의 완료되지 않은 항목만 같은 종류·원래 스냅샷의 새 Job으로 생성(메모리 세션 범위). `quick`은 `quick_export`, `workbench`는 보드 Job만 가능하고 그 밖은 `WINDOW_NOT_ALLOWED` |
 | `job_cancel` | 공통 | `{ job_id }` | |
 | `job_reveal_output` | 공통 | `{ job_id }` | OS API(`reveal_item_in_dir`, 셸 실행 금지 S1)로 출력 파일이 선택된 폴더 열기. 경로는 WebView에 주지 않음 |
 | `job_copy_output` | 공통 | `{ job_id }` | 완료된 출력 파일을 클립보드에 파일로 복사(Windows `CF_HDROP`, macOS 파일 이름 목록). 이번 실행에서 끝난 Job만 되고, 파일이 옮겨졌거나 지워졌으면 오류. 경로는 WebView에 주지 않음 |

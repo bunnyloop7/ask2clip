@@ -12,10 +12,21 @@ export interface JobListProps {
   onCancel: (jobId: string) => void;
   onReveal: (jobId: string) => void;
   onCopy: (jobId: string) => Promise<boolean>;
-  onRetryFailed?: (jobId: string) => void;
+  onRetryFailed?: (jobId: string) => Promise<void>;
+  onAdjustRange?: (jobId: string) => void;
+  /** The jobs whose range can be adjusted again, by id. */
+  ranges?: Readonly<Record<string, unknown>>;
 }
 
-export function JobList({ jobs, progressById, labels, ...actions }: JobListProps) {
+export function JobList({
+  jobs,
+  progressById,
+  labels,
+  ranges,
+  onRetryFailed,
+  onAdjustRange,
+  ...actions
+}: JobListProps) {
   const { recent, older } = splitJobs(jobs);
   const card = (job: JobSummary) => (
     <JobStatusCard
@@ -23,6 +34,12 @@ export function JobList({ jobs, progressById, labels, ...actions }: JobListProps
       job={job}
       label={labels?.[job.job_id]}
       progress={progressById[job.job_id] ?? null}
+      onRetryFailed={
+        jobs.some((child) => child.parent_job_id === job.job_id && child.state !== 'CANCELLED')
+          ? undefined
+          : onRetryFailed
+      }
+      onAdjustRange={ranges?.[job.job_id] ? onAdjustRange : undefined}
       {...actions}
     />
   );

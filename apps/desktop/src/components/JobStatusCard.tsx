@@ -1,4 +1,5 @@
 import {
+  canRetryJob,
   errorGuidance,
   formatTime,
   isJobFinished,
@@ -29,7 +30,9 @@ export interface JobStatusCardProps {
   onReveal: (jobId: string) => void;
   /** Resolves to whether the files are on the clipboard. */
   onCopy: (jobId: string) => Promise<boolean>;
-  onRetryFailed?: (jobId: string) => void;
+  /** Resolves when the command has run. */
+  onRetryFailed?: (jobId: string) => Promise<void>;
+  onAdjustRange?: (jobId: string) => void;
 }
 
 function formatBytesShort(bytes: number): string {
@@ -146,7 +149,9 @@ export function JobStatusCard({
   onReveal,
   onCopy,
   onRetryFailed,
+  onAdjustRange,
 }: JobStatusCardProps) {
+  const [isRetrying, setIsRetrying] = useState(false);
   const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
   const isTerminal = isJobFinished(job.state);
   const pct = progress?.pct ?? null;
@@ -197,9 +202,22 @@ export function JobStatusCard({
               {t.revealOutput}
             </button>
           )}
-          {job.state === 'PARTIALLY_COMPLETED' && failedCount > 0 && onRetryFailed && (
-            <button type="button" className="btn-sm" onClick={() => onRetryFailed(job.job_id)}>
-              {t.jobRetryFailed} ({failedCount})
+          {canRetryJob(job) && onRetryFailed && (
+            <button
+              type="button"
+              className="btn-sm"
+              disabled={isRetrying}
+              onClick={() => {
+                setIsRetrying(true);
+                void onRetryFailed(job.job_id).finally(() => setIsRetrying(false));
+              }}
+            >
+              {job.state === 'FAILED' ? t.jobRetry : `${t.jobRetryFailed} (${failedCount})`}
+            </button>
+          )}
+          {isTerminal && onAdjustRange && (
+            <button type="button" className="btn-sm" onClick={() => onAdjustRange(job.job_id)}>
+              {t.jobAdjustRange}
             </button>
           )}
         </div>

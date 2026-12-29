@@ -223,6 +223,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const nextPreview = useNextPreview();
   usePauseOnClose(videoRef, playWhenLoadedRef);
   const nudgeCommitTimerRef = useRef<number | null>(null);
+  /** Counts the choices of what to open, so that a late lookup does not replace a newer one. */
+  const openTurnRef = useRef(0);
 
   const selectedSource = selectedSourceKey ? (probedMap[selectedSourceKey] ?? null) : null;
   useStreamWaveform(
@@ -498,6 +500,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
   const activateSource = useCallback(
     async (info: SourceInfo, startAtMs = 0) => {
+      openTurnRef.current += 1;
       setSelectedSourceKey(info.source_key);
       setPreviewToken(null);
       notStreamableRef.current = null;
@@ -533,6 +536,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       cand: Candidate,
       openAfter: boolean,
     ): Promise<{ info: SourceInfo | null; errorCode: string | null }> => {
+      if (openAfter) openTurnRef.current += 1;
+      const turn = openTurnRef.current;
       setProbingKeys((prev) => ({ ...prev, [cand.source_key]: true }));
       try {
         const info = await invoke<SourceInfo>('probe_source', {
@@ -564,7 +569,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
             items: [{ source_key: info.source_key, lang: null }],
           }).catch(() => {});
         }
-        if (openAfter) {
+        if (openAfter && turn === openTurnRef.current) {
           cancelPendingNudge();
           setSelectedClipId(null);
           setClipDraftRange(null);
@@ -584,7 +589,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               : c,
           ),
         );
-        setErrorCode(code);
+        if (!openAfter || turn === openTurnRef.current) setErrorCode(code);
         return { info: null, errorCode: code };
       } finally {
         setProbingKeys((prev) => ({ ...prev, [cand.source_key]: false }));
@@ -616,6 +621,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       const src = board.edl.sources.find((s) => s.source_id === clip.source_id);
       if (!src) return;
       cancelPendingNudge();
+      openTurnRef.current += 1;
+      const turn = openTurnRef.current;
       const sourceKey = `${src.platform}:${src.media_id}`;
       setSelectedClipId(clip.clip_id);
       setClipDraftRange({ inMs: clip.in_ms, outMs: clip.out_ms });
@@ -632,10 +639,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           info = probed;
           setProbedMap((prev) => ({ ...prev, [probed.source_key]: probed }));
         } catch (err: unknown) {
-          setErrorCode(parseErrorCode(err));
+          if (turn === openTurnRef.current) setErrorCode(parseErrorCode(err));
           return;
         }
       }
+      if (turn !== openTurnRef.current) return;
       if (selectedSourceKey !== info.source_key) {
         void activateSource(info, clip.in_ms);
       } else {
@@ -647,6 +655,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
   const jumpToSourceAt = useCallback(
     async (sourceKey: string, atMs: number) => {
+      openTurnRef.current += 1;
+      const turn = openTurnRef.current;
       if (selectedSourceRef.current?.source_key === sourceKey) {
         seekTo(atMs);
         return;
@@ -665,10 +675,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           info = probed;
           setProbedMap((prev) => ({ ...prev, [probed.source_key]: probed }));
         } catch (err: unknown) {
-          setErrorCode(parseErrorCode(err));
+          if (turn === openTurnRef.current) setErrorCode(parseErrorCode(err));
           return;
         }
       }
+      if (turn !== openTurnRef.current) return;
       void activateSource(info, atMs);
     },
     [activateSource, cancelPendingNudge, probedMap, seekTo],
@@ -999,6 +1010,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const loadUrlList = async (lines: string[]) => {
     if (lines.length === 0) return;
     let firstOpened = false;
+    openTurnRef.current += 1;
+    const turn = openTurnRef.current;
     for (const rawUrl of lines.slice(0, 10)) {
       try {
         const info = await invoke<SourceInfo>('probe_source', {
@@ -1031,7 +1044,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         }
         if (!firstOpened) {
           firstOpened = true;
-          void activateSource(info, info.start_hint_ms ?? 0);
+          if (turn === openTurnRef.current) void activateSource(info, info.start_hint_ms ?? 0);
         }
         setErrorCode(null);
       } catch (err: unknown) {
@@ -2762,12 +2775,18 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   },
                 )
               }
-              onRetryFailed={(jobId) =>
-                void invoke('job_retry_failed', {
-                  idempotencyKey: `retry_${jobId}_${Date.now()}`,
-                  jobId,
-                }).catch((err: unknown) => setErrorCode(parseErrorCode(err)))
-              }
+              onRetryFailed={async (jobId) => {
+                // Before the call, so that an error of the new job is not cleared.
+                setErrorCode(null);
+                try {
+                  await invoke('job_retry_failed', {
+                    idempotencyKey: `retry_${jobId}_${Date.now()}`,
+                    jobId,
+                  });
+                } catch (err: unknown) {
+                  setErrorCode(parseErrorCode(err));
+                }
+              }}
             />
           </aside>
         </div>

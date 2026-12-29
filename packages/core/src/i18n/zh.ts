@@ -142,6 +142,8 @@ export const zh: MessageCatalog = {
   dismissBanner: '保留当前',
   jobsSection: '导出任务',
   jobRetryFailed: '重试失败项',
+  jobRetry: '重试',
+  jobAdjustRange: '重新调整区间',
   jobPartiallyCompleted: '部分完成',
   actualCutRange: '实际保存区间',
   qcReceiptTitle: '质量检查',
