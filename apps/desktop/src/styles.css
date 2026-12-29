@@ -1242,6 +1242,31 @@ kbd {
   background: var(--surface-subtle);
 }
 
+.adjust-panel {
+  display: grid;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.adjust-panel fieldset {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.adjust-panel input.adjust-time {
+  width: 7em;
+}
+
+.adjust-preview:empty {
+  display: none;
+}
+
 .candidate-open {
   display: flex;
   flex: 1;

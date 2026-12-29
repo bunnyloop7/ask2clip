@@ -45,7 +45,7 @@
 | 버전 | `yt-dlp --version`, `ffmpeg -version`, `ffprobe -version`, `deno --version` |
 | 기능 프로브 | `yt-dlp --help`에 `--js-runtimes`, `--download-sections`, `--downloader-args`, `--format-sort`, `--ignore-config`, `--no-plugin-dirs`, `--no-remote-components`가 모두 있어야 한다. `ffmpeg -filters`로 `scale`·`pad`·`crop`·`boxblur`·`overlay`·`fps`·`split`·`setsar`·`setparams`·`format`·`tpad`·`trim`·`aresample`·`aformat`·`apad`·`atrim`·`anullsrc`·`setpts`·`asetpts`·`atempo` 존재를 확인한다. `zscale`·`tonemap`은 HDR 소스의 정밀 컷·합본에만 필요하므로 없으면 그 기능만 제한한다. `freezedetect`·`blackdetect`·`astats`·`silencedetect`는 경고용 출력 검사에만 쓰므로 없으면 해당 QC 항목을 `skipped(filter_missing)`로 기록한다. `ffmpeg -h protocol=http`에 `-request_size`가 있는지도 확인하며, 없어도 기능은 제한하지 않는다 |
 | 인코더 시험 | `ffmpeg -encoders`에 보이는 H.264 인코더마다 0.5초 합성 영상을 실제로 인코딩해 본다. 성공한 것만 사용 가능으로 기록한다. 도구 지문이나 GPU 드라이버가 바뀌면 다시 시험한다 |
-| 지문 | SHA-256 + 크기 + 수정 시각 + 버전. 바뀌면 캐시된 상태를 무효화하고 무료 진단을 다시 한다 |
+| 지문 | SHA-256 + 크기 + 수정 시각 + 앞뒤 8 KiB 샘플 해시 + 버전. 캐시된 진단 결과는 크기·수정 시각(나노초)·샘플 해시가 같으면 그대로 쓰고, 다르면 전체 SHA-256으로 판정한다(미디어 파일과 같은 규칙). 바뀌었으면 캐시를 무효화하고 무료 진단을 다시 한다. 설치 계획과 도구를 바꾸기 전의 확인은 항상 전체 SHA-256이다 |
 
 - `yt-dlp`의 버전 날짜가 90일을 넘으면 두 창에서 업데이트를 권한다. 버전 문자열과 PC 시계만 비교하고 통신은 하지 않으며, 업데이트는 사용자가 실행한다. 저장만 되는 설정 `check_updates_weekly`는 아직 쓰지 않는다.
 - 진단 명령 하나의 제한 시간은 15초(초기값)다. 첫 실행은 백신 검사로 느릴 수 있어 초과하면 `missing`이 아니라 `unknown`으로 둔다. 인코더 시험은 인코더당 10초다.

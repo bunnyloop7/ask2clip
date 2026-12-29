@@ -1,3 +1,4 @@
+export * from './adjust-clips';
 export * from './board';
 export * from './clip-list';
 export * from './errors';
@@ -23,3 +24,4 @@ export * from './time';
 export * from './timeline';
 export * from './tools';
 export * from './transcript';
+export * from './volume';

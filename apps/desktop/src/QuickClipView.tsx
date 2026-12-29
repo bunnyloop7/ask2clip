@@ -100,6 +100,7 @@ import {
   usePauseOnClose,
   useStreamWaveform,
 } from './useNextPreview';
+import { useRememberedVolume } from './useRememberedVolume';
 import { useSelectionPlayback } from './useSelectionPlayback';
 import { useTranscript } from './useTranscript';
 
@@ -248,6 +249,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const notStreamableRef = useRef<string | null>(null);
   const nextPreview = useNextPreview();
   usePauseOnClose(videoRef, playWhenLoadedRef);
+  const playerVolume = useRememberedVolume(videoRef);
   useStreamWaveform(
     source,
     previewPath === 'stream' && !playing,
@@ -1661,7 +1663,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
 
           <div className="crop-stage">
             <video
-              ref={videoRef}
+              ref={playerVolume.playerRef}
+              onVolumeChange={playerVolume.onVolumeChange}
               className="player"
               controls
               src={previewToken ? mediaUrlForToken(bootstrap.os, previewToken) : undefined}

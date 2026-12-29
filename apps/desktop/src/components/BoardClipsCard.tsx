@@ -1,4 +1,5 @@
 import {
+  type AdjustPlan,
   type ClipEdl,
   formatClock,
   formatTime,
@@ -6,7 +7,9 @@ import {
   type Os,
   type StoryboardSprite,
 } from '@ask2clip/core';
+import { useRef, useState } from 'react';
 import type { useClipPictures } from '../useClipPictures';
+import { AdjustClipsPanel } from './AdjustClipsPanel';
 import { ClipRow, type ClipRowActions } from './ClipRow';
 import { MenuButton, type MenuItem } from './MenuButton';
 
@@ -32,6 +35,8 @@ export interface BoardClipsCardProps {
   onUndo: () => void;
   onRedo: () => void;
   onSort: () => void;
+  /** Changes many clips in one step. `false` if the board has not changed. */
+  onAdjust: (plan: AdjustPlan) => Promise<boolean>;
   onClear: () => void;
   onDeleteChosen: () => void;
   onDuplicateChosen: () => void;
@@ -64,6 +69,7 @@ export function BoardClipsCard({
   onUndo,
   onRedo,
   onSort,
+  onAdjust,
   onClear,
   onDeleteChosen,
   onDuplicateChosen,
@@ -82,6 +88,12 @@ export function BoardClipsCard({
   const isMultiSelection = chosenIds.length >= 2;
   const mod = os === 'macos' ? '\u2318+' : 'Ctrl+';
   const playLabel = run ? t.stopBoardBtn : t.playBoardBtn;
+  const [isAdjusting, setIsAdjusting] = useState(false);
+  const adjustButtonRef = useRef<HTMLButtonElement>(null);
+  const closeAdjust = () => {
+    setIsAdjusting(false);
+    adjustButtonRef.current?.focus();
+  };
 
   const menu: MenuItem[] = [
     { label: t.boardExport, onSelect: onSaveProject },
@@ -144,12 +156,31 @@ export function BoardClipsCard({
           >
             {t.boardRedo}
           </button>
+          <button
+            ref={adjustButtonRef}
+            type="button"
+            className="btn-sm"
+            aria-expanded={isAdjusting && hasClips}
+            disabled={!hasClips}
+            onClick={() => setIsAdjusting((open) => !open)}
+          >
+            {t.adjustClipsBtn}
+          </button>
           <MenuButton label={t.boardMoreMenu} items={menu} />
         </div>
       </div>
 
       {edl && hasClips ? (
         <>
+          {isAdjusting && (
+            <AdjustClipsPanel
+              t={t}
+              edl={edl}
+              selectedIds={chosenIds}
+              onApply={onAdjust}
+              onClose={closeAdjust}
+            />
+          )}
           {isMultiSelection && (
             <div className="selection-bar row wrap row-tight">
               <strong role="status">
@@ -165,6 +196,11 @@ export function BoardClipsCard({
               <button type="button" className="btn-sm" onClick={onSaveChosen}>
                 {t.saveSelected}
               </button>
+              {!isAdjusting && (
+                <button type="button" className="btn-sm" onClick={() => setIsAdjusting(true)}>
+                  {t.adjustClipsBtn}
+                </button>
+              )}
               <button type="button" className="btn-ghost btn-sm" onClick={onSelectNone}>
                 {t.selectNone}
               </button>

@@ -571,6 +571,21 @@ export function isTimeEdit(text: string): boolean {
   return /^[+=-]/.test(plainTimeText(text));
 }
 
+/** `5`, `1:00`, `0.5s` or `500ms`. */
+function timeAmountMs(amount: string): number | null {
+  const millis = /^(\d+)\s*ms$/i.exec(amount)?.[1];
+  const seconds = /^(\d+(?:\.\d{1,3})?)\s*s$/i.exec(amount)?.[1];
+  const ms = millis ? Number(millis) : parseTime(seconds ?? amount);
+  return ms !== null && Number.isSafeInteger(ms) ? ms : null;
+}
+
+/** `-0.5`, `+1` or `500ms` as a change of a time. Without a sign it is added. */
+export function parseTimeShift(text: string): number | null {
+  const [, sign, amount = ''] = /^([+-])?\s*(.+)$/.exec(plainTimeText(text)) ?? [];
+  const ms = timeAmountMs(amount);
+  return ms === null ? null : sign === '-' && ms > 0 ? -ms : ms;
+}
+
 /**
  * The range after `+5`, `-0.5` or `=30` (the length) typed into the field of `edge`, within the
  * limits of the handles. `null` for any other text.
@@ -593,10 +608,8 @@ export function resolveTimeInput(
 ): { inMs: number; outMs: number } | null {
   const [, sign, amount] = /^([+=-])\s*(.+)$/.exec(plainTimeText(text)) ?? [];
   if (!sign || !amount || inMs === null || outMs === null) return null;
-  const millis = /^(\d+)\s*ms$/i.exec(amount)?.[1];
-  const seconds = /^(\d+(?:\.\d{1,3})?)\s*s$/i.exec(amount)?.[1];
-  const ms = millis ? Number(millis) : parseTime(seconds ?? amount);
-  if (ms === null || !Number.isSafeInteger(ms)) return null;
+  const ms = timeAmountMs(amount);
+  if (ms === null) return null;
   const current = edge === 'in' ? inMs : outMs;
   const length = edge === 'in' ? outMs - ms : inMs + ms;
   const target = sign === '=' ? length : current + (sign === '+' ? ms : -ms);

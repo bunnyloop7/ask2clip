@@ -800,7 +800,7 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
 | `<config>/settings.json` | 설정(§8.2) | 비밀값 없음 |
 | `<data>/board/board.json`, `board.json.bak` | 보드 정본과 직전 정상본 | §3.4 규칙 |
 | `<data>/journal/<job_id>.json` | Job 저널(§2.3) | 정리 완료 시 삭제 |
-| `<data>/tools.json` | 도구 지문, 기능 프로브·인코더 시험 결과, 마지막 정상 버전 | 지워도 다시 진단해 복구 |
+| `<data>/tools.json` | 도구 지문(샘플 해시 포함), 기능 프로브·인코더 시험 결과, 마지막 정상 버전 | 지워도 다시 진단해 복구 |
 | `<data>/windows.json` | 워크벤치 창의 크기·위치·최대화 상태, 팝업 크기 | 없거나 읽을 수 없거나 이상하면 기본 크기 |
 | `<data>/consent.json` | AI 백엔드 동의 기록(제공사·모델·정책 버전·시각) | 읽을 수 없으면 동의 없음으로 처리 |
 | `<cache>/cache/…` | 문서 03 §7의 모든 캐시·임시 폴더 | 캐시 비우기는 이 폴더 안만 |

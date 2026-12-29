@@ -1,7 +1,9 @@
 import {
+  type AdjustPlan,
   type AiPreview,
   type AiResult,
   type AppError,
+  adjustNotice,
   adjustRangeBoundary,
   type Bootstrap,
   boardBarJob,
@@ -99,6 +101,7 @@ import {
   usePauseOnClose,
   useStreamWaveform,
 } from './useNextPreview';
+import { useRememberedVolume } from './useRememberedVolume';
 import { useSelectionPlayback } from './useSelectionPlayback';
 import { useToolScan } from './useToolScan';
 import { useTranscript } from './useTranscript';
@@ -261,6 +264,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const boardPlaybackRef = useRef<ReturnType<typeof useBoardPlayback> | null>(null);
   const clipProbesRef = useRef(new Map<string, Promise<SourceInfo>>());
   usePauseOnClose(videoRef, playWhenLoadedRef);
+  const playerVolume = useRememberedVolume(videoRef);
   const nudgeCommitTimerRef = useRef<number | null>(null);
   /** Counts the choices of what to open, so that a late lookup does not replace a newer one. */
   const openTurnRef = useRef(0);
@@ -1590,6 +1594,19 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     void applyBoardOps(ops).then((isSorted) => isSorted && setBoardNotice(t.boardSorted));
   };
 
+  const adjustClips = async (plan: AdjustPlan) => {
+    const openId = selectedClipIdRef.current;
+    if (!(await applyBoardOps(plan.ops))) return false;
+    setBoardNotice(adjustNotice(plan, t));
+    // The open clip went into another one, which takes its place in the player.
+    const keptId = openId && plan.joinedTo.get(openId);
+    if (keptId) {
+      const view = await loadBoard();
+      if (view) void selectClipRef.current(keptId, undefined, view.edl);
+    }
+    return true;
+  };
+
   const clearBoard = () =>
     void removeClips(clipOrder).then((isCleared) => isCleared && setBoardNotice(t.boardCleared));
 
@@ -2296,7 +2313,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                         />
                       )}
                     <video
-                      ref={videoRef}
+                      ref={playerVolume.playerRef}
+                      onVolumeChange={playerVolume.onVolumeChange}
                       className={
                         isCompositePreviewActive
                           ? `player-framed ${compositeSettings?.fit === 'crop_center' ? 'player-fit-cover' : 'player-fit-contain'}`
@@ -2932,6 +2950,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               onUndo: () => void stepHistory('edl_undo'),
               onRedo: () => void stepHistory('edl_redo'),
               onSort: sortClips,
+              onAdjust: adjustClips,
               onClear: clearBoard,
               onDeleteChosen: () => void removeClips(chosenClipIds),
               onDuplicateChosen: () => duplicateClips(chosenClipIds),

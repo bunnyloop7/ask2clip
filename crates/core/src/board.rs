@@ -758,6 +758,60 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_for_all_clips_of_a_full_board_is_one_undo_step() {
+        let paths = temp_paths("batch");
+        let mut mgr = BoardManager::load(&paths);
+        let src = ResolvedSourceInput {
+            duration_ms: 1_000_000,
+            ..sample_source()
+        };
+        let adds: Vec<BoardOp> = (0..200)
+            .map(|i| BoardOp::AddClip {
+                source: ClipSourceRef::ByKey {
+                    source_key: src.source_key.clone(),
+                },
+                in_ms: i * 1_000,
+                out_ms: i * 1_000 + 900,
+                label: None,
+                before_clip_id: None,
+            })
+            .collect();
+        let added = mgr
+            .apply_ops(0, &adds, |_| Ok(src.clone()), |_| Ok(vec![]))
+            .unwrap();
+
+        // A range and a label for half of the clips, and the other half removed.
+        let batch: Vec<BoardOp> = added
+            .affected_clip_ids
+            .chunks(2)
+            .enumerate()
+            .flat_map(|(i, pair)| {
+                let in_ms = i as u64 * 2_000;
+                [
+                    BoardOp::UpdateClipRange {
+                        clip_id: pair[0].clone(),
+                        in_ms,
+                        out_ms: in_ms + 1_900,
+                    },
+                    BoardOp::SetClipLabel {
+                        clip_id: pair[0].clone(),
+                        label: "x".repeat(120),
+                    },
+                    BoardOp::RemoveClip {
+                        clip_id: pair[1].clone(),
+                    },
+                ]
+            })
+            .collect();
+        mgr.apply_ops(1, &batch, |_| Ok(src.clone()), |_| Ok(vec![]))
+            .unwrap();
+        assert_eq!(mgr.get().unwrap().edl.clips.len(), 100);
+        mgr.undo().unwrap();
+        assert_eq!(mgr.get().unwrap().edl.clips.len(), 200);
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
     fn some_clips_of_the_board_are_exported_in_its_order() {
         let sequence = ["a", "b", "c"].map(String::from).to_vec();
         let ids = |list: &[&str]| list.iter().map(ToString::to_string).collect::<Vec<_>>();

@@ -1,0 +1,216 @@
+import {
+  type AdjustPlan,
+  adjustableClips,
+  adjustSummary,
+  type ClipEdl,
+  formatClock,
+  type MessageCatalog,
+  parseTime,
+  parseTimeShift,
+  planFit,
+  planJoin,
+  planShift,
+} from '@ask2clip/core';
+import { useEffect, useMemo, useRef, useState } from 'react';
+
+export interface AdjustClipsPanelProps {
+  t: MessageCatalog;
+  edl: ClipEdl;
+  selectedIds: readonly string[];
+  /** `false` if the board has not changed. */
+  onApply: (plan: AdjustPlan) => Promise<boolean>;
+  onClose: () => void;
+}
+
+const LENGTH_PRESETS_MS = [30_000, 60_000, 180_000];
+
+/** An empty field moves nothing. `null`: the text is not a change of a time. */
+const shiftOf = (text: string) => (text.trim() ? parseTimeShift(text) : 0);
+
+export function AdjustClipsPanel({ t, edl, selectedIds, onApply, onClose }: AdjustClipsPanelProps) {
+  const [startText, setStartText] = useState('');
+  const [endText, setEndText] = useState('');
+  const [lengthText, setLengthText] = useState('');
+  const [isJoinAfter, setIsJoinAfter] = useState(true);
+  const [isApplying, setIsApplying] = useState(false);
+  const startRef = useRef<HTMLInputElement>(null);
+  const lengthRef = useRef<HTMLInputElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => startRef.current?.focus(), []);
+
+  useEffect(() => {
+    // On the document, so that it runs before the shortcuts of the window.
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.code !== 'Escape' || event.isComposing || event.defaultPrevented) return;
+      // An open menu takes the key for itself.
+      if (document.querySelector('details.menu[open]')) return;
+      event.preventDefault();
+      onCloseRef.current();
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  // The caller makes a new array on every render, also during playback: compare the ids.
+  const selectedKey = selectedIds.join('\n');
+  const clips = useMemo(() => adjustableClips(edl, selectedKey.split('\n')), [edl, selectedKey]);
+  const count = clips.filter((clip) => clip.isChosen).length;
+
+  const startMs = shiftOf(startText);
+  const endMs = shiftOf(endText);
+  const lengthMs = parseTime(lengthText);
+  const shiftPlan = useMemo(
+    () =>
+      startMs === null || endMs === null ? null : planShift(clips, startMs, endMs, isJoinAfter),
+    [clips, startMs, endMs, isJoinAfter],
+  );
+  const fitPlan = useMemo(
+    () => (lengthMs === null ? null : planFit(clips, lengthMs)),
+    [clips, lengthMs],
+  );
+  const joinPlan = useMemo(() => planJoin(clips), [clips]);
+
+  const apply = async (event: React.FormEvent, plan: AdjustPlan | null, after?: () => void) => {
+    event.preventDefault();
+    if (!plan || plan.ops.length === 0 || isApplying) return;
+    setIsApplying(true);
+    if (await onApply(plan)) after?.();
+    setIsApplying(false);
+  };
+
+  const canApply = (plan: AdjustPlan | null) => !isApplying && !!plan && plan.ops.length > 0;
+
+  /** What applying would do. `hasInput`: something was typed that may change nothing. */
+  const preview = (plan: AdjustPlan | null, hasInput: boolean) => {
+    const lines = plan ? adjustSummary(plan, t) : [];
+    const isIdle = hasInput && plan?.ops.length === 0;
+    return (
+      <p className="muted adjust-preview" aria-live="polite">
+        {[...(isIdle ? [t.adjustNothing] : []), ...lines].join(' \u00b7 ')}
+      </p>
+    );
+  };
+
+  const fillEdges = (start: string, end: string) => {
+    setStartText(start);
+    setEndText(end);
+    // Enter in the field applies it.
+    startRef.current?.focus();
+  };
+
+  const heading =
+    count === clips.length
+      ? count === 1
+        ? t.adjustOneHeading
+        : t.adjustAllHeading.replace('{n}', String(count))
+      : t.adjustSelectedHeading.replace('{n}', String(count));
+
+  return (
+    <section className="adjust-panel" aria-label={heading}>
+      <div className="header-row">
+        <h3>{heading}</h3>
+        <button type="button" className="btn-ghost btn-sm" onClick={onClose}>
+          {t.close}
+        </button>
+      </div>
+
+      <form onSubmit={(event) => void apply(event, shiftPlan, () => fillEdges('', ''))}>
+        <fieldset>
+          <legend>{t.adjustEdgesLegend}</legend>
+          <div className="row wrap row-tight">
+            <label className="row row-tight">
+              {t.startTime}
+              <input
+                ref={startRef}
+                type="text"
+                className="adjust-time mono"
+                placeholder="-0.5"
+                value={startText}
+                aria-invalid={startMs === null}
+                onChange={(event) => setStartText(event.target.value)}
+              />
+            </label>
+            <label className="row row-tight">
+              {t.endTime}
+              <input
+                type="text"
+                className="adjust-time mono"
+                placeholder="+500ms"
+                value={endText}
+                aria-invalid={endMs === null}
+                onChange={(event) => setEndText(event.target.value)}
+              />
+            </label>
+            <button type="submit" className="btn-sm" disabled={!canApply(shiftPlan)}>
+              {t.adjustMoveBtn}
+            </button>
+          </div>
+          <div className="row wrap row-tight">
+            <button type="button" className="pill-btn" onClick={() => fillEdges('-0.5', '+0.5')}>
+              {t.adjustMoreHalf}
+            </button>
+            <button type="button" className="pill-btn" onClick={() => fillEdges('-1', '+1')}>
+              {t.adjustMoreOne}
+            </button>
+            <button type="button" className="pill-btn" onClick={() => fillEdges('+0.5', '-0.5')}>
+              {t.adjustLessHalf}
+            </button>
+          </div>
+          <label className="row row-tight">
+            <input
+              type="checkbox"
+              checked={isJoinAfter}
+              onChange={(event) => setIsJoinAfter(event.target.checked)}
+            />
+            {t.adjustJoinAfter}
+          </label>
+          {preview(shiftPlan, Boolean(startMs || endMs))}
+        </fieldset>
+      </form>
+
+      <form onSubmit={(event) => void apply(event, fitPlan)}>
+        <fieldset>
+          <legend>{t.adjustFitLegend}</legend>
+          <div className="row wrap row-tight">
+            <input
+              ref={lengthRef}
+              type="text"
+              className="adjust-time mono"
+              placeholder="1:00"
+              aria-label={t.adjustFitLegend}
+              aria-invalid={lengthText.trim() !== '' && lengthMs === null}
+              value={lengthText}
+              onChange={(event) => setLengthText(event.target.value)}
+            />
+            {LENGTH_PRESETS_MS.map((ms) => (
+              <button
+                key={ms}
+                type="button"
+                className="pill-btn mono"
+                onClick={() => {
+                  setLengthText(formatClock(ms));
+                  lengthRef.current?.focus();
+                }}
+              >
+                {formatClock(ms)}
+              </button>
+            ))}
+            <button type="submit" className="btn-sm" disabled={!canApply(fitPlan)}>
+              {t.adjustFitBtn}
+            </button>
+          </div>
+          {preview(fitPlan, lengthMs !== null)}
+        </fieldset>
+      </form>
+
+      <form onSubmit={(event) => void apply(event, joinPlan)}>
+        <button type="submit" className="btn-sm" disabled={!canApply(joinPlan)}>
+          {t.adjustJoinBtn}
+        </button>
+        {preview(joinPlan, false)}
+      </form>
+    </section>
+  );
+}
