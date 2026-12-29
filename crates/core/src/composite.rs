@@ -708,6 +708,7 @@ mod tests {
         };
         let info = MediaInfo {
             is_mpeg_ts: false,
+            is_matroska: false,
             start_us: Some(0),
             duration_us: Some(10_000_000),
             video: vec![ffprobe::VideoStream {

@@ -555,11 +555,7 @@ pub fn run_quick_export(
     let mut expected_precise_frames: Option<u64> = None;
     let (actual_in_ms, mut actual_out_ms, staged, final_name) = match params.range {
         None => {
-            let ext = working_source
-                .extension()
-                .and_then(|s| s.to_str())
-                .filter(|s| matches!(*s, "mp4" | "mkv" | "webm"))
-                .unwrap_or("mp4");
+            let ext = copy_extension(&working_source, &info);
             let staged = ctx.workspace_dir().join(format!("staged.{ext}"));
             let res = run_ffmpeg(
                 ctx,
@@ -602,11 +598,7 @@ pub fn run_quick_export(
 
             match params.cut {
                 Cut::Fast => {
-                    let ext = working_source
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .filter(|s| matches!(*s, "mp4" | "mkv" | "webm"))
-                        .unwrap_or("mp4");
+                    let ext = copy_extension(&working_source, &info);
                     let staged = ctx.workspace_dir().join(format!("staged.{ext}"));
                     let start_us = info.start_us.unwrap_or(0);
                     let in_us = i128::from(in_ms) * 1000;
@@ -2111,6 +2103,15 @@ pub fn probe_keyframe_before_ms(
     run(Some((in_ms, in_ms.saturating_add(1_000)))).or_else(|| run(None))
 }
 
+/// The extension of a copy without encoding. A file from the cache has none of its own.
+fn copy_extension(source: &Path, info: &MediaInfo) -> &'static str {
+    match (info.is_matroska, source.extension()) {
+        (true, Some(ext)) if ext == "webm" => "webm",
+        (true, _) => "mkv",
+        (false, _) => "mp4",
+    }
+}
+
 pub(crate) fn replace_extension(name: &str, ext: &str) -> String {
     match name.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => format!("{stem}.{ext}"),
@@ -2354,6 +2355,52 @@ pub(crate) mod tests {
             Ok(())
         });
         assert_eq!(state, JobState::Completed);
+    }
+
+    #[test]
+    fn a_fast_cut_from_the_cache_keeps_the_container() {
+        let tools = offline_tools();
+        let source = long_source();
+        for ext in ["mkv", "mp4"] {
+            let name = format!("cached_{ext}");
+            let output_dir = std::env::temp_dir()
+                .join(format!("ask2clip_{name}_{}", std::process::id()))
+                .join("output");
+            let state = run_job(&name, |ctx, cache, paths| {
+                let file = ctx.workspace_dir().join(format!("section.{ext}"));
+                make_video(&tools.ffmpeg, &file, 5);
+                let key = CacheKey {
+                    platform: source.platform,
+                    media_id: source.media_id.clone(),
+                    format_key: quality_format_key(Pick::Copy(Quality::Original)),
+                    range_ms: Some((0, 5_000)),
+                };
+                let now = now_utc_secs();
+                cache
+                    .put(CacheKind::Sources, key, None, Some(ext.into()), &file, now)
+                    .unwrap();
+                let params = QuickExportParams {
+                    source: source.clone(),
+                    range: Some((2_000, 4_000)),
+                    at_ms: None,
+                    cut: Cut::Fast,
+                    quality: Quality::Original,
+                    format: ExportFormat::Video,
+                    target_size: None,
+                    crop: None,
+                    normalize_loudness: false,
+                    cookie_file: None,
+                    output_dir: output_dir.clone(),
+                    output_name: "clip.mp4".into(),
+                    tools: tools.clone(),
+                    paths: paths.clone(),
+                };
+                let outcome = run_quick_export(ctx, cache, &params)?;
+                assert_eq!(outcome.output_name, Some(format!("clip.{ext}")));
+                Ok(())
+            });
+            assert_eq!(state, JobState::Completed);
+        }
     }
 
     #[test]
@@ -2638,6 +2685,7 @@ pub(crate) mod tests {
     fn approx_eof_adjustment_only_triggers_within_one_second_near_end() {
         let info = MediaInfo {
             is_mpeg_ts: false,
+            is_matroska: false,
             start_us: Some(0),
             duration_us: Some(59_400_000),
             video: vec![ffprobe::VideoStream {
