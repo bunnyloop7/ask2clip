@@ -42,6 +42,83 @@ export interface ExportBarProps {
   notice: ReactNode;
 }
 
+export interface ExportJobLineProps
+  extends Pick<
+    ExportBarProps,
+    'locale' | 't' | 'progress' | 'onCancel' | 'onReveal' | 'onCopy' | 'onRetry' | 'onDismiss'
+  > {
+  job: ExportBarJob;
+  /** What a job with output is called. */
+  doneText?: string;
+  isAutoCopied?: boolean;
+  /** [Copy file] is for a single file. */
+  canCopy?: boolean;
+}
+
+/** One export in one line: its progress, its files or why it failed. */
+export function ExportJobLine({
+  job,
+  locale,
+  t,
+  doneText = '',
+  progress,
+  isAutoCopied,
+  canCopy,
+  onCancel,
+  onReveal,
+  onCopy,
+  onRetry,
+  onDismiss,
+}: ExportJobLineProps) {
+  const { job_id: jobId, error, items, state } = job.job;
+  if (job.kind === 'progress') {
+    return (
+      <div className="export-bar-job">
+        <JobProgressBlock job={job.job} progress={progress} t={t} />
+        <button type="button" className="btn-sm btn-danger" onClick={() => onCancel(jobId)}>
+          {t.jobCancel}
+        </button>
+      </div>
+    );
+  }
+  const code = (error ?? items.find((item) => item.error)?.error)?.code;
+  const text =
+    job.kind === 'done'
+      ? doneText
+      : code
+        ? errorGuidance(code, locale).cause
+        : labelJobState(state, t);
+  return (
+    <div className="export-bar-job">
+      <span className={`grow ellipsis ${job.kind === 'done' ? '' : 'warn'}`} title={text}>
+        {text}
+      </span>
+      {(job.kind === 'done' || job.kind === 'partial') && (
+        <JobOutputButtons
+          jobId={jobId}
+          t={t}
+          onCopy={onCopy}
+          onReveal={onReveal}
+          isAutoCopied={isAutoCopied}
+          canCopy={canCopy}
+        />
+      )}
+      {(job.kind === 'failed' || job.kind === 'partial') && job.canRetry && (
+        <JobRetryButton job={job.job} t={t} onRetry={onRetry} />
+      )}
+      <button
+        type="button"
+        className="btn-ghost btn-sm"
+        aria-label={t.dismissNotice}
+        title={t.dismissNotice}
+        onClick={onDismiss}
+      >
+        {'\u00d7'}
+      </button>
+    </div>
+  );
+}
+
 /** The chosen range and the ways to save it, always in reach at the bottom of the popup. */
 export function ExportBar({
   os,
@@ -67,61 +144,24 @@ export function ExportBar({
   onDismiss,
   notice,
 }: ExportBarProps) {
-  const jobLine = () => {
-    if (!job) return null;
-    const { job_id: jobId, error, items, state } = job.job;
-    if (job.kind === 'progress') {
-      return (
-        <>
-          <JobProgressBlock job={job.job} progress={progress} t={t} />
-          <button type="button" className="btn-sm btn-danger" onClick={() => onCancel(jobId)}>
-            {t.jobCancel}
-          </button>
-        </>
-      );
-    }
-    const name = items[0]?.output_name ?? jobLabel ?? '';
-    const code = (error ?? items.find((item) => item.error)?.error)?.code;
-    const text =
-      job.kind === 'done'
-        ? name
-        : code
-          ? errorGuidance(code, locale).cause
-          : labelJobState(state, t);
-    return (
-      <>
-        <span className={`grow ellipsis ${job.kind === 'done' ? '' : 'warn'}`} title={text}>
-          {text}
-        </span>
-        {job.kind === 'done' && (
-          <JobOutputButtons
-            jobId={jobId}
-            t={t}
-            onCopy={onCopy}
-            onReveal={onReveal}
-            isAutoCopied={isAutoCopied}
-          />
-        )}
-        {job.kind === 'failed' && job.canRetry && (
-          <JobRetryButton job={job.job} t={t} onRetry={onRetry} />
-        )}
-        <button
-          type="button"
-          className="btn-ghost btn-sm"
-          aria-label={t.dismissNotice}
-          title={t.dismissNotice}
-          onClick={onDismiss}
-        >
-          ×
-        </button>
-      </>
-    );
-  };
-
   return (
     <section className="export-bar" aria-label={t.exportBarLabel}>
       {notice}
-      {job && <div className="export-bar-job">{jobLine()}</div>}
+      {job && (
+        <ExportJobLine
+          job={job}
+          locale={locale}
+          t={t}
+          doneText={job.job.items[0]?.output_name ?? jobLabel ?? ''}
+          progress={progress}
+          isAutoCopied={isAutoCopied}
+          onCancel={onCancel}
+          onReveal={onReveal}
+          onCopy={onCopy}
+          onRetry={onRetry}
+          onDismiss={onDismiss}
+        />
+      )}
       <div className="export-bar-main">
         <div className="export-bar-range">
           <span className="mono">{range}</span>

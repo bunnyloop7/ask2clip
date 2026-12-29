@@ -1129,6 +1129,7 @@ kbd {
   gap: 6px;
   /* A Shift click selects rows, not their text. */
   user-select: none;
+  cursor: pointer;
 }
 
 .board-clip .btn-sm {
@@ -1327,14 +1328,182 @@ kbd {
     grid-template-columns: minmax(0, 1.45fr) minmax(330px, 0.95fr);
   }
 
-  .wb-rail {
-    position: sticky;
-    top: 10px;
-    /* A long clip list must not push the export settings out of reach. */
+  /* The board is as high as the window: its parts scroll, the page does not. */
+  .shell-board {
+    display: flex;
+    flex-direction: column;
+    height: calc(100vh - 24px);
+  }
+
+  .shell-board > .wb-grid {
+    flex: 1 1 0;
+    min-height: 0;
+    grid-template-rows: minmax(0, 1fr);
+    align-items: stretch;
+  }
+
+  .wb-stage {
     align-content: start;
-    max-height: calc(100vh - 20px);
+    min-height: 0;
+    /* Room for focus rings, which a scroll area would cut off. */
+    margin: -4px;
+    padding: 4px;
+    overflow: hidden auto;
+  }
+
+  .wb-rail {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  /* Takes what the others leave; in it only the list scrolls. */
+  .wb-rail > .board-clips {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+  }
+
+  .wb-rail .wb-clip-list {
+    flex: 1 1 0;
+    min-height: 150px;
+    max-height: none;
+  }
+
+  .wb-rail > .wb-rail-middle {
+    flex: 0 1 auto;
+    /* The mode switch stays in sight. */
+    min-height: 100px;
+    /* Earlier jobs must not squeeze the clip list. */
+    max-height: 30%;
+    margin: -4px;
+    padding: 4px;
     overflow-y: auto;
   }
+
+  .wb-rail > .wb-rail-middle:has(.export-settings[open]) {
+    max-height: 60%;
+  }
+}
+
+.wb-rail-middle {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 10px;
+}
+
+.export-settings > summary {
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.export-settings-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.board-export-bar {
+  /* In one column the page scrolls, and [Export] stays in reach. */
+  position: sticky;
+  bottom: 8px;
+  z-index: 20;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+/* The column is narrower than the popup: buttons wrap instead of being cut off. */
+.board-export-bar .export-bar-job {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.board-export-bar .export-bar-job > .progress-block {
+  display: grid;
+  flex: 1 1 200px;
+  gap: 4px;
+}
+
+.board-export-bar .export-bar-job > .grow {
+  flex-basis: 120px;
+}
+
+/* A reason is read in full, on its own row, with the buttons under it. */
+.board-export-bar .export-bar-job > .warn {
+  flex-basis: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.board-actions {
+  flex: 1 1 auto;
+  justify-content: flex-end;
+}
+
+.menu {
+  position: relative;
+}
+
+.menu > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 25px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 0.78rem;
+  font-weight: 500;
+  white-space: nowrap;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+
+.menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.menu > summary:hover,
+.menu[open] > summary {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.menu-items {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 40;
+  display: grid;
+  gap: 2px;
+  width: max-content;
+  max-width: 300px;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-popover);
+}
+
+.menu-item {
+  justify-content: flex-start;
+  text-align: left;
+  white-space: normal;
+}
+
+.menu-separated {
+  border-top-color: var(--border-strong);
+  border-radius: 0;
 }
 
 .wb-scroll-list {

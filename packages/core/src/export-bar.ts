@@ -9,7 +9,9 @@ export type ExportBlock = 'invalid_range' | 'too_long_for_size' | 'too_long_for_
 export type ExportBarJob =
   | { kind: 'progress'; job: JobSummary }
   | { kind: 'done'; job: JobSummary }
-  | { kind: 'failed'; job: JobSummary; canRetry: boolean };
+  | { kind: 'failed'; job: JobSummary; canRetry: boolean }
+  /** Some files are there and some have failed, as a batch of the board can end. */
+  | { kind: 'partial'; job: JobSummary; canRetry: boolean };
 
 /** The export that the bar reports on once nothing runs, and the video it was started for. */
 export interface StartedExport {
@@ -49,10 +51,40 @@ export function exportBarState({
 
   const ended =
     last?.sourceKey === sourceKey ? jobs.find((job) => job.job_id === last.jobId) : undefined;
-  if (!ended || ended.state === 'CANCELLED') return { block, job: null };
-  if (hasJobOutput(ended)) return { block, job: { kind: 'done', job: ended } };
-  const canRetry = canRetryJob(ended) && !wasRetried(ended.job_id, jobs);
-  return { block, job: { kind: 'failed', job: ended, canRetry } };
+  return { block, job: ended ? endedLine(ended, jobs) : null };
+}
+
+/** `null` for a job that was cancelled. */
+function endedLine(ended: JobSummary, jobs: readonly JobSummary[]): ExportBarJob | null {
+  if (ended.state === 'CANCELLED') return null;
+  if (hasJobOutput(ended)) return { kind: 'done', job: ended };
+  return { kind: 'failed', job: ended, canRetry: isRetryOffered(ended, jobs) };
+}
+
+function isRetryOffered(job: JobSummary, jobs: readonly JobSummary[]): boolean {
+  return canRetryJob(job) && !wasRetried(job.job_id, jobs);
+}
+
+/**
+ * The job of the board that the bar reports on: the newest one that runs, or else the one that
+ * ended last. `jobs` is in the order of the starts, which need not be that of the ends.
+ */
+export function boardBarJob(
+  jobs: readonly JobSummary[],
+  lastEndedId: string | null,
+  dismissedId: string | null,
+): ExportBarJob | null {
+  const newest = [...jobs].reverse();
+  const unfinished = newest.filter((job) => !isJobFinished(job.state));
+  const running = unfinished.find((job) => job.state !== 'QUEUED') ?? unfinished[0];
+  if (running) return { kind: 'progress', job: running };
+
+  const ended = newest.find((job) => job.job_id === lastEndedId) ?? newest[0];
+  if (!ended || ended.job_id === dismissedId) return null;
+  if (ended.state === 'PARTIALLY_COMPLETED') {
+    return { kind: 'partial', job: ended, canRetry: isRetryOffered(ended, jobs) };
+  }
+  return endedLine(ended, jobs);
 }
 
 /**

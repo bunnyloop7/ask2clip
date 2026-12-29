@@ -170,19 +170,25 @@ export function JobOutputButtons({
   onCopy,
   onReveal,
   isAutoCopied,
-}: Pick<JobStatusCardProps, 't' | 'onCopy' | 'onReveal' | 'isAutoCopied'> & { jobId: string }) {
+  canCopy = true,
+}: Pick<JobStatusCardProps, 't' | 'onCopy' | 'onReveal' | 'isAutoCopied'> & {
+  jobId: string;
+  canCopy?: boolean;
+}) {
   const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
   return (
     <>
-      <button
-        type="button"
-        className="btn-sm btn-primary"
-        onClick={() =>
-          void onCopy(jobId).then((isCopied) => setCopiedJobId(isCopied ? jobId : null))
-        }
-      >
-        {isAutoCopied || copiedJobId === jobId ? t.outputCopied : t.copyOutput}
-      </button>
+      {canCopy && (
+        <button
+          type="button"
+          className="btn-sm btn-primary"
+          onClick={() =>
+            void onCopy(jobId).then((isCopied) => setCopiedJobId(isCopied ? jobId : null))
+          }
+        >
+          {isAutoCopied || copiedJobId === jobId ? t.outputCopied : t.copyOutput}
+        </button>
+      )}
       <button type="button" className="btn-sm" onClick={() => onReveal(jobId)}>
         {t.revealOutput}
       </button>

@@ -353,4 +353,9 @@ export const ko: MessageCatalog = {
   shortcutSelectAll: '모든 클립 선택',
   shortcutCollapseSelection: '한 클립 선택으로 돌아가기',
   shortcutBoardPlaying: '보드 재생 중: 삭제 / 건너뛰기',
+  boardMoreMenu: '더 보기',
+  clipCountOne: '클립 1개',
+  clipCount: '클립 {n}개',
+  cutShortFast: '빠른 절단',
+  cutShortPrecise: '정밀 절단',
 };

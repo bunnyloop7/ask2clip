@@ -1,5 +1,7 @@
-import type { Chapter, Clip, Source, SourceInfo } from './generated/contracts';
+import type { Chapter, Clip, ExportSettings, Source, SourceInfo } from './generated/contracts';
+import type { MessageCatalog } from './i18n';
 import { MAX_BOARD_CLIP_MS, MIN_CLIP_MS, sanitizeInlineText } from './review';
+import { formatClock } from './time';
 
 /** The limits of the board document. */
 export const MAX_BOARD_CLIPS = 200;
@@ -174,4 +176,30 @@ export function planBoardAdd(
     })),
     leftOut: fresh.length - fitting.length,
   };
+}
+
+/** What [Export] of the board will do, for the closed settings above it. */
+export function boardExportSummary(
+  settings: ExportSettings,
+  clipCount: number,
+  totalMs: number,
+  t: MessageCatalog,
+): string {
+  const { mode, cut, quality, composite } = settings;
+  if (mode === 'individual' || !composite) {
+    return [
+      t.modeIndividual,
+      cut === 'fast' ? t.cutShortFast : t.cutShortPrecise,
+      quality === 'original' ? t.qualityOriginal : `${quality.max_short_edge}p`,
+    ].join(' \u00b7 ');
+  }
+  const { frame } = composite;
+  return [
+    t.modeComposite,
+    clipCount === 1 ? t.clipCountOne : t.clipCount.replace('{n}', String(clipCount)),
+    formatClock(totalMs),
+    frame.kind === 'fixed'
+      ? `${frame.aspect} ${Math.min(frame.width, frame.height)}p`
+      : `${t.aspectMatchShort} ${frame.short_edge}p`,
+  ].join(' \u00b7 ');
 }

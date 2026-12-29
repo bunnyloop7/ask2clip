@@ -354,4 +354,9 @@ export const ja: MessageCatalog = {
   shortcutSelectAll: 'すべてのクリップを選択',
   shortcutCollapseSelection: '1件の選択に戻す',
   shortcutBoardPlaying: 'ボード再生中: 削除 / スキップ',
+  boardMoreMenu: 'その他',
+  clipCountOne: 'クリップ1件',
+  clipCount: 'クリップ{n}件',
+  cutShortFast: '高速カット',
+  cutShortPrecise: '正確カット',
 };

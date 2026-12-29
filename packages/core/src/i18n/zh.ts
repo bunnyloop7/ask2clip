@@ -351,4 +351,9 @@ export const zh: MessageCatalog = {
   shortcutSelectAll: '选择所有片段',
   shortcutCollapseSelection: '恢复为只选一个片段',
   shortcutBoardPlaying: '播放剪辑板时：移除 / 跳过',
+  boardMoreMenu: '更多',
+  clipCountOne: '1 个片段',
+  clipCount: '{n} 个片段',
+  cutShortFast: '快速剪切',
+  cutShortPrecise: '精确剪切',
 };

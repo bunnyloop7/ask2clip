@@ -351,6 +351,11 @@ export const en = {
   shortcutSelectAll: 'Select all clips',
   shortcutCollapseSelection: 'Back to one selected clip',
   shortcutBoardPlaying: 'While the board plays: remove / skip',
+  boardMoreMenu: 'More',
+  clipCountOne: '1 clip',
+  clipCount: '{n} clips',
+  cutShortFast: 'Fast cut',
+  cutShortPrecise: 'Precise cut',
 } as const;
 
 export type MessageKey = keyof typeof en;

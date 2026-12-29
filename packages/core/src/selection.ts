@@ -1,5 +1,5 @@
 /** Choosing several clips of the board, and what can be done with them at once. */
-import type { Clip } from './generated/contracts';
+import type { Clip, Os } from './generated/contracts';
 
 export interface ClipSelection {
   /** The clips that were chosen together. Empty: only the current clip. */
@@ -172,4 +172,18 @@ export function duplicateClipOps(
     })),
     leftOut: clips.length - fitting.length,
   };
+}
+
+/** Open the clip in the player, add or remove it from the selection, or select up to it. */
+export type ClipPick = 'open' | 'toggle' | 'range';
+
+/** What a click in a clip row does. `onControl`: it belongs to another control of the row. */
+export function rowPick(
+  keys: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean },
+  os: Os,
+  onControl: boolean,
+): ClipPick | null {
+  if (onControl) return null;
+  if (keys.shiftKey) return 'range';
+  return (os === 'macos' ? keys.metaKey : keys.ctrlKey) ? 'toggle' : 'open';
 }

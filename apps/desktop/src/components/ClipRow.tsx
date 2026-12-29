@@ -1,9 +1,18 @@
-import { formatTime, type MessageCatalog, type Os, type StoryboardSprite } from '@ask2clip/core';
-import { type MouseEvent, memo } from 'react';
+import {
+  type ClipPick,
+  formatTime,
+  type MessageCatalog,
+  type Os,
+  rowPick,
+  type StoryboardSprite,
+} from '@ask2clip/core';
+import { type MouseEvent, memo, useRef } from 'react';
 import { ClipPicture } from './ClipPicture';
 
-/** Open the clip in the player, add or remove it from the selection, or select up to it. */
-export type ClipPick = 'open' | 'toggle' | 'range';
+/** What a row holds that does something of its own. */
+function isOnControl(target: EventTarget): boolean {
+  return (target as Element).closest('button, input') !== null;
+}
 
 export interface ClipRowActions {
   pick(clipId: string, how: ClipPick): void;
@@ -58,10 +67,8 @@ export const ClipRow = memo(function ClipRow({
   actions,
 }: ClipRowProps) {
   const name = label || title || clipId;
-  const modifierPick = (event: MouseEvent): ClipPick | null => {
-    if (event.shiftKey) return 'range';
-    return (os === 'macos' ? event.metaKey : event.ctrlKey) ? 'toggle' : null;
-  };
+  /** A press on the grip that ends elsewhere in the row still clicks the row. */
+  const pressedOnControlRef = useRef(false);
   const className = [
     'clip-row',
     'board-clip',
@@ -84,9 +91,14 @@ export const ClipRow = memo(function ClipRow({
       aria-selected={isSelected}
       aria-current={isCurrent || undefined}
       className={className}
+      onPointerDownCapture={(event) => {
+        pressedOnControlRef.current = isOnControl(event.target);
+      }}
       onClick={(event) => {
-        const how = modifierPick(event);
-        if (how && !(event.target as Element).closest('button, input')) actions.pick(clipId, how);
+        const onControl = pressedOnControlRef.current || isOnControl(event.target);
+        pressedOnControlRef.current = false;
+        const how: ClipPick | null = rowPick(event, os, onControl);
+        if (how) actions.pick(clipId, how);
       }}
     >
       {/* biome-ignore lint/a11y/useSemanticElements: a cell of the grid above. */}
@@ -132,7 +144,7 @@ export const ClipRow = memo(function ClipRow({
           type="button"
           className="clip-title-btn ellipsis"
           title={name}
-          onClick={(event) => actions.pick(clipId, modifierPick(event) ?? 'open')}
+          onClick={(event) => actions.pick(clipId, rowPick(event, os, false) ?? 'open')}
         >
           {name}
         </button>

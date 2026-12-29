@@ -2,33 +2,28 @@ import {
   type AiPreview,
   type AiResult,
   type AppError,
-  type Aspect,
   adjustRangeBoundary,
   type Bootstrap,
+  boardBarJob,
   boardClipsInOrder,
-  buildFixedFrame,
   type Candidate,
   type ClipEdl,
+  type ClipPick,
   type ClipSelection,
   type ClipStep,
-  type Cut,
   canonicalVideoUrl,
   chapterClips,
   clampClipRange,
   clipAfterRemoval,
   clipListEntries,
   clipListText,
-  describeCompositeOutput,
   duplicateClipOps,
   extractDroppedUrls,
-  type Fit,
-  FPS_PRESETS,
-  type Fps,
-  formatClock,
   formatDurationSeconds,
   formatTime,
   formatViewCount,
   type Hit,
+  isJobFinished,
   isTargetInPreviewWindow,
   isYtDlpOutdated,
   type JobSummary,
@@ -51,13 +46,11 @@ import {
   type PreviewWindow,
   parseTime,
   previewWindowForTarget,
-  type Quality,
   recordAcceleratorFromKey,
   reorderBeforeClipId,
   resolveShortcut,
   resolveTimeInput,
   type Settings,
-  SHORT_EDGE_PRESETS,
   type ShortcutTargetKind,
   type SourceInfo,
   type StoryboardSprite,
@@ -77,10 +70,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AddClipsButton, type BoardAddHandlers } from './components/AddClipsButton';
-import { type ClipPick, ClipRow, type ClipRowActions } from './components/ClipRow';
+import { BoardRail } from './components/BoardRail';
+import type { ClipRowActions } from './components/ClipRow';
 import { ErrorAlert } from './components/ErrorAlert';
 import { JobAnnouncer } from './components/JobAnnouncer';
-import { JobList } from './components/JobList';
 import type { JobProgressView } from './components/JobStatusCard';
 import { LinkListStatus, PendingLinkRow } from './components/LinkRows';
 import { PastedRangesBar, pasteIntoTimeField, usePastedRanges } from './components/PastedRanges';
@@ -147,7 +140,6 @@ interface WorkbenchViewProps {
 }
 
 const NO_IDS: readonly string[] = [];
-const NO_SPRITES: readonly StoryboardSprite[] = [];
 /** How long a note about the board stays. */
 const BOARD_NOTICE_MS = 6_000;
 /** Finished videos whose clip list can still be copied. */
@@ -178,6 +170,8 @@ function classifyTarget(target: EventTarget | null): ShortcutTargetKind {
   if (tag === 'BUTTON') {
     return target.getAttribute('role') === 'slider' ? 'interactive' : 'button';
   }
+  // The keys that open and close it are its own, as those of a button.
+  if (tag === 'SUMMARY') return 'button';
   if (tag === 'SELECT' || tag === 'A') return 'interactive';
   return 'none';
 }
@@ -226,6 +220,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [previewWindow, setPreviewWindow] = useState<PreviewWindow | null>(null);
   const [mediaOriginMs, setMediaOriginMs] = useState(0);
   const [previewLoading, setPreviewLoading] = useState(false);
+  /** The clip that was clicked, as long as its video is looked up. */
+  const [openingClip, setOpeningClip] = useState<{ turn: number; title: string } | null>(null);
   const [waveform, setWaveform] = useState<TimelineWaveform | null>(null);
   const [storyboards, setStoryboards] = useState<StoryboardSprite[]>([]);
   const [playbackRate, setPlaybackRate] = useState<PlaybackRate>(1);
@@ -272,6 +268,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [boardNotice, setBoardNotice] = useState<string | null>(null);
   /** The clip list of each joined video that was exported since the app started. */
   const [jobClipLists, setJobClipLists] = useState<Record<string, string>>({});
+  /** The export bar of the board: the job that ended last and the one whose line was closed. */
+  const [lastEndedJobId, setLastEndedJobId] = useState<string | null>(null);
+  const [dismissedJobId, setDismissedJobId] = useState<string | null>(null);
+  /** Here and not in the column, which is gone while another tab is shown. */
+  const [isExportOpen, setIsExportOpen] = useState(false);
   const boardRevRef = useRef(0);
   /** Removals run one after the other, each on the board that the one before has left. */
   const removalQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -819,11 +820,14 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
     let info: SourceInfo | undefined = probedMap[sourceKey];
     if (!info) {
+      if (!run) setOpeningClip({ turn, title: src.title || src.url });
       try {
         info = await probeClipSource(src.url);
       } catch (err: unknown) {
         if (turn === openTurnRef.current) setErrorCode(parseErrorCode(err));
         return false;
+      } finally {
+        setOpeningClip((prev) => (prev?.turn === turn ? null : prev));
       }
     }
     if (turn !== openTurnRef.current) return true;
@@ -1040,6 +1044,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       const summary = event.payload;
       if (summary.kind === 'board_individual' || summary.kind === 'board_composite') {
         setBoardJobs((prev) => upsertJob(prev, summary));
+        if (isJobFinished(summary.state)) setLastEndedJobId(summary.job_id);
         if (summary.error) {
           setErrorCode(summary.error.code);
         }
@@ -1544,8 +1549,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     [board],
   );
   const chosenClipIds = selectedClipIds(selection, clipOrder, selectedClipId);
-  const chosenSet = new Set(chosenClipIds);
-  const isMultiSelection = chosenClipIds.length >= 2;
   const chosenDurationMs = chosenClipIds.reduce((sum, id) => {
     const clip = clipById.get(id);
     return clip ? sum + Math.max(0, clip.out_ms - clip.in_ms) : sum;
@@ -1797,6 +1800,36 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     }
   };
 
+  const exportJob = boardBarJob(boardJobs, lastEndedJobId, dismissedJobId);
+  const cancelJob = (jobId: string) => void invoke('job_cancel', { jobId });
+  const revealOutput = (jobId: string) => void invoke('job_reveal_output', { jobId });
+  const copyOutput = (jobId: string) =>
+    invoke('job_copy_output', { jobId }).then(
+      () => true,
+      (err: unknown) => {
+        setErrorCode(parseErrorCode(err));
+        return false;
+      },
+    );
+  const retryJob = async (jobId: string) => {
+    // Before the call, so that an error of the new job is not cleared.
+    setErrorCode(null);
+    try {
+      const retried = await invoke<{ job_id: string }>('job_retry_failed', {
+        idempotencyKey: `retry_${jobId}_${Date.now()}`,
+        jobId,
+      });
+      setJobClipLists((prev) => {
+        const list = prev[jobId];
+        return list ? keepNewest(prev, retried.job_id, list, KEPT_CLIP_LISTS) : prev;
+      });
+    } catch (err: unknown) {
+      setErrorCode(parseErrorCode(err));
+    }
+  };
+  const runFileCommand = (command: string, args?: Record<string, unknown>) =>
+    void invoke(command, args).catch((err: unknown) => setErrorCode(parseErrorCode(err)));
+
   const compositeSettings =
     board?.edl.export.mode === 'composite' ? (board.edl.export.composite ?? null) : null;
   const isCompositePreviewActive = compositeSettings !== null && compositeFramePreview;
@@ -1882,7 +1915,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
   return (
     <main
-      className="shell drop-shell"
+      className={`shell drop-shell ${tab === 'board' ? 'shell-board' : ''}`}
       data-window="workbench"
       onDragOver={(event) => {
         if (
@@ -2272,6 +2305,17 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     {t.aiSearchPlanRun}
                   </button>
                 </div>
+              </section>
+            )}
+
+            {openingClip?.turn === openTurnRef.current && (
+              <section className="loading-card" aria-busy="true">
+                <strong className="ellipsis" title={openingClip.title}>
+                  {openingClip.title}
+                </strong>
+                <span className="muted" role="status">
+                  {t.probingSource}
+                </span>
               </section>
             )}
 
@@ -2958,561 +3002,76 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
             )}
           </div>
 
-          <aside className="wb-rail">
-            <section className="card">
-              <div className="header-row wrap">
-                <div className="row row-tight">
-                  <h2>
-                    {t.boardClipsHeading} ({board?.edl.sequence.length ?? 0})
-                  </h2>
-                  <span className="badge mono">
-                    {t.boardTotalDuration}: {formatTime(totalBoardDurationMs)}
-                  </span>
-                </div>
-                <div className="row row-tight">
-                  {boardRun && (
-                    <>
-                      <span className="badge mono">
-                        {boardRun.index + 1}/{boardRun.clips.length}
-                      </span>
-                      <span className="muted">{t.boardPlayHint}</span>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    className="btn-sm"
-                    title={`${boardRun ? t.stopBoardBtn : t.playBoardBtn} (Shift+Space)`}
-                    disabled={boardClips.length === 0}
-                    onClick={toggleBoardPlayback}
-                  >
-                    {boardRun ? t.stopBoardBtn : t.playBoardBtn}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-sm"
-                    title={`${t.boardUndo} (${bootstrap.os === 'macos' ? '⌘+Z' : 'Ctrl+Z'})`}
-                    onClick={() => void stepHistory('edl_undo')}
-                  >
-                    {t.boardUndo}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn-sm"
-                    title={`${t.boardRedo} (${bootstrap.os === 'macos' ? '⌘+Shift+Z' : 'Ctrl+Y'})`}
-                    onClick={() => void stepHistory('edl_redo')}
-                  >
-                    {t.boardRedo}
-                  </button>
-                </div>
-              </div>
-
-              {board && board.edl.sequence.length > 0 ? (
-                <>
-                  <div className="row wrap row-tight">
-                    <button type="button" className="btn-ghost btn-sm" onClick={sortClips}>
-                      {t.sortBySource}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-ghost btn-sm btn-danger"
-                      title={t.clearBoardHint}
-                      onClick={clearBoard}
-                    >
-                      {t.clearBoard}
-                    </button>
-                  </div>
-                  {isMultiSelection && (
-                    <div className="selection-bar row wrap row-tight">
-                      <strong role="status">
-                        {t.selectedCount.replace('{n}', String(chosenClipIds.length))} ·{' '}
-                        {formatClock(chosenDurationMs)}
-                      </strong>
-                      <button
-                        type="button"
-                        className="btn-sm btn-danger"
-                        onClick={() => void removeClips(chosenClipIds)}
-                      >
-                        {t.deleteSelected}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-sm"
-                        onClick={() => duplicateClips(chosenClipIds)}
-                      >
-                        {t.duplicateClip}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-sm"
-                        onClick={() => void startExport(chosenClipIds)}
-                      >
-                        {t.saveSelected}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ghost btn-sm"
-                        onClick={() => setSelection(NO_SELECTION)}
-                      >
-                        {t.selectNone}
-                      </button>
-                    </div>
-                  )}
-                  {/* biome-ignore lint/a11y/useSemanticElements: a table cannot be laid out so. */}
-                  <div
-                    role="grid"
-                    aria-multiselectable="true"
-                    aria-label={t.boardClipsHeading}
-                    className={`wb-scroll-list wb-clip-list ${isMultiSelection ? 'clip-list-multi' : ''}`}
-                  >
-                    {board.edl.sequence.map((clipId, index) => {
-                      const clip = clipById.get(clipId);
-                      if (!clip) return null;
-                      const src = board.edl.sources.find((s) => s.source_id === clip.source_id);
-                      const sourceKey = src ? `${src.platform}:${src.media_id}` : '';
-                      return (
-                        <ClipRow
-                          key={clipId}
-                          clipId={clipId}
-                          number={index + 1}
-                          label={clip.label}
-                          title={src?.title ?? ''}
-                          inMs={clip.in_ms}
-                          outMs={clip.out_ms}
-                          os={bootstrap.os}
-                          sprites={clipPictures.sprites[sourceKey] ?? NO_SPRITES}
-                          thumbToken={sourceKey ? thumbTokenForSourceKey(sourceKey) : null}
-                          stillToken={clipPictures.stills[sourceKey] ?? null}
-                          isSelected={chosenSet.has(clipId)}
-                          isCurrent={selectedClipId === clipId}
-                          isDragging={draggedClipId === clipId}
-                          drop={
-                            dropTarget?.clipId === clipId
-                              ? dropTarget.after
-                                ? 'after'
-                                : 'before'
-                              : null
-                          }
-                          isFirst={index === 0}
-                          isLast={index === board.edl.sequence.length - 1}
-                          t={t}
-                          actions={rowActions}
-                        />
-                      );
-                    })}
-                  </div>
-                </>
-              ) : (
-                <p className="muted">{t.boardClipsEmpty}</p>
-              )}
-              {boardNotice && (
-                <p className="muted" role="status">
-                  {boardNotice}
-                </p>
-              )}
-              <div className="row wrap row-tight">
-                <button
-                  type="button"
-                  className="btn-ghost btn-sm"
-                  onClick={() =>
-                    void invoke('edl_export_file').catch((err: unknown) =>
-                      setErrorCode(parseErrorCode(err)),
-                    )
-                  }
-                >
-                  {t.boardExport}
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost btn-sm"
-                  onClick={() =>
-                    void invoke('edl_import_file').catch((err: unknown) =>
-                      setErrorCode(parseErrorCode(err)),
-                    )
-                  }
-                >
-                  {t.boardImport}
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost btn-sm"
-                  disabled={!board || board.edl.sequence.length === 0}
-                  onClick={() =>
-                    void invoke('edl_export_nle', { format: 'fcpxml' }).catch((err: unknown) =>
-                      setErrorCode(parseErrorCode(err)),
-                    )
-                  }
-                >
-                  {t.boardExportFcpxml}
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost btn-sm"
-                  disabled={!board || board.edl.sequence.length === 0}
-                  onClick={() =>
-                    void invoke('edl_export_nle', { format: 'srt' }).catch((err: unknown) =>
-                      setErrorCode(parseErrorCode(err)),
-                    )
-                  }
-                >
-                  {t.boardExportSrt}
-                </button>
-                <button
-                  type="button"
-                  className="btn-ghost btn-sm"
-                  disabled={!board || board.edl.sequence.length === 0}
-                  onClick={copyClipList}
-                >
-                  {t.copyClipList}
-                </button>
-              </div>
-            </section>
-
-            {board && (
-              <section className="card">
-                <div className="header-row wrap">
-                  <h2>{t.boardExportHeading}</h2>
-                  <fieldset className="segmented" aria-label={t.exportMode}>
-                    <button
-                      type="button"
-                      className={`segmented-btn ${board.edl.export.mode === 'individual' ? 'segmented-active' : ''}`}
-                      onClick={() =>
-                        void applyBoardOps([
-                          {
-                            op: 'set_export',
-                            export: { ...board.edl.export, mode: 'individual' },
-                          },
-                        ])
-                      }
-                    >
-                      {t.modeIndividual}
-                    </button>
-                    <button
-                      type="button"
-                      className={`segmented-btn ${board.edl.export.mode === 'composite' ? 'segmented-active' : ''}`}
-                      onClick={() => {
-                        const nextExport = {
-                          ...board.edl.export,
-                          mode: 'composite' as const,
-                          cut: 'precise' as const,
-                          composite: board.edl.export.composite ?? {
-                            frame: { kind: 'match_first_clip' as const, short_edge: 1080 as const },
-                            fps: { kind: 'match_first_clip' as const },
-                            fit: 'blur_pad' as const,
-                            video_codec: 'h264' as const,
-                            audio_codec: 'aac' as const,
-                            container: 'mp4' as const,
-                          },
-                        };
-                        void applyBoardOps([{ op: 'set_export', export: nextExport }]);
-                      }}
-                    >
-                      {t.modeComposite}
-                    </button>
-                  </fieldset>
-                </div>
-
-                {board.edl.export.mode === 'composite' && board.edl.export.composite && (
-                  <div className="tool-list">
-                    <div className="field-stack">
-                      <span className="field-label">{t.aspectRatio}</span>
-                      <fieldset className="segmented segmented-fill" aria-label={t.aspectRatio}>
-                        {(
-                          [
-                            ['match_first_clip', t.aspectMatchShort],
-                            ['16:9', '16:9'],
-                            ['9:16', '9:16'],
-                            ['1:1', '1:1'],
-                            ['4:5', '4:5'],
-                          ] as const
-                        ).map(([val, label]) => {
-                          const comp = board.edl.export.composite;
-                          if (!comp) return null;
-                          const currentVal =
-                            comp.frame.kind === 'fixed' ? comp.frame.aspect : 'match_first_clip';
-                          return (
-                            <button
-                              key={val}
-                              type="button"
-                              className={`segmented-btn ${currentVal === val ? 'segmented-active' : ''}`}
-                              onClick={() => {
-                                const shortEdge = (
-                                  comp.frame.kind === 'fixed'
-                                    ? Math.min(comp.frame.width, comp.frame.height)
-                                    : comp.frame.short_edge
-                                ) as 2160 | 1440 | 1080 | 720 | 480;
-                                const validEdge = SHORT_EDGE_PRESETS.includes(shortEdge)
-                                  ? shortEdge
-                                  : 1080;
-                                const nextFrame =
-                                  val === 'match_first_clip'
-                                    ? ({
-                                        kind: 'match_first_clip',
-                                        short_edge: validEdge,
-                                      } as const)
-                                    : buildFixedFrame(val as Aspect, validEdge);
-                                void applyBoardOps([
-                                  {
-                                    op: 'set_export',
-                                    export: {
-                                      ...board.edl.export,
-                                      composite: { ...comp, frame: nextFrame },
-                                    },
-                                  },
-                                ]);
-                              }}
-                            >
-                              {label}
-                            </button>
-                          );
-                        })}
-                      </fieldset>
-                    </div>
-
-                    <div className="field-stack">
-                      <span className="field-label">{t.fitMode}</span>
-                      <fieldset className="segmented segmented-fill" aria-label={t.fitMode}>
-                        {(
-                          [
-                            ['blur_pad', t.fitBlurPad],
-                            ['letterbox', t.fitLetterbox],
-                            ['crop_center', t.fitCropCenter],
-                          ] as const
-                        ).map(([fitVal, label]) => {
-                          const comp = board.edl.export.composite;
-                          if (!comp) return null;
-                          return (
-                            <button
-                              key={fitVal}
-                              type="button"
-                              className={`segmented-btn ${comp.fit === fitVal ? 'segmented-active' : ''}`}
-                              onClick={() =>
-                                void applyBoardOps([
-                                  {
-                                    op: 'set_export',
-                                    export: {
-                                      ...board.edl.export,
-                                      composite: { ...comp, fit: fitVal as Fit },
-                                    },
-                                  },
-                                ])
-                              }
-                            >
-                              {label}
-                            </button>
-                          );
-                        })}
-                      </fieldset>
-                    </div>
-                  </div>
-                )}
-
-                <div className="inspector-grid">
-                  {board.edl.export.mode === 'individual' && (
-                    <label className="field-stack">
-                      <span className="field-label">{t.cutMode}</span>
-                      <select
-                        value={board.edl.export.cut}
-                        onChange={(e) =>
-                          void applyBoardOps([
-                            {
-                              op: 'set_export',
-                              export: { ...board.edl.export, cut: e.target.value as Cut },
-                            },
-                          ])
-                        }
-                      >
-                        <option value="fast">{t.cutFast}</option>
-                        <option value="precise">{t.cutPrecise}</option>
-                      </select>
-                    </label>
-                  )}
-
-                  <label className="field-stack">
-                    <span className="field-label">{t.quality}</span>
-                    <select
-                      value={
-                        board.edl.export.quality === 'original'
-                          ? 'original'
-                          : String(board.edl.export.quality.max_short_edge)
-                      }
-                      onChange={(e) => {
-                        const raw = e.target.value;
-                        const quality: Quality =
-                          raw === 'original'
-                            ? 'original'
-                            : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
-                        void applyBoardOps([
-                          { op: 'set_export', export: { ...board.edl.export, quality } },
-                        ]);
-                      }}
-                    >
-                      <option value="original">{t.qualityOriginal}</option>
-                      {SHORT_EDGE_PRESETS.map((edge) => (
-                        <option key={edge} value={String(edge)}>
-                          {edge}p
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  {board.edl.export.mode === 'composite' && board.edl.export.composite && (
-                    <>
-                      <label className="field-stack">
-                        <span className="field-label">{t.resolutionShortEdge}</span>
-                        <select
-                          value={String(
-                            board.edl.export.composite.frame.kind === 'fixed'
-                              ? Math.min(
-                                  board.edl.export.composite.frame.width,
-                                  board.edl.export.composite.frame.height,
-                                )
-                              : board.edl.export.composite.frame.short_edge,
-                          )}
-                          onChange={(e) => {
-                            const comp = board.edl.export.composite;
-                            if (!comp) return;
-                            const edge = Number(e.target.value) as 2160 | 1440 | 1080 | 720 | 480;
-                            const nextFrame =
-                              comp.frame.kind === 'fixed'
-                                ? buildFixedFrame(comp.frame.aspect, edge)
-                                : ({ kind: 'match_first_clip', short_edge: edge } as const);
-                            void applyBoardOps([
-                              {
-                                op: 'set_export',
-                                export: {
-                                  ...board.edl.export,
-                                  composite: { ...comp, frame: nextFrame },
-                                },
-                              },
-                            ]);
-                          }}
-                        >
-                          {SHORT_EDGE_PRESETS.map((edge) => (
-                            <option key={edge} value={String(edge)}>
-                              {edge}p
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-
-                      <label className="field-stack">
-                        <span className="field-label">{t.frameRateLabel}</span>
-                        <select
-                          value={
-                            board.edl.export.composite.fps.kind === 'match_first_clip'
-                              ? 'match_first_clip'
-                              : `${board.edl.export.composite.fps.num}/${board.edl.export.composite.fps.den}`
-                          }
-                          onChange={(e) => {
-                            const comp = board.edl.export.composite;
-                            if (!comp) return;
-                            const val = e.target.value;
-                            let nextFps: Fps = { kind: 'match_first_clip' };
-                            if (val !== 'match_first_clip') {
-                              const [numStr, denStr] = val.split('/');
-                              nextFps = {
-                                kind: 'fixed',
-                                num: Number(numStr),
-                                den: Number(denStr),
-                              };
-                            }
-                            void applyBoardOps([
-                              {
-                                op: 'set_export',
-                                export: {
-                                  ...board.edl.export,
-                                  composite: { ...comp, fps: nextFps },
-                                },
-                              },
-                            ]);
-                          }}
-                        >
-                          <option value="match_first_clip">{t.fpsMatchFirst}</option>
-                          {FPS_PRESETS.map((preset) => (
-                            <option key={preset.label} value={`${preset.num}/${preset.den}`}>
-                              {preset.label} fps
-                            </option>
-                          ))}
-                        </select>
-                      </label>
-                    </>
-                  )}
-                </div>
-
-                {(board.edl.export.mode === 'composite' || board.edl.export.cut === 'precise') && (
-                  <label className="row" title={t.normalizeLoudnessHint}>
-                    <input
-                      type="checkbox"
-                      checked={Boolean(board.edl.export.normalize_loudness)}
-                      onChange={(e) =>
-                        void applyBoardOps([
-                          {
-                            op: 'set_export',
-                            export: {
-                              ...board.edl.export,
-                              normalize_loudness: e.target.checked,
-                            },
-                          },
-                        ])
-                      }
-                    />
-                    <span>{t.normalizeLoudnessLabel}</span>
-                  </label>
-                )}
-
-                {board.edl.export.mode === 'composite' && board.edl.export.composite && (
-                  <p className="muted mono">
-                    {t.outputSpecPreview}:{' '}
-                    {describeCompositeOutput(board.edl.export.composite, t, firstClipSourceEdge)}
-                  </p>
-                )}
-
-                <button
-                  type="button"
-                  className="btn-primary btn-block"
-                  disabled={board.edl.sequence.length === 0}
-                  onClick={() => void startExport()}
-                >
-                  {t.exportClip}
-                </button>
-              </section>
-            )}
-
-            <JobList
-              jobs={boardJobs}
-              progressById={jobProgressById}
-              clipLists={jobClipLists}
-              locale={bootstrap.locale}
-              t={t}
-              onCancel={(jobId) => void invoke('job_cancel', { jobId })}
-              onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
-              onCopy={(jobId) =>
-                invoke('job_copy_output', { jobId }).then(
-                  () => true,
-                  (err: unknown) => {
-                    setErrorCode(parseErrorCode(err));
-                    return false;
-                  },
-                )
+          <BoardRail
+            clips={{
+              os: bootstrap.os,
+              t,
+              edl: board?.edl ?? null,
+              totalMs: totalBoardDurationMs,
+              run: boardRun ? { index: boardRun.index, count: boardRun.clips.length } : null,
+              chosenIds: chosenClipIds,
+              chosenDurationMs,
+              currentClipId: selectedClipId,
+              draggedClipId,
+              dropTarget,
+              rowActions,
+              pictures: clipPictures,
+              thumbTokenOf: thumbTokenForSourceKey,
+              notice: boardNotice,
+              onTogglePlay: toggleBoardPlayback,
+              onUndo: () => void stepHistory('edl_undo'),
+              onRedo: () => void stepHistory('edl_redo'),
+              onSort: sortClips,
+              onClear: clearBoard,
+              onDeleteChosen: () => void removeClips(chosenClipIds),
+              onDuplicateChosen: () => duplicateClips(chosenClipIds),
+              onSaveChosen: () => void startExport(chosenClipIds),
+              onSelectNone: () => setSelection(NO_SELECTION),
+              onSaveProject: () => runFileCommand('edl_export_file'),
+              onLoadProject: () => runFileCommand('edl_import_file'),
+              onExportFcpxml: () => runFileCommand('edl_export_nle', { format: 'fcpxml' }),
+              onExportSrt: () => runFileCommand('edl_export_nle', { format: 'srt' }),
+              onCopyList: copyClipList,
+            }}
+            settings={
+              board && {
+                t,
+                value: board.edl.export,
+                clipCount: board.edl.sequence.length,
+                totalMs: totalBoardDurationMs,
+                firstClipSourceEdge,
+                isOpen: isExportOpen,
+                onOpenChange: setIsExportOpen,
+                onChange: (next) => void applyBoardOps([{ op: 'set_export', export: next }]),
               }
-              onRetryFailed={async (jobId) => {
-                // Before the call, so that an error of the new job is not cleared.
-                setErrorCode(null);
-                try {
-                  const retried = await invoke<{ job_id: string }>('job_retry_failed', {
-                    idempotencyKey: `retry_${jobId}_${Date.now()}`,
-                    jobId,
-                  });
-                  setJobClipLists((prev) => {
-                    const list = prev[jobId];
-                    return list ? keepNewest(prev, retried.job_id, list, KEPT_CLIP_LISTS) : prev;
-                  });
-                } catch (err: unknown) {
-                  setErrorCode(parseErrorCode(err));
-                }
-              }}
-            />
-          </aside>
+            }
+            exportBar={
+              board && {
+                locale: bootstrap.locale,
+                t,
+                job: exportJob,
+                progress: exportJob ? (jobProgressById[exportJob.job.job_id] ?? null) : null,
+                canExport: board.edl.sequence.length > 0,
+                onExport: () => void startExport(),
+                onCancel: cancelJob,
+                onReveal: revealOutput,
+                onCopy: copyOutput,
+                onRetry: retryJob,
+                onDismiss: setDismissedJobId,
+              }
+            }
+            jobs={{
+              jobs: boardJobs,
+              progressById: jobProgressById,
+              clipLists: jobClipLists,
+              locale: bootstrap.locale,
+              t,
+              onCancel: cancelJob,
+              onReveal: revealOutput,
+              onCopy: copyOutput,
+              onRetryFailed: retryJob,
+            }}
+          />
         </div>
       )}
 
