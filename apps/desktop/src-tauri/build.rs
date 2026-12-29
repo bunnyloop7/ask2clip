@@ -4,6 +4,7 @@ const COMMANDS: &[&str] = &[
     "app_open_link",
     "window_open_workbench",
     "window_hide_quick",
+    "window_open_quick",
     "window_report_painted",
     "onboarding_complete",
     "detect_source_url",

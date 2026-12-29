@@ -53,7 +53,7 @@ use tauri_plugin_opener::OpenerExt;
 use crate::app::shortcut::rebind_shortcut;
 use crate::app::window_state::save_windows;
 use crate::app::{
-    AppState, JobParams, SettingsPatch, WorkbenchRoute, link_url, refresh_tray,
+    AppState, JobParams, SettingsPatch, WorkbenchRoute, link_url, refresh_tray, show_quick,
     show_workbench_with_list,
 };
 use crate::clipboard::copy_files;
@@ -73,6 +73,7 @@ pub const COMMAND_SCOPES: &[(&str, WindowScope)] = &[
     ("app_open_link", WindowScope::Common),
     ("window_open_workbench", WindowScope::QuickOnly),
     ("window_hide_quick", WindowScope::QuickOnly),
+    ("window_open_quick", WindowScope::WorkbenchOnly),
     ("window_report_painted", WindowScope::Common),
     ("onboarding_complete", WindowScope::WorkbenchOnly),
     ("detect_source_url", WindowScope::QuickOnly),
@@ -207,6 +208,13 @@ pub fn window_open_workbench(
 ) -> Result<(), AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
     show_workbench_with_list(&app, route, &urls.unwrap_or_default());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn window_open_quick(app: AppHandle, window: WebviewWindow) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    show_quick(&app, "tray");
     Ok(())
 }
 
@@ -2485,6 +2493,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         app_open_link,
         window_open_workbench,
         window_hide_quick,
+        window_open_quick,
         window_report_painted,
         onboarding_complete,
         detect_source_url,
@@ -2570,7 +2579,7 @@ mod tests {
 
     #[test]
     fn window_guards_enforce_exact_scope_for_all_commands() {
-        assert_eq!(COMMAND_SCOPES.len(), 63);
+        assert_eq!(COMMAND_SCOPES.len(), 64);
         for &(name, scope) in COMMAND_SCOPES {
             let quick = check_window_allowed("quick", scope);
             let workbench = check_window_allowed("workbench", scope);

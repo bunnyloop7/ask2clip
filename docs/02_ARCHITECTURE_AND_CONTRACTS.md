@@ -436,6 +436,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `app_open_link` | 공통 | `{ link_id }` | 도구 홈페이지 등 앱에 고정된 링크 목록만 기본 브라우저로 연다. URL은 받지 않는다 |
 | `window_open_workbench` | quick | `{ route: board \| onboarding \| settings \| doctor, urls? }` | `urls`는 팝업에 함께 붙여 넣은 링크다. 지원하는 주소만 최대 10개를 `workbench://route`에 실어 보내고, 넘친 것이 있으면 그 수를 `left_out`으로 함께 보낸다. 워크벤치는 주소 붙여넣기 목록처럼 불러온다 |
 | `window_hide_quick` | quick | | `Esc`·닫기 버튼 |
+| `window_open_quick` | workbench | 없음 | 트레이의 Quick Clip 항목과 같은 동작. 도구 화면의 팝업 열기 버튼 |
 | `window_report_painted` | 공통 | `{ show_id }` | §2.1 표시 확인 |
 | `onboarding_complete` | workbench | `{ responsible_use_version, autostart }` → 자동 실행 등록 결과 | 책임 있는 사용 확인 전에는 조회·내보내기 명령을 거부 |
 | `detect_source_url` | quick | → `{ url?, via: clipboard \| accessibility \| none, skipped?: protected \| denied \| busy }` | 단축키 시점 1회 |

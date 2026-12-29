@@ -564,11 +564,11 @@ const CATALOG: Record<ErrorCode, LocaleEntry> = {
     false,
     [
       'Responsible-use confirmation is required first.',
-      'Complete onboarding in the Workbench window.',
+      'Finish Get started in the Workbench window.',
     ],
-    ['需先完成合规使用确认。', '请在工作台窗口完成初始引导。'],
-    ['利用前の確認が完了していません。', 'ワークベンチ画面で初期設定を完了してください。'],
-    ['책임 있는 사용 확인이 필요합니다.', '워크벤치 창에서 온보딩 1단계를 완료하세요.'],
+    ['需先完成合规使用确认。', '请在工作台窗口完成“开始使用”。'],
+    ['利用前の確認が完了していません。', 'ワークベンチ画面で「はじめに」を完了してください。'],
+    ['책임 있는 사용 확인이 필요합니다.', '워크벤치 창에서 시작하기를 완료하세요.'],
   ),
   SHORTCUT_REGISTRATION_FAILED: entry(
     false,

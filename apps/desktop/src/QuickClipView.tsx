@@ -1577,6 +1577,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           isYtDlpOld={isYtDlpOld}
           t={t}
           onOpenDoctor={openDoctor}
+          onOpenGetStarted={() => void invoke('window_open_workbench', { route: 'onboarding' })}
         />
       )}
       {!source && toast}

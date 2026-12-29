@@ -16,6 +16,7 @@ export * from './review';
 export * from './scene';
 export * from './search';
 export * from './selection';
+export * from './setup-view';
 export * from './shortcuts';
 export * from './speed';
 export * from './time';

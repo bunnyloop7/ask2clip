@@ -11,9 +11,17 @@ export interface ErrorAlertProps {
   isYtDlpOld: boolean;
   t: MessageCatalog;
   onOpenDoctor: () => void;
+  onOpenGetStarted: () => void;
 }
 
-export function ErrorAlert({ code, locale, isYtDlpOld, t, onOpenDoctor }: ErrorAlertProps) {
+export function ErrorAlert({
+  code,
+  locale,
+  isYtDlpOld,
+  t,
+  onOpenDoctor,
+  onOpenGetStarted,
+}: ErrorAlertProps) {
   const guidance = errorGuidance(code, locale);
   const isToolProblem = isFixedInToolDoctor(code);
   return (
@@ -24,6 +32,11 @@ export function ErrorAlert({ code, locale, isYtDlpOld, t, onOpenDoctor }: ErrorA
       {isToolProblem && (
         <button type="button" className="btn-sm alert-action" onClick={onOpenDoctor}>
           {t.openToolDoctor}
+        </button>
+      )}
+      {code === 'ONBOARDING_REQUIRED' && (
+        <button type="button" className="btn-sm alert-action" onClick={onOpenGetStarted}>
+          {t.openGetStarted}
         </button>
       )}
     </section>

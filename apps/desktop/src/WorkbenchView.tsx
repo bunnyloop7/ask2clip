@@ -27,9 +27,7 @@ import {
   isTargetInPreviewWindow,
   isYtDlpOutdated,
   type JobSummary,
-  type JsRuntime,
   keepNewest,
-  type Locale,
   linkListEntries,
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
@@ -41,16 +39,13 @@ import {
   nextPlaybackJump,
   nudgeRangeEdge,
   PLAYBACK_RATES,
-  type Platform,
   type PlaybackRate,
   type PreviewWindow,
   parseTime,
   previewWindowForTarget,
-  recordAcceleratorFromKey,
   reorderBeforeClipId,
   resolveShortcut,
   resolveTimeInput,
-  type Settings,
   type ShortcutTargetKind,
   type SourceInfo,
   type StoryboardSprite,
@@ -63,8 +58,8 @@ import {
   stepClipId,
   stepFrameMs,
   stepPlaybackRate,
-  type ToolReport,
   upsertJob,
+  workbenchRoute,
 } from '@ask2clip/core';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -87,7 +82,11 @@ import {
   TrimTimeline,
   timeFieldProps,
 } from './components/TrimTimeline';
-import { THIRD_PARTY_NOTICES } from './notices.generated';
+import { AboutPage } from './pages/AboutPage';
+import { GetStartedPage } from './pages/GetStartedPage';
+import { parseErrorCode } from './pages/pageActions';
+import { SettingsPage } from './pages/SettingsPage';
+import { ToolsPage } from './pages/ToolsPage';
 import { useBoardPlayback } from './useBoardPlayback';
 import { useClipPictures } from './useClipPictures';
 import { useLinkList } from './useLinkList';
@@ -101,29 +100,15 @@ import {
   useStreamWaveform,
 } from './useNextPreview';
 import { useSelectionPlayback } from './useSelectionPlayback';
+import { useToolScan } from './useToolScan';
 import { useTranscript } from './useTranscript';
 import { useWorkbenchRoute } from './useWorkbenchRoute';
 
 type WorkbenchTab = 'board' | 'onboarding' | 'settings' | 'doctor' | 'about';
 
-interface DoctorPlanPreview {
-  plan_id: string;
-  manager: string;
-  command_preview: string;
-  rollback_hint?: string | null;
-}
-
 interface BoardView {
   rev: number;
   edl: ClipEdl;
-}
-
-interface CacheUsageView {
-  sources_bytes: number;
-  proxies_bytes: number;
-  transcripts_bytes: number;
-  ytdlp_bytes: number;
-  total_bytes: number;
 }
 
 interface JobProgressEvent {
@@ -176,25 +161,9 @@ function classifyTarget(target: EventTarget | null): ShortcutTargetKind {
   return 'none';
 }
 
-function parseErrorCode(err: unknown): string {
-  if (typeof err === 'object' && err !== null && 'code' in err) {
-    return String((err as AppError).code);
-  }
-  return 'INTERNAL_STATE_ERROR';
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
-}
-
 export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const t = messagesFor(bootstrap.locale);
   const [tab, setTab] = useState<WorkbenchTab>(bootstrap.onboarding_done ? 'board' : 'onboarding');
-  const [settings, setSettings] = useState<Settings | null>(null);
-  const [tools, setTools] = useState<ToolReport[]>([]);
-  const [planPreview, setPlanPreview] = useState<DoctorPlanPreview | null>(null);
   const [board, setBoard] = useState<BoardView | null>(null);
   const [boardCorrupted, setBoardCorrupted] = useState(false);
 
@@ -245,21 +214,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [boardJobs, setBoardJobs] = useState<JobSummary[]>([]);
   const [jobProgressById, setJobProgressById] = useState<Record<string, JobProgressView>>({});
 
-  const [aiKeyDraft, setAiKeyDraft] = useState('');
-  const [aiModelDraft, setAiModelDraft] = useState('');
-  const [aiBaseUrlDraft, setAiBaseUrlDraft] = useState('');
-  const [aiTokenBudgetDraft, setAiTokenBudgetDraft] = useState('8000');
-  const [cacheUsage, setCacheUsage] = useState<CacheUsageView | null>(null);
-  const [acceptedUse, setAcceptedUse] = useState(bootstrap.onboarding_done);
-  const [autostartChoice, setAutostartChoice] = useState(true);
-  const [shortcutDraft, setShortcutDraft] = useState(bootstrap.shortcut_global);
-  const defaultOutputDisplay = bootstrap.os === 'macos' ? 'Movies/ask2clip' : 'Videos/ask2clip';
-  const [outputDisplay, setOutputDisplay] = useState(defaultOutputDisplay);
   const [errorCode, setErrorCode] = useState<string | null>(null);
+  const { tools, features, isScanning, scan, scanIfUnknown, rescan } = useToolScan(setErrorCode);
   const [isDragOver, setIsDragOver] = useState(false);
   const [sourceInputMode, setSourceInputMode] = useState<'search' | 'urls'>('search');
   const [stageSubTab, setStageSubTab] = useState<'transcript' | 'ai'>('transcript');
-  const [noticesFilter, setNoticesFilter] = useState('');
   const [clipStartText, setClipStartText] = useState('');
   const [clipEndText, setClipEndText] = useState('');
   const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
@@ -280,7 +239,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [compositeFramePreview, setCompositeFramePreview] = useState(true);
   const [showSafeZone, setShowSafeZone] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
-  const [recordingShortcut, setRecordingShortcut] = useState(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const selectedSourceRef = useRef<SourceInfo | null>(null);
@@ -393,33 +351,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       }
       setErrorCode(code);
       return null;
-    }
-  }, []);
-
-  const loadSettings = useCallback(async () => {
-    try {
-      const loaded = await invoke<Settings>('settings_get');
-      setSettings(loaded);
-      setShortcutDraft(loaded.shortcut_global);
-      setAiModelDraft(loaded.ai.model ?? '');
-      setAiBaseUrlDraft(loaded.ai.base_url ?? '');
-      setAiTokenBudgetDraft(String(loaded.ai.token_budget));
-      setOutputDisplay(loaded.output_dir ?? defaultOutputDisplay);
-      const usage = await invoke<CacheUsageView>('cache_get_usage');
-      setCacheUsage(usage);
-      setErrorCode(null);
-    } catch (err: unknown) {
-      setErrorCode(parseErrorCode(err));
-    }
-  }, [defaultOutputDisplay]);
-
-  const runDoctor = useCallback(async () => {
-    try {
-      const reports = await invoke<ToolReport[]>('doctor_scan');
-      setTools(reports);
-      setErrorCode(null);
-    } catch (err: unknown) {
-      setErrorCode(parseErrorCode(err));
     }
   }, []);
 
@@ -996,17 +927,13 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
   useEffect(() => {
     void loadBoard();
-    void loadSettings();
-    void runDoctor();
+    void scan();
     void loadJobs();
     const unlistenThumb = listen<{ source_key: string; thumb_token: string }>(
       'search://thumb',
       ({ payload }) =>
         setSearchThumbs((prev) => ({ ...prev, [payload.source_key]: payload.thumb_token })),
     );
-    const unlistenDoctor = listen<ToolReport[]>('doctor://changed', (event) => {
-      setTools(event.payload);
-    });
     const unlistenEdl = listen<{ rev: number }>('edl://changed', () => {
       void loadBoard();
     });
@@ -1100,7 +1027,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     });
     return () => {
       void unlistenThumb.then((fn) => fn());
-      void unlistenDoctor.then((fn) => fn());
       void unlistenEdl.then((fn) => fn());
       void unlistenPreview.then((fn) => fn());
       void unlistenWaveform.then((fn) => fn());
@@ -1108,7 +1034,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       void unlistenProg.then((fn) => fn());
       void unlistenAi.then((fn) => fn());
     };
-  }, [loadBoard, loadJobs, loadSettings, runDoctor, selectionPlayback, showPreview]);
+  }, [loadBoard, loadJobs, scan, selectionPlayback, showPreview]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -1339,16 +1265,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     toggleBoardPlayback,
   ]);
 
-  const updateSettings = async (patch: Record<string, unknown>) => {
-    try {
-      const updated = await invoke<Settings>('settings_update', { patch });
-      setSettings(updated);
-      setErrorCode(null);
-    } catch (err: unknown) {
-      setErrorCode(parseErrorCode(err));
-    }
-  };
-
   const runSearchQueries = async (queries: string[]) => {
     const clean = queries.map((q) => q.trim()).filter(Boolean);
     if (clean.length === 0) return;
@@ -1443,10 +1359,13 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     setPasteUrlsText('');
   };
 
-  useWorkbenchRoute(setTab, (urls, leftOut) => {
-    setSourceInputMode('urls');
-    loadUrlList(urls, leftOut);
-  });
+  useWorkbenchRoute(
+    (route) => setTab(workbenchRoute(route, bootstrap.onboarding_done)),
+    (urls, leftOut) => {
+      setSourceInputMode('urls');
+      loadUrlList(urls, leftOut);
+    },
+  );
 
   const requestSegmentAiPreview = async (excludeInspected: boolean) => {
     const scopeKeys =
@@ -1845,16 +1764,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     (compositeSettings.frame.aspect === '9:16' || compositeSettings.frame.aspect === '4:5');
 
   const hasRemainingCoverage = Boolean(aiResult?.coverage?.some((cov) => cov.cumulative_pct < 99));
-  const filteredNotices = useMemo(() => {
-    const q = noticesFilter.trim().toLowerCase();
-    if (!q) return THIRD_PARTY_NOTICES;
-    return THIRD_PARTY_NOTICES.filter(
-      (item) =>
-        item.name.toLowerCase().includes(q) ||
-        item.license.toLowerCase().includes(q) ||
-        item.ecosystem.toLowerCase().includes(q),
-    );
-  }, [noticesFilter]);
 
   /** Keeps the shown time, the loop and the parts of a long video in step with the player. */
   const followPlayback = (video: HTMLVideoElement, hasEnded = false) => {
@@ -1985,6 +1894,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           isYtDlpOld={isYtDlpOld}
           t={t}
           onOpenDoctor={() => setTab('doctor')}
+          onOpenGetStarted={() => setTab('onboarding')}
         />
       )}
 
@@ -3076,589 +2986,34 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       )}
 
       {tab === 'onboarding' && (
-        <section className="card settings-grid">
-          <h2>{t.onboardingHeading}</h2>
-          <p>{t.responsibleUseText}</p>
-          <label className="row">
-            <input
-              type="checkbox"
-              checked={acceptedUse}
-              onChange={(event) => setAcceptedUse(event.target.checked)}
-            />
-            <span>{t.responsibleUseAccept}</span>
-          </label>
-          <label className="row">
-            <input
-              type="checkbox"
-              checked={autostartChoice}
-              onChange={(event) => setAutostartChoice(event.target.checked)}
-            />
-            <span>{t.autostartLabel}</span>
-          </label>
-          <button
-            type="button"
-            className="btn-primary"
-            disabled={!acceptedUse}
-            onClick={async () => {
-              try {
-                await invoke('onboarding_complete', {
-                  responsibleUseVersion: 1,
-                  autostart: autostartChoice,
-                });
-                await loadSettings();
-                setTab('doctor');
-                setErrorCode(null);
-              } catch (err: unknown) {
-                setErrorCode(parseErrorCode(err));
-              }
-            }}
-          >
-            {t.finishOnboarding}
-          </button>
-        </section>
+        <GetStartedPage
+          bootstrap={bootstrap}
+          t={t}
+          onError={setErrorCode}
+          onCompleted={() => setTab('doctor')}
+        />
       )}
-
       {tab === 'settings' && (
-        <div className="settings-grid">
-          <section className="card">
-            <h3>{t.settingsGeneralSection}</h3>
-            <label className="row wrap">
-              <span className="field-label">{t.languageLabel}</span>
-              <select
-                value={settings?.locale ?? bootstrap.locale}
-                onChange={(event) => void updateSettings({ locale: event.target.value as Locale })}
-              >
-                <option value="en">English</option>
-                <option value="zh">简体中文</option>
-                <option value="ja">日本語</option>
-                <option value="ko">한국어</option>
-              </select>
-            </label>
-
-            <label className="row">
-              <input
-                type="checkbox"
-                checked={settings?.autostart ?? false}
-                onChange={(event) => void updateSettings({ autostart: event.target.checked })}
-              />
-              <span>{t.autostartLabel}</span>
-            </label>
-
-            <div className="row wrap">
-              <label className="row grow">
-                <span className="field-label">{t.shortcutLabel}</span>
-                <input
-                  className="grow mono"
-                  value={recordingShortcut ? t.shortcutRecording : shortcutDraft}
-                  readOnly={recordingShortcut}
-                  onChange={(event) => {
-                    if (!recordingShortcut) setShortcutDraft(event.target.value);
-                  }}
-                  onKeyDown={(event) => {
-                    if (!recordingShortcut) return;
-                    event.preventDefault();
-                    if (event.code === 'Escape') {
-                      setRecordingShortcut(false);
-                      return;
-                    }
-                    const recorded = recordAcceleratorFromKey(
-                      {
-                        code: event.code,
-                        ctrlKey: event.ctrlKey,
-                        altKey: event.altKey,
-                        shiftKey: event.shiftKey,
-                        metaKey: event.metaKey,
-                        isComposing: event.nativeEvent.isComposing,
-                        keyCode: event.keyCode,
-                      },
-                      bootstrap.os,
-                    );
-                    if (recorded) {
-                      setShortcutDraft(recorded);
-                      setRecordingShortcut(false);
-                    }
-                  }}
-                  onBlur={() => setRecordingShortcut(false)}
-                />
-              </label>
-              <button
-                type="button"
-                className={recordingShortcut ? 'pill-active' : undefined}
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={(event) => {
-                  const next = !recordingShortcut;
-                  setRecordingShortcut(next);
-                  if (next) {
-                    const input =
-                      event.currentTarget.parentElement?.querySelector<HTMLInputElement>('input');
-                    input?.focus();
-                  }
-                }}
-              >
-                {t.shortcutRecord}
-              </button>
-              <button
-                type="button"
-                className="btn-primary"
-                onClick={async () => {
-                  setRecordingShortcut(false);
-                  try {
-                    await invoke('shortcut_set', { accelerator: shortcutDraft });
-                    setErrorCode(null);
-                  } catch (err: unknown) {
-                    setErrorCode(parseErrorCode(err));
-                  }
-                }}
-              >
-                {t.saveShortcut}
-              </button>
-            </div>
-
-            <div className="row wrap">
-              <span className="muted grow ellipsis">
-                {t.outputDirLabel}: {outputDisplay}
-              </span>
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    const next = await invoke<string | null>('settings_pick_output_dir');
-                    if (next) setOutputDisplay(next);
-                  } catch (err: unknown) {
-                    setErrorCode(parseErrorCode(err));
-                  }
-                }}
-              >
-                {t.pickFolder}
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const next = await invoke<string>('settings_reset_output_dir');
-                  setOutputDisplay(next);
-                }}
-              >
-                {t.resetFolder}
-              </button>
-            </div>
-
-            {bootstrap.os !== 'macos' && (
-              <label className="row">
-                <input
-                  type="checkbox"
-                  checked={settings?.detect.address_bar ?? true}
-                  onChange={(event) =>
-                    void updateSettings({ detect: { address_bar: event.target.checked } })
-                  }
-                />
-                <span>{t.addressBarLabel}</span>
-              </label>
-            )}
-          </section>
-
-          <section className="card">
-            <h3>{t.settingsToolsSection}</h3>
-            <label className="row wrap">
-              <span className="field-label">{t.jsRuntimeLabel}</span>
-              <select
-                value={settings?.tools.js_runtime ?? 'deno'}
-                onChange={(event) =>
-                  void updateSettings({
-                    tools: { js_runtime: event.target.value as JsRuntime },
-                  })
-                }
-              >
-                <option value="deno">Deno</option>
-                <option value="node">Node.js</option>
-              </select>
-            </label>
-
-            <label className="row">
-              <input
-                type="checkbox"
-                checked={settings?.tools.allow_remote_components ?? false}
-                onChange={(event) =>
-                  void updateSettings({
-                    tools: { allow_remote_components: event.target.checked },
-                  })
-                }
-              />
-              <span>{t.remoteComponentsLabel}</span>
-            </label>
-          </section>
-
-          <section className="card">
-            <h3>{t.aiSection}</h3>
-            <div className="row wrap">
-              <select
-                value={settings?.ai.mode ?? 'off'}
-                onChange={(event) => {
-                  if (!settings) return;
-                  void updateSettings({
-                    ai: { ...settings.ai, mode: event.target.value },
-                  });
-                }}
-              >
-                <option value="off">{t.aiModeOff}</option>
-                <option value="api">{t.aiModeApi}</option>
-              </select>
-              <label className="row row-tight">
-                <span className="field-label">{t.aiProviderLabel}</span>
-                <select
-                  value={settings?.ai.provider ?? 'anthropic'}
-                  onChange={(event) => {
-                    if (!settings) return;
-                    void updateSettings({
-                      ai: { ...settings.ai, provider: event.target.value },
-                    });
-                  }}
-                >
-                  <option value="anthropic">Anthropic</option>
-                  <option value="openai">OpenAI</option>
-                  <option value="gemini">Gemini</option>
-                  <option value="ollama">Ollama (Local)</option>
-                  <option value="openai_compatible">OpenAI-compatible</option>
-                </select>
-              </label>
-              <label className="row row-tight">
-                <span className="field-label">{t.aiModelLabel}</span>
-                <input
-                  value={aiModelDraft}
-                  onChange={(event) => setAiModelDraft(event.target.value)}
-                  onBlur={() => {
-                    if (!settings) return;
-                    void updateSettings({
-                      ai: { ...settings.ai, model: aiModelDraft.trim() || null },
-                    });
-                  }}
-                />
-              </label>
-            </div>
-            <div className="row wrap">
-              {(settings?.ai.provider === 'openai_compatible' ||
-                settings?.ai.provider === 'ollama') && (
-                <label className="row grow">
-                  <span className="field-label">{t.aiBaseUrlLabel}</span>
-                  <input
-                    className="grow"
-                    value={aiBaseUrlDraft}
-                    onChange={(event) => setAiBaseUrlDraft(event.target.value)}
-                    onBlur={() => {
-                      if (!settings) return;
-                      void updateSettings({
-                        ai: { ...settings.ai, base_url: aiBaseUrlDraft.trim() || null },
-                      });
-                    }}
-                  />
-                </label>
-              )}
-              <label className="row row-tight">
-                <span className="field-label">{t.aiTokenBudgetLabel}</span>
-                <input
-                  type="number"
-                  min={512}
-                  max={128000}
-                  value={aiTokenBudgetDraft}
-                  onChange={(event) => setAiTokenBudgetDraft(event.target.value)}
-                  onBlur={() => {
-                    if (!settings) return;
-                    const parsed = Number(aiTokenBudgetDraft);
-                    if (Number.isInteger(parsed) && parsed >= 512) {
-                      void updateSettings({
-                        ai: { ...settings.ai, token_budget: parsed },
-                      });
-                    }
-                  }}
-                />
-              </label>
-            </div>
-            <div className="row wrap">
-              <input
-                type="password"
-                value={aiKeyDraft}
-                onChange={(event) => setAiKeyDraft(event.target.value)}
-                placeholder="API key"
-              />
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={!aiKeyDraft.trim()}
-                onClick={async () => {
-                  try {
-                    const provider = settings?.ai.provider ?? 'anthropic';
-                    await invoke('secrets_set_key', { provider, key: aiKeyDraft.trim() });
-                    setAiKeyDraft('');
-                    setErrorCode(null);
-                  } catch (err: unknown) {
-                    setErrorCode(parseErrorCode(err));
-                  }
-                }}
-              >
-                {t.aiKeySave}
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  const provider = settings?.ai.provider ?? 'anthropic';
-                  await invoke('secrets_clear_key', { provider });
-                }}
-              >
-                {t.aiKeyClear}
-              </button>
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    const provider = settings?.ai.provider ?? 'anthropic';
-                    await invoke('ai_set_consent', {
-                      backend: provider,
-                      policyVersion: 1,
-                      granted: true,
-                    });
-                    setErrorCode(null);
-                  } catch (err: unknown) {
-                    setErrorCode(parseErrorCode(err));
-                  }
-                }}
-              >
-                {t.aiConsentLabel}
-              </button>
-            </div>
-          </section>
-
-          <section className="card">
-            <h3>{t.cookiesSection}</h3>
-            {(['youtube', 'tiktok', 'x'] as Platform[]).map((plat) => (
-              <div key={plat} className="row wrap">
-                <strong style={{ minWidth: 72 }}>{plat}</strong>
-                <span className="muted grow ellipsis">
-                  {plat === 'youtube'
-                    ? (settings?.cookies.youtube ?? '-')
-                    : plat === 'tiktok'
-                      ? (settings?.cookies.tiktok ?? '-')
-                      : (settings?.cookies.x ?? '-')}
-                </span>
-                <button
-                  type="button"
-                  className="btn-sm"
-                  onClick={async () => {
-                    try {
-                      const updated = await invoke<Settings | null>('cookies_set_file', {
-                        platform: plat,
-                      });
-                      if (updated) setSettings(updated);
-                    } catch (err: unknown) {
-                      setErrorCode(parseErrorCode(err));
-                    }
-                  }}
-                >
-                  {t.cookiePick}
-                </button>
-                <button
-                  type="button"
-                  className="btn-sm"
-                  onClick={async () => {
-                    const updated = await invoke<Settings>('cookies_clear', { platform: plat });
-                    setSettings(updated);
-                  }}
-                >
-                  {t.cookieClear}
-                </button>
-              </div>
-            ))}
-          </section>
-
-          <section className="card">
-            <h3>{t.settingsStorageSection}</h3>
-            <div className="row wrap">
-              <span className="muted grow mono">
-                {t.cacheSection}: {cacheUsage ? formatBytes(cacheUsage.total_bytes) : '-'}
-              </span>
-              <button
-                type="button"
-                onClick={async () => {
-                  const next = await invoke<CacheUsageView>('cache_clear', { kind: null });
-                  setCacheUsage(next);
-                }}
-              >
-                {t.cacheClear}
-              </button>
-              <button type="button" onClick={() => void invoke('diagnostics_export')}>
-                {t.diagnosticsExport}
-              </button>
-              <button
-                type="button"
-                className="btn-danger"
-                onClick={async () => {
-                  const reset = await invoke<Settings>('settings_reset');
-                  setSettings(reset);
-                  setOutputDisplay(reset.output_dir ?? defaultOutputDisplay);
-                  setErrorCode(null);
-                }}
-              >
-                {t.resetSettings}
-              </button>
-            </div>
-          </section>
-        </div>
+        <SettingsPage
+          bootstrap={bootstrap}
+          t={t}
+          onError={setErrorCode}
+          onToolSettingsChanged={rescan}
+        />
       )}
-
       {tab === 'doctor' && (
-        <section className="card">
-          <div className="header-row">
-            <h2>{t.navDoctor}</h2>
-            <button type="button" className="btn-primary" onClick={() => void runDoctor()}>
-              {t.doctorScan}
-            </button>
-          </div>
-          <div className="tool-list">
-            {tools.map((report) => {
-              const tone =
-                report.status === 'ready'
-                  ? 'badge-success'
-                  : report.status === 'degraded'
-                    ? 'badge-warn'
-                    : 'badge-danger';
-              return (
-                <div key={report.tool} className="tool-row">
-                  <strong>{report.tool}</strong>
-                  <span className={`badge ${tone}`}>{report.status}</span>
-                  <span className="mono">{report.version ?? '-'}</span>
-                  <span className="muted">{report.license}</span>
-                  <div className="row wrap">
-                    <button
-                      type="button"
-                      className="btn-sm"
-                      onClick={async () => {
-                        try {
-                          const action = report.status === 'missing' ? 'install' : 'update';
-                          const plan = await invoke<DoctorPlanPreview>('doctor_plan', {
-                            action,
-                            tool: report.tool,
-                            target: null,
-                          });
-                          setPlanPreview(plan);
-                          setErrorCode(null);
-                        } catch (err: unknown) {
-                          setErrorCode(parseErrorCode(err));
-                        }
-                      }}
-                    >
-                      {report.status === 'missing' ? t.doctorInstall : t.doctorUpdate}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-sm"
-                      onClick={async () => {
-                        try {
-                          await invoke('doctor_pick_tool', { tool: report.tool });
-                          setErrorCode(null);
-                        } catch (err: unknown) {
-                          setErrorCode(parseErrorCode(err));
-                        }
-                      }}
-                    >
-                      {t.doctorPickTool}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-sm"
-                      onClick={async () => {
-                        try {
-                          await invoke('doctor_reset_tool', { tool: report.tool });
-                          setErrorCode(null);
-                        } catch (err: unknown) {
-                          setErrorCode(parseErrorCode(err));
-                        }
-                      }}
-                    >
-                      {t.doctorResetTool}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-ghost btn-sm"
-                      onClick={() => void invoke('app_open_link', { linkId: report.homepage })}
-                    >
-                      {t.doctorHomepage}
-                    </button>
-                  </div>
-                  {report.tool === 'yt_dlp' && isYtDlpOld && (
-                    <span className="warn tool-note">{t.ytDlpOutdated}</span>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-          {planPreview && (
-            <div className="dock">
-              <code className="mono">{planPreview.command_preview}</code>
-              {planPreview.rollback_hint && <p className="muted">{planPreview.rollback_hint}</p>}
-              <div className="row">
-                <button
-                  type="button"
-                  className="btn-primary btn-sm"
-                  onClick={async () => {
-                    try {
-                      await invoke<string>('doctor_run_plan', { planId: planPreview.plan_id });
-                      setPlanPreview(null);
-                      setErrorCode(null);
-                    } catch (err: unknown) {
-                      setErrorCode(parseErrorCode(err));
-                    }
-                  }}
-                >
-                  {t.doctorRunPlan}
-                </button>
-                <button
-                  type="button"
-                  className="btn-sm"
-                  onClick={() => void navigator.clipboard.writeText(planPreview.command_preview)}
-                >
-                  {t.doctorCopyCmd}
-                </button>
-              </div>
-            </div>
-          )}
-        </section>
+        <ToolsPage
+          bootstrap={bootstrap}
+          t={t}
+          onError={setErrorCode}
+          tools={tools}
+          features={features}
+          isScanning={isScanning}
+          onScan={() => void scan()}
+          onScanIfUnknown={scanIfUnknown}
+        />
       )}
-      {tab === 'about' && (
-        <section className="card">
-          <div className="header-row wrap">
-            <h2>
-              {t.appName} v{bootstrap.app_version}
-            </h2>
-            <button
-              type="button"
-              onClick={() => void invoke('app_open_link', { linkId: 'app_releases' })}
-            >
-              {t.aboutReleases}
-            </button>
-          </div>
-          <p>{t.aboutLicense}</p>
-          <p className="muted">{t.aboutUnsignedNotice}</p>
-          <div className="header-row wrap">
-            <h3>
-              {t.aboutNotices} ({filteredNotices.length}/{THIRD_PARTY_NOTICES.length})
-            </h3>
-            <input
-              value={noticesFilter}
-              onChange={(e) => setNoticesFilter(e.target.value)}
-              placeholder={t.noticesFilterPlaceholder}
-              aria-label={t.noticesFilterPlaceholder}
-            />
-          </div>
-          <div className="wb-scroll-list wb-notices-scroll">
-            {filteredNotices.map((item) => (
-              <div key={`${item.ecosystem}-${item.name}-${item.version}`} className="tool-row">
-                <strong>{item.name}</strong>
-                <span className="mono">{item.version}</span>
-                <span className="badge">{item.license}</span>
-                <span className="muted">{item.ecosystem}</span>
-              </div>
-            ))}
-          </div>
-        </section>
-      )}
+      {tab === 'about' && <AboutPage bootstrap={bootstrap} t={t} onError={setErrorCode} />}
 
       <JobAnnouncer jobs={boardJobs} locale={bootstrap.locale} t={t} />
 

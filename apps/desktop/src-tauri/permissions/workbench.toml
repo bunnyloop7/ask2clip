@@ -5,6 +5,7 @@ permissions = [
   "allow-app-get-bootstrap",
   "allow-app-get-status",
   "allow-app-open-link",
+  "allow-window-open-quick",
   "allow-window-report-painted",
   "allow-onboarding-complete",
   "allow-codec-probe-report",
