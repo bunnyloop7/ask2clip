@@ -1,5 +1,6 @@
 pub mod cleaner;
 pub mod engine;
+pub mod fetch_gate;
 pub mod filename;
 pub mod finalize;
 pub mod idempotency;
@@ -9,9 +10,10 @@ pub mod workspace;
 
 pub use cleaner::{CleanupReport, StartupCleaner};
 pub use engine::{
-    ItemContext, ItemOutcome, JobEngine, JobEvent, JobProgress, JobRequest, JobSnapshot,
+    Helper, ItemContext, ItemOutcome, JobEngine, JobEvent, JobProgress, JobRequest, JobSnapshot,
     JobSnapshotItem, ProgressReporter,
 };
+pub use fetch_gate::{FetchGate, FetchTurn};
 pub use filename::{
     PARTIAL_SUFFIX, board_clip_output_name, clip_output_name, composite_output_name,
     numbered_candidate, partial_path, still_output_name,

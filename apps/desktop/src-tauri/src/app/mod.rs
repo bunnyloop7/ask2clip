@@ -37,7 +37,7 @@ use ask2clip_core::dto::{
 use ask2clip_core::edl::ClipEdl;
 use ask2clip_core::jobs::{JobEngine, JobEvent, is_terminal};
 use ask2clip_core::media_pipeline::{
-    QuickExportParams, RenewLookup, SavedLookup, SourceDescriptor, ToolRuntime,
+    IsLookupFresh, QuickExportParams, RenewLookup, SavedLookup, SourceDescriptor, ToolRuntime,
 };
 use ask2clip_core::preview::{
     CodecSupport, MediaEntry, MediaFile, MediaTokenStore, generate_media_token,
@@ -448,6 +448,10 @@ impl AppState {
         self.lock().sources.get_fresh(source_key).cloned()
     }
 
+    pub fn has_fresh_source(&self, source_key: &str) -> bool {
+        self.lock().sources.get_fresh(source_key).is_some()
+    }
+
     /// Whatever its age. Its media addresses may have expired.
     pub fn get_probed_source(&self, source_key: &str) -> Option<ProbedSource> {
         self.lock().sources.get(source_key).cloned()
@@ -469,6 +473,7 @@ impl AppState {
         &self,
         source_key: &str,
         renew: RenewLookup,
+        is_fresh: IsLookupFresh,
     ) -> Option<SourceDescriptor> {
         let inner = self.lock();
         let info = &inner.sources.get(source_key)?.info;
@@ -483,7 +488,7 @@ impl AppState {
             preview_tier: info.preview_tier,
             login_required: info.login_required,
             has_hdr: Some(info.has_hdr),
-            saved_lookup: SavedLookup::Known(renew),
+            saved_lookup: SavedLookup::Known { renew, is_fresh },
         })
     }
 

@@ -1,4 +1,10 @@
-import { type JobSummary, type Locale, type MessageCatalog, splitJobs } from '@ask2clip/core';
+import {
+  type JobSummary,
+  type Locale,
+  type MessageCatalog,
+  splitJobs,
+  wasRetried,
+} from '@ask2clip/core';
 import { type JobProgressView, JobStatusCard } from './JobStatusCard';
 
 export interface JobListProps {
@@ -41,11 +47,7 @@ export function JobList({
       label={labels?.[job.job_id]}
       clipList={clipLists?.[job.job_id]}
       progress={progressById[job.job_id] ?? null}
-      onRetryFailed={
-        jobs.some((child) => child.parent_job_id === job.job_id && child.state !== 'CANCELLED')
-          ? undefined
-          : onRetryFailed
-      }
+      onRetryFailed={wasRetried(job.job_id, jobs) ? undefined : onRetryFailed}
       onAdjustRange={ranges?.[job.job_id] ? onAdjustRange : undefined}
       isAutoCopied={job.job_id === autoCopiedJobId}
       {...actions}

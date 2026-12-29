@@ -73,7 +73,7 @@ pub const COMMAND_SCOPES: &[(&str, WindowScope)] = &[
     ("detect_source_url", WindowScope::QuickOnly),
     ("codec_probe_report", WindowScope::Common),
     ("probe_source", WindowScope::Common),
-    ("lookup_picture", WindowScope::QuickOnly),
+    ("lookup_picture", WindowScope::Common),
     ("fetch_storyboard", WindowScope::Common),
     ("prepare_preview", WindowScope::Common),
     ("quick_draft_save", WindowScope::QuickOnly),
@@ -531,14 +531,15 @@ fn probe_source_blocking(
     Ok(info)
 }
 
-/// The media token of a picture to show while the video at `url` is looked up. Starts no lookup.
+/// The media token of the picture of the video at `url`, shown until a scene of it is known.
+/// Starts no lookup.
 #[tauri::command]
 pub async fn lookup_picture(
     app: AppHandle,
     window: WebviewWindow,
     url: String,
 ) -> Result<Option<String>, AppError> {
-    check_window_allowed(window.label(), WindowScope::QuickOnly)?;
+    check_window_allowed(window.label(), WindowScope::Common)?;
     run_blocking(move || {
         let state = app.state::<AppState>();
         state.require_onboarding()?;
@@ -615,8 +616,13 @@ fn describe_source(
     source_key: &str,
 ) -> Option<SourceDescriptor> {
     let (app, key) = (app.clone(), source_key.to_owned());
+    let (checked_app, checked_key) = (app.clone(), key.clone());
     let renew = move |cancel: &CancelToken| recent_raw_lookup(&app.state(), &key, cancel);
-    state.source_descriptor(source_key, Arc::new(renew))
+    let is_fresh = move || {
+        let state = checked_app.state::<AppState>();
+        state.has_fresh_source(&checked_key)
+    };
+    state.source_descriptor(source_key, Arc::new(renew), Arc::new(is_fresh))
 }
 
 fn look_up_source(
@@ -977,8 +983,11 @@ fn start_export_job(app: AppHandle, state: &AppState, job_id: String, params: Jo
                     retryable: false,
                     detail_redacted: "missing export item parameters".into(),
                 })?;
-                let next = ctx.next_item_index().and_then(|index| clips.get(&index));
-                run_queued_export(ctx, &cache, clip, next, &mut look_ahead)
+                let later: Vec<_> = ctx
+                    .later_item_indices()
+                    .filter_map(|index| clips.get(&index))
+                    .collect();
+                run_queued_export(ctx, &cache, clip, &later, &mut look_ahead)
             }
             JobParams::Composite(composite) => run_composite_export(ctx, &cache, composite),
         });

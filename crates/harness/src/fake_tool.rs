@@ -40,13 +40,27 @@ pub struct FakeToolSpec {
 pub struct FakeDownload {
     /// Every call delivers a copy of this file.
     pub source: PathBuf,
-    /// Gets `start <call> <files in watched>`, `end <call>` and `overlap` lines.
+    /// Gets `start <call> <files in watched>`, `end <call>`, `overlap` and `third` lines, and
+    /// for a section with a rule of its own `section <second> start` and `section <second> end`.
     pub log: PathBuf,
     pub watched: PathBuf,
     #[serde(default)]
     pub delay_ms: BTreeMap<usize, u64>,
     #[serde(default)]
     pub errors: BTreeMap<usize, String>,
+    /// By a second of the video, for the calls that ask for a section with it: calls that run at
+    /// the same time have no fixed order.
+    #[serde(default)]
+    pub sections: BTreeMap<u64, FakeSection>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FakeSection {
+    #[serde(default)]
+    pub delay_ms: u64,
+    /// Fails the first call for the section only.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 pub fn maybe_run() -> Option<ExitCode> {
@@ -89,7 +103,7 @@ fn run_spec(spec: &FakeToolSpec) -> ExitCode {
         && let Some(pos) = args.iter().position(|arg| arg == "-P")
         && let Some(folder) = args.get(pos + 1)
     {
-        return run_download(download, Path::new(folder));
+        return run_download(download, Path::new(folder), section_of(&args));
     }
     if let Some(pos) = args.iter().position(|arg| arg == "-c:v")
         && let Some(encoder) = args.get(pos + 1)
@@ -106,27 +120,64 @@ fn run_spec(spec: &FakeToolSpec) -> ExitCode {
     ExitCode::from(2)
 }
 
-fn run_download(spec: &FakeDownload, folder: &Path) -> ExitCode {
-    // Held while the call runs, so a second call at the same time or a left-over process shows.
-    let busy = File::create(spec.log.with_extension("lock"));
-    let is_alone = busy.as_ref().is_ok_and(|file| file.try_lock().is_ok());
-    let past = fs::read_to_string(&spec.log).unwrap_or_default();
-    let call = 1 + past.lines().filter(|l| l.starts_with("start ")).count();
-    let watched = fs::read_dir(&spec.watched).map_or(0, Iterator::count);
+/// The seconds of `--download-sections *from-to`.
+fn section_of(args: &[String]) -> Option<(f64, f64)> {
+    let pos = args.iter().position(|arg| arg == "--download-sections")?;
+    let (from, to) = args.get(pos + 1)?.strip_prefix('*')?.split_once('-')?;
+    Some((from.parse().ok()?, to.parse().ok()?))
+}
+
+fn run_download(spec: &FakeDownload, folder: &Path, section: Option<(f64, f64)>) -> ExitCode {
+    // Held while the call runs, so calls at the same time or a left-over process show.
+    let lock = |extension: &str| {
+        let file = File::create(spec.log.with_extension(extension)).ok()?;
+        file.try_lock().is_ok().then_some(file)
+    };
+    let first = lock("lock");
+    let second = if first.is_none() { lock("lock2") } else { None };
     let record = |line: String| {
         let file = File::options().create(true).append(true).open(&spec.log);
         if let Ok(mut file) = file {
             let _ = writeln!(file, "{line}");
         }
     };
-    if !is_alone {
+    let rule = section.and_then(|(from, to)| {
+        let mut within = spec.sections.iter();
+        within.find(|&(&second, _)| (from..=to).contains(&(second as f64)))
+    });
+    // Calls are counted one at a time.
+    let counter = File::create(spec.log.with_extension("count"));
+    if let Ok(counter) = &counter {
+        let _ = counter.lock();
+    }
+    let past = fs::read_to_string(&spec.log).unwrap_or_default();
+    let call = 1 + past.lines().filter(|l| l.starts_with("start ")).count();
+    let is_first_for_section = rule.is_some_and(|(second, _)| {
+        let line = format!("section {second} start");
+        !past.lines().any(|l| l == line)
+    });
+    let watched = fs::read_dir(&spec.watched).map_or(0, Iterator::count);
+    if first.is_none() {
         record("overlap".into());
+        if second.is_none() {
+            record("third".into());
+        }
     }
     record(format!("start {call} {watched}"));
+    if let Some((second, _)) = rule {
+        record(format!("section {second} start"));
+    }
+    drop(counter);
     thread::sleep(Duration::from_millis(
-        spec.delay_ms.get(&call).copied().unwrap_or(0),
+        rule.map(|(_, rule)| rule.delay_ms)
+            .or_else(|| spec.delay_ms.get(&call).copied())
+            .unwrap_or(0),
     ));
-    let code = if let Some(error) = spec.errors.get(&call) {
+    let error = spec.errors.get(&call).or_else(|| {
+        rule.and_then(|(_, rule)| rule.error.as_ref())
+            .filter(|_| is_first_for_section)
+    });
+    let code = if let Some(error) = error {
         eprintln!("{error}");
         ExitCode::from(1)
     } else if fs::copy(&spec.source, folder.join("source.mp4")).is_ok() {
@@ -136,5 +187,8 @@ fn run_download(spec: &FakeDownload, folder: &Path) -> ExitCode {
         ExitCode::from(2)
     };
     record(format!("end {call}"));
+    if let Some((second, _)) = rule {
+        record(format!("section {second} end"));
+    }
     code
 }

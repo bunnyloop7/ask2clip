@@ -12,7 +12,9 @@ import {
   type Cut,
   chapterClips,
   chapterToRange,
+  type ExportBlock,
   type ExportFormat,
+  exportBarState,
   extractDroppedUrls,
   formatCitation,
   formatTime,
@@ -39,6 +41,7 @@ import {
   type Quality,
   type QuickExportPreset,
   type QuickExportPresetId,
+  rangeSummary,
   rememberRange,
   rememberVideo,
   resolveShortcut,
@@ -46,6 +49,7 @@ import {
   SHORT_EDGE_PRESETS,
   type ShortcutTargetKind,
   type SourceInfo,
+  type StartedExport,
   type StoryboardSprite,
   savesAsMkv,
   selectionPlaySpan,
@@ -65,6 +69,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AddClipsButton, type BoardAddHandlers } from './components/AddClipsButton';
 import { CropFrame } from './components/CropFrame';
 import { ErrorAlert } from './components/ErrorAlert';
+import { ExportBar } from './components/ExportBar';
 import { JobAnnouncer } from './components/JobAnnouncer';
 import { JobList } from './components/JobList';
 import type { JobProgressView } from './components/JobStatusCard';
@@ -198,6 +203,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [notice, setNotice] = useState<{ text: string; opensBoard?: boolean } | null>(null);
   const [copyWhenDone, setCopyWhenDone] = useState(bootstrap.quick_prefs.copy_when_done);
   const [autoCopiedJobId, setAutoCopiedJobId] = useState<string | null>(null);
+  /** The export whose result the bar at the bottom shows. */
+  const [lastExport, setLastExport] = useState<StartedExport | null>(null);
   const [boardEdl, setBoardEdl] = useState<ClipEdl | null>(null);
   /** A ref, so that the callbacks that save the preferences stay the same. */
   const copyWhenDoneRef = useRef(bootstrap.quick_prefs.copy_when_done);
@@ -538,6 +545,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             });
         if (!isNewest()) return;
         setSource(info);
+        setLastExport((prev) => (prev?.sourceKey === info.source_key ? prev : null));
         // A jump in the old video during the lookup may have shown a part of it again.
         setPreviewToken(null);
         setPreviewPath(null);
@@ -669,6 +677,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         atMs,
       });
       setJobLabels((prev) => ({ ...prev, [jobId]: `${source.title} · ${formatTime(atMs)}` }));
+      setLastExport({ jobId, sourceKey: source.source_key });
     } catch (err: unknown) {
       setErrorCode(parseAppError(err));
     }
@@ -712,6 +721,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           ? t.exportFull
           : `${formatTime(inMs ?? 0)}–${formatTime(outMs ?? 0)}`;
         setJobLabels((prev) => ({ ...prev, [jobId]: `${source.title} · ${range}` }));
+        setLastExport({ jobId, sourceKey: source.source_key });
       } catch (err: unknown) {
         setErrorCode(parseAppError(err));
       }
@@ -834,6 +844,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         const sent = prev[jobId];
         return sent ? keepNewest(prev, retried.job_id, sent, MAX_SENT_RANGES) : prev;
       });
+      const sourceKey = sentRanges[jobId]?.sourceKey ?? source?.source_key;
+      if (sourceKey) setLastExport({ jobId: retried.job_id, sourceKey });
     } catch (err: unknown) {
       setErrorCode(parseAppError(err));
     }
@@ -1251,6 +1263,58 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     }
   };
 
+  const cancelJob = (jobId: string) => void invoke('job_cancel', { jobId });
+  const revealJob = (jobId: string) => void invoke('job_reveal_output', { jobId });
+  const copyJob = (jobId: string) =>
+    invoke('job_copy_output', { jobId }).then(
+      () => true,
+      (err: unknown) => {
+        setErrorCode(parseAppError(err));
+        return false;
+      },
+    );
+  const bar =
+    source &&
+    exportBarState({
+      rangeValid,
+      isTooLongForTarget,
+      isTooLongForGif,
+      jobs,
+      last: lastExport,
+      sourceKey: source.source_key,
+    });
+  const blockReasons: Record<ExportBlock, string> = {
+    invalid_range: t.barInvalidRange,
+    too_long_for_size: activeTargetSize
+      ? `${t.barTooLongForSize} ${formatTime(targetSizeMaxMs(activeTargetSize))}`
+      : '',
+    too_long_for_gif: t.barTooLongForGif,
+  };
+  const toast = notice && (
+    <div className="toast-bar" role="status">
+      <span>{notice.text}</span>
+      <div className="row row-tight">
+        {notice.opensBoard && (
+          <button
+            type="button"
+            className="btn-sm"
+            onClick={() => void invoke('window_open_workbench', { route: 'board' })}
+          >
+            {t.quickOpenWorkbench}
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn-ghost btn-sm"
+          aria-label={t.dismissNotice}
+          onClick={() => setNotice(null)}
+        >
+          ×
+        </button>
+      </div>
+    </div>
+  );
+
   return (
     <main
       className="shell drop-shell"
@@ -1445,30 +1509,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           onOpenDoctor={openDoctor}
         />
       )}
-      {notice && (
-        <div className="toast-bar" role="status">
-          <span>{notice.text}</span>
-          <div className="row row-tight">
-            {notice.opensBoard && (
-              <button
-                type="button"
-                className="btn-sm"
-                onClick={() => void invoke('window_open_workbench', { route: 'board' })}
-              >
-                {t.quickOpenWorkbench}
-              </button>
-            )}
-            <button
-              type="button"
-              className="btn-ghost btn-sm"
-              aria-label={t.dismissNotice}
-              onClick={() => setNotice(null)}
-            >
-              ×
-            </button>
-          </div>
-        </div>
-      )}
+      {!source && toast}
 
       {probingId && (
         <section className="loading-card" aria-busy="true">
@@ -1827,113 +1868,82 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
 
             {!rangeValid && <p className="warn">{t.invalidRange}</p>}
 
-            <div className="header-row wrap">
-              {isVideo ? (
-                <div className="row wrap">
-                  <fieldset
-                    className="segmented"
-                    aria-label={t.cutMode}
-                    title={`${t.shortcutToggleCut} (C)`}
-                  >
-                    <button
-                      type="button"
-                      className={`segmented-btn ${cut === 'fast' ? 'segmented-active' : ''}`}
-                      onClick={() => persistPrefs('fast', quality)}
-                    >
-                      {t.cutFast}
-                    </button>
-                    <button
-                      type="button"
-                      className={`segmented-btn ${cut === 'precise' ? 'segmented-active' : ''}`}
-                      onClick={() => persistPrefs('precise', quality)}
-                    >
-                      {t.cutPrecise}
-                    </button>
-                  </fieldset>
-                  <select
-                    aria-label={t.quality}
-                    value={qualityValue}
-                    onChange={(event) => {
-                      const raw = event.target.value;
-                      const next: Quality =
-                        raw === 'original'
-                          ? 'original'
-                          : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
-                      persistPrefs(cut, next);
-                    }}
-                  >
-                    <option value="original">{t.qualityOriginal}</option>
-                    {SHORT_EDGE_PRESETS.map((edge) => (
-                      <option key={edge} value={String(edge)}>
-                        {edge}p
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    aria-label={t.crop}
-                    title={cut === 'precise' ? t.crop : t.cropNeedsPrecise}
-                    disabled={cut !== 'precise'}
-                    value={activeCrop?.aspect ?? 'none'}
-                    onChange={(event) => {
-                      const aspect = CROP_ASPECTS.find((name) => name === event.target.value);
-                      setCrop(aspect ? { aspect, position: crop?.position ?? 500 } : null);
-                    }}
-                  >
-                    <option value="none">{t.cropNone}</option>
-                    {CROP_ASPECTS.map((aspect) => (
-                      <option key={aspect} value={aspect}>
-                        {aspect}
-                      </option>
-                    ))}
-                  </select>
-                  {activeCrop && (
-                    <input
-                      type="range"
-                      min={0}
-                      max={1000}
-                      step={10}
-                      aria-label={t.cropPosition}
-                      title={t.cropPosition}
-                      value={activeCrop.position}
-                      onChange={(event) =>
-                        setCrop({ ...activeCrop, position: Number(event.target.value) })
-                      }
-                    />
-                  )}
-                </div>
-              ) : (
-                <p className="muted">{isSound ? t.formatSoundHint : t.formatGifHint}</p>
-              )}
-
+            {isVideo ? (
               <div className="row wrap">
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={!canExportClip}
-                  title={`${t.exportClip} (${bootstrap.os === 'macos' ? '⌘' : 'Ctrl'}+Enter)`}
-                  onClick={() => void startExport(false)}
+                <fieldset
+                  className="segmented"
+                  aria-label={t.cutMode}
+                  title={`${t.shortcutToggleCut} (C)`}
                 >
-                  {t.exportClip}
-                </button>
-                <button
-                  type="button"
-                  disabled={!canSendToWorkbench}
-                  title={isTooLongForWorkbench ? t.boardClipTooLong : `${t.sendToWorkbench} (W)`}
-                  onClick={sendToWorkbench}
-                >
-                  {t.sendToWorkbench}
-                </button>
-                {isVideo && (
                   <button
                     type="button"
-                    className="btn-ghost"
-                    onClick={() => void startExport(true)}
+                    className={`segmented-btn ${cut === 'fast' ? 'segmented-active' : ''}`}
+                    onClick={() => persistPrefs('fast', quality)}
                   >
-                    {t.exportFull}
+                    {t.cutFast}
                   </button>
+                  <button
+                    type="button"
+                    className={`segmented-btn ${cut === 'precise' ? 'segmented-active' : ''}`}
+                    onClick={() => persistPrefs('precise', quality)}
+                  >
+                    {t.cutPrecise}
+                  </button>
+                </fieldset>
+                <select
+                  aria-label={t.quality}
+                  value={qualityValue}
+                  onChange={(event) => {
+                    const raw = event.target.value;
+                    const next: Quality =
+                      raw === 'original'
+                        ? 'original'
+                        : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
+                    persistPrefs(cut, next);
+                  }}
+                >
+                  <option value="original">{t.qualityOriginal}</option>
+                  {SHORT_EDGE_PRESETS.map((edge) => (
+                    <option key={edge} value={String(edge)}>
+                      {edge}p
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label={t.crop}
+                  title={cut === 'precise' ? t.crop : t.cropNeedsPrecise}
+                  disabled={cut !== 'precise'}
+                  value={activeCrop?.aspect ?? 'none'}
+                  onChange={(event) => {
+                    const aspect = CROP_ASPECTS.find((name) => name === event.target.value);
+                    setCrop(aspect ? { aspect, position: crop?.position ?? 500 } : null);
+                  }}
+                >
+                  <option value="none">{t.cropNone}</option>
+                  {CROP_ASPECTS.map((aspect) => (
+                    <option key={aspect} value={aspect}>
+                      {aspect}
+                    </option>
+                  ))}
+                </select>
+                {activeCrop && (
+                  <input
+                    type="range"
+                    min={0}
+                    max={1000}
+                    step={10}
+                    aria-label={t.cropPosition}
+                    title={t.cropPosition}
+                    value={activeCrop.position}
+                    onChange={(event) =>
+                      setCrop({ ...activeCrop, position: Number(event.target.value) })
+                    }
+                  />
                 )}
               </div>
-            </div>
+            ) : (
+              <p className="muted">{isSound ? t.formatSoundHint : t.formatGifHint}</p>
+            )}
 
             {isTooLongForWorkbench && <p className="muted">{t.boardClipTooLong}</p>}
 
@@ -2261,17 +2271,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         onAdjustRange={adjustRange}
         locale={bootstrap.locale}
         t={t}
-        onCancel={(jobId) => void invoke('job_cancel', { jobId })}
-        onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
-        onCopy={(jobId) =>
-          invoke('job_copy_output', { jobId }).then(
-            () => true,
-            (err: unknown) => {
-              setErrorCode(parseAppError(err));
-              return false;
-            },
-          )
-        }
+        onCancel={cancelJob}
+        onReveal={revealJob}
+        onCopy={copyJob}
       />
 
       {(status?.active_jobs ?? 0) > 0 && (
@@ -2280,6 +2282,33 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             {t.activeJobs}: {status?.active_jobs ?? 0}
           </span>
         </footer>
+      )}
+
+      {bar && (
+        <ExportBar
+          os={bootstrap.os}
+          locale={bootstrap.locale}
+          t={t}
+          range={rangeSummary(inMs, outMs)}
+          reason={bar.block && blockReasons[bar.block]}
+          job={bar.job}
+          jobLabel={bar.job ? jobLabels[bar.job.job.job_id] : undefined}
+          progress={bar.job ? (jobProgressById[bar.job.job.job_id] ?? null) : null}
+          isAutoCopied={bar.job?.job.job_id === autoCopiedJobId}
+          isVideo={isVideo}
+          canExport={canExportClip}
+          canSendToWorkbench={canSendToWorkbench}
+          isTooLongForWorkbench={isTooLongForWorkbench}
+          onExport={() => void startExport(false)}
+          onSendToWorkbench={sendToWorkbench}
+          onExportFull={() => void startExport(true)}
+          onCancel={cancelJob}
+          onReveal={revealJob}
+          onCopy={copyJob}
+          onRetry={retryJob}
+          onDismiss={() => setLastExport(null)}
+          notice={toast}
+        />
       )}
 
       <ShortcutsModal

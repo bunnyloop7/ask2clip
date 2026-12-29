@@ -3,6 +3,7 @@ import {
   errorGuidance,
   formatRemaining,
   formatTime,
+  hasJobOutput,
   isJobFinished,
   type JobSummary,
   jobKindLabel,
@@ -54,7 +55,7 @@ function summarizeQc(checks: readonly QcCheck[]): { warnings: QcCheck[]; failure
   };
 }
 
-function labelJobState(state: string, t: MessageCatalog): string {
+export function labelJobState(state: string, t: MessageCatalog): string {
   switch (state.toUpperCase()) {
     case 'QUEUED':
     case 'PENDING':
@@ -132,6 +133,82 @@ function labelQcCheck(id: QcCheckId, t: MessageCatalog): string {
   }
 }
 
+export function JobProgressBlock({
+  job,
+  progress,
+  t,
+}: Pick<JobStatusCardProps, 'job' | 'progress' | 't'>) {
+  const pct = progress?.pct ?? null;
+  return (
+    <div className="progress-block">
+      <div className="progress-bar-track">
+        <div
+          className={`progress-bar-fill ${pct === null ? 'progress-indeterminate' : ''}`}
+          style={pct !== null ? { width: `${Math.round(pct * 100)}%` } : undefined}
+        />
+      </div>
+      <div className="row wrap muted mono">
+        <span>{labelJobState(progress?.stage ?? job.state, t)}</span>
+        {pct !== null && <span>{Math.round(pct * 100)}%</span>}
+        {progress?.bytes != null && <span>{formatBytesShort(progress.bytes)}</span>}
+        {/* An estimate of a stage that is over says nothing about this one. */}
+        {progress?.eta_s != null && progress.stage === job.state && (
+          <span>{formatRemaining(progress.eta_s, t)}</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Copy the files and show them, for a job that has made some. */
+export function JobOutputButtons({
+  jobId,
+  t,
+  onCopy,
+  onReveal,
+  isAutoCopied,
+}: Pick<JobStatusCardProps, 't' | 'onCopy' | 'onReveal' | 'isAutoCopied'> & { jobId: string }) {
+  const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
+  return (
+    <>
+      <button
+        type="button"
+        className="btn-sm btn-primary"
+        onClick={() =>
+          void onCopy(jobId).then((isCopied) => setCopiedJobId(isCopied ? jobId : null))
+        }
+      >
+        {isAutoCopied || copiedJobId === jobId ? t.outputCopied : t.copyOutput}
+      </button>
+      <button type="button" className="btn-sm" onClick={() => onReveal(jobId)}>
+        {t.revealOutput}
+      </button>
+    </>
+  );
+}
+
+export function JobRetryButton({
+  job,
+  t,
+  onRetry,
+}: Pick<JobStatusCardProps, 'job' | 't'> & { onRetry: (jobId: string) => Promise<void> }) {
+  const [isRetrying, setIsRetrying] = useState(false);
+  const failedCount = job.items.filter((item) => item.state === 'failed').length;
+  return (
+    <button
+      type="button"
+      className="btn-sm"
+      disabled={isRetrying}
+      onClick={() => {
+        setIsRetrying(true);
+        void onRetry(job.job_id).finally(() => setIsRetrying(false));
+      }}
+    >
+      {job.state === 'FAILED' ? t.jobRetry : `${t.jobRetryFailed} (${failedCount})`}
+    </button>
+  );
+}
+
 export function JobStatusCard({
   job,
   label,
@@ -146,15 +223,10 @@ export function JobStatusCard({
   onAdjustRange,
   isAutoCopied,
 }: JobStatusCardProps) {
-  const [isRetrying, setIsRetrying] = useState(false);
-  const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
   const [isListCopied, setIsListCopied] = useState(false);
   const isTerminal = isJobFinished(job.state);
-  const pct = progress?.pct ?? null;
   const completedCount = job.items.filter((item) => item.state === 'completed').length;
-  const failedCount = job.items.filter((item) => item.state === 'failed').length;
-  const hasOutput =
-    job.state === 'COMPLETED' || (job.state === 'PARTIALLY_COMPLETED' && completedCount > 0);
+  const hasOutput = hasJobOutput(job);
 
   return (
     <section className="job-card">
@@ -181,22 +253,13 @@ export function JobStatusCard({
             </button>
           )}
           {hasOutput && (
-            <button
-              type="button"
-              className="btn-sm btn-primary"
-              onClick={() =>
-                void onCopy(job.job_id).then((isCopied) =>
-                  setCopiedJobId(isCopied ? job.job_id : null),
-                )
-              }
-            >
-              {isAutoCopied || copiedJobId === job.job_id ? t.outputCopied : t.copyOutput}
-            </button>
-          )}
-          {hasOutput && (
-            <button type="button" className="btn-sm" onClick={() => onReveal(job.job_id)}>
-              {t.revealOutput}
-            </button>
+            <JobOutputButtons
+              jobId={job.job_id}
+              t={t}
+              onCopy={onCopy}
+              onReveal={onReveal}
+              isAutoCopied={isAutoCopied}
+            />
           )}
           {hasOutput && job.kind === 'board_composite' && clipList && (
             <button
@@ -213,17 +276,7 @@ export function JobStatusCard({
             </button>
           )}
           {canRetryJob(job) && onRetryFailed && (
-            <button
-              type="button"
-              className="btn-sm"
-              disabled={isRetrying}
-              onClick={() => {
-                setIsRetrying(true);
-                void onRetryFailed(job.job_id).finally(() => setIsRetrying(false));
-              }}
-            >
-              {job.state === 'FAILED' ? t.jobRetry : `${t.jobRetryFailed} (${failedCount})`}
-            </button>
+            <JobRetryButton job={job} t={t} onRetry={onRetryFailed} />
           )}
           {isTerminal && onAdjustRange && (
             <button type="button" className="btn-sm" onClick={() => onAdjustRange(job.job_id)}>
@@ -233,25 +286,7 @@ export function JobStatusCard({
         </div>
       </div>
 
-      {!isTerminal && (
-        <div className="progress-block">
-          <div className="progress-bar-track">
-            <div
-              className={`progress-bar-fill ${pct === null ? 'progress-indeterminate' : ''}`}
-              style={pct !== null ? { width: `${Math.round(pct * 100)}%` } : undefined}
-            />
-          </div>
-          <div className="row wrap muted mono">
-            <span>{labelJobState(progress?.stage ?? job.state, t)}</span>
-            {pct !== null && <span>{Math.round(pct * 100)}%</span>}
-            {progress?.bytes != null && <span>{formatBytesShort(progress.bytes)}</span>}
-            {/* An estimate of a stage that is over says nothing about this one. */}
-            {progress?.eta_s != null && progress.stage === job.state && (
-              <span>{formatRemaining(progress.eta_s, t)}</span>
-            )}
-          </div>
-        </div>
-      )}
+      {!isTerminal && <JobProgressBlock job={job} progress={progress} t={t} />}
 
       {job.error && <p className="warn">{errorGuidance(job.error.code, locale).cause}</p>}
 

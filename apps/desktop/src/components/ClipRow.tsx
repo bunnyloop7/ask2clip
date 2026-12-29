@@ -23,6 +23,7 @@ export interface ClipRowProps {
   os: Os;
   sprites: readonly StoryboardSprite[];
   thumbToken: string | null;
+  stillToken: string | null;
   isSelected: boolean;
   /** The clip that is open in the player. */
   isCurrent: boolean;
@@ -46,6 +47,7 @@ export const ClipRow = memo(function ClipRow({
   os,
   sprites,
   thumbToken,
+  stillToken,
   isSelected,
   isCurrent,
   isDragging,
@@ -115,7 +117,13 @@ export const ClipRow = memo(function ClipRow({
           }
         />
         <strong className="mono muted">#{number}</strong>
-        <ClipPicture os={os} sprites={sprites} atMs={inMs} thumbToken={thumbToken} />
+        <ClipPicture
+          os={os}
+          sprites={sprites}
+          atMs={inMs}
+          thumbToken={thumbToken}
+          stillToken={stillToken}
+        />
       </div>
       {/* biome-ignore lint/a11y/useSemanticElements: a cell of the grid above. */}
       {/* biome-ignore lint/a11y/useFocusableInteractive: its controls take the focus. */}
@@ -161,9 +169,11 @@ export const ClipRow = memo(function ClipRow({
         <button
           type="button"
           className="btn-ghost btn-sm"
+          aria-label={t.duplicateClip}
+          title={t.duplicateClip}
           onClick={() => actions.duplicate(clipId)}
         >
-          {t.duplicateClip}
+          ⧉
         </button>
         <button
           type="button"

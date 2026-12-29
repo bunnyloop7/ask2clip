@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -12,6 +14,7 @@ use crate::dto::{
     AppError, ErrorCode, JobItem, JobItemState, JobKind, JobState, JobSummary, QcReceipt,
 };
 use crate::jobs::cleaner::{CleanupReport, StartupCleaner};
+use crate::jobs::fetch_gate::FetchTurn;
 use crate::jobs::finalize::{CommitGate, CommittedOutput, FinalizeRequest, Finalizer};
 use crate::jobs::idempotency::{IdempotencyOutcome, IdempotencyStore};
 use crate::jobs::slots::{SlotKind, SlotPermit, SlotPool};
@@ -77,6 +80,21 @@ pub struct ItemOutcome {
 }
 
 type EventListener = Arc<dyn Fn(JobEvent) + Send + Sync>;
+
+/// Work beside the items of a job, on a thread of its own. It has ended before the job does.
+pub type Helper = Box<dyn FnOnce(&mut ItemContext<'_>) + Send>;
+
+/// Starts a helper with a folder of this name in the job folder.
+type StartHelper<'a> = dyn Fn(&str, Helper) + Sync + 'a;
+
+/// Stops the helpers, also if an item panics, so that the job can join them.
+struct CancelOnDrop<'a>(&'a CancelToken);
+
+impl Drop for CancelOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
 
 struct ActiveJob {
     summary: JobSummary,
@@ -429,79 +447,113 @@ impl JobEngine {
         // Shared with work that runs ahead of an item, which only records its processes here.
         let journal = Mutex::new(journal);
 
-        for (slot_idx, snap_item) in snapshot.items.iter().enumerate() {
-            if cancel.is_cancelled() {
-                was_cancelled = true;
-                self.mark_remaining_items(job_id, slot_idx, JobItemState::Cancelled, None);
-                break;
-            }
-            if let Some(fatal) = &abort_batch_error {
-                self.mark_remaining_items(
+        // What the helpers have in place of the job's token and of an item's commit gate.
+        let (helper_stop, helper_gate) = (CancelToken::default(), CommitGate::new());
+        thread::scope(|scope| {
+            let _stop = CancelOnDrop(&helper_stop);
+            let start = |folder: &str, helper: Helper| {
+                let mut ctx = ItemContext {
+                    engine: self,
                     job_id,
-                    slot_idx,
-                    JobItemState::Failed,
-                    Some(fatal.clone()),
-                );
-                break;
-            }
-
-            let item_gate = self.reset_item_gate(job_id);
-            self.set_item_state(job_id, slot_idx, JobItemState::Running, None, None);
-
-            let mut ctx = ItemContext {
-                engine: self,
-                job_id,
-                item_index: snap_item.index,
-                next_index: snapshot.items.get(slot_idx + 1).map(|item| item.index),
-                workspace: &workspace,
-                own_dir: None,
-                journal: &journal,
-                cancel: &cancel,
-                commit_gate: &item_gate,
-            };
-
-            match execute_item(&mut ctx, snap_item) {
-                Ok(outcome) => {
-                    self.set_item_state(
-                        job_id,
-                        slot_idx,
-                        JobItemState::Completed,
-                        Some(outcome),
-                        None,
-                    );
-                }
-                Err(error) => {
-                    let item_cancelled = error.code == ErrorCode::JobCancelled
-                        || error.code == ErrorCode::RequestCancelled;
-                    if item_cancelled {
-                        was_cancelled = true;
-                        self.set_item_state(job_id, slot_idx, JobItemState::Cancelled, None, None);
-                        self.mark_remaining_items(
-                            job_id,
-                            slot_idx + 1,
-                            JobItemState::Cancelled,
-                            None,
-                        );
-                        break;
+                    item_index: 0,
+                    later: &[],
+                    workspace: &workspace,
+                    own_dir: Some(workspace.dir().join(folder)),
+                    journal: &journal,
+                    cancel: &helper_stop,
+                    commit_gate: &helper_gate,
+                    helpers: None,
+                    fetch_turn: None,
+                };
+                // A helper only saves time: the job goes on without it.
+                scope.spawn(move || {
+                    if catch_unwind(AssertUnwindSafe(|| helper(&mut ctx))).is_err() {
+                        tracing::warn!("a helper of the job stopped unexpectedly");
                     }
-                    let mapped = map_job_error(error);
-                    last_error = Some(mapped.clone());
-                    self.set_item_state(
+                });
+            };
+            for (slot_idx, snap_item) in snapshot.items.iter().enumerate() {
+                if cancel.is_cancelled() {
+                    was_cancelled = true;
+                    self.mark_remaining_items(job_id, slot_idx, JobItemState::Cancelled, None);
+                    break;
+                }
+                if let Some(fatal) = &abort_batch_error {
+                    self.mark_remaining_items(
                         job_id,
                         slot_idx,
                         JobItemState::Failed,
-                        None,
-                        Some(mapped.clone()),
+                        Some(fatal.clone()),
                     );
-                    if kind != JobKind::BoardIndividual {
-                        break;
+                    break;
+                }
+
+                let item_gate = self.reset_item_gate(job_id);
+                self.set_item_state(job_id, slot_idx, JobItemState::Running, None, None);
+
+                let mut ctx = ItemContext {
+                    engine: self,
+                    job_id,
+                    item_index: snap_item.index,
+                    later: &snapshot.items[slot_idx + 1..],
+                    workspace: &workspace,
+                    own_dir: None,
+                    journal: &journal,
+                    cancel: &cancel,
+                    commit_gate: &item_gate,
+                    helpers: Some(&start),
+                    fetch_turn: None,
+                };
+
+                match execute_item(&mut ctx, snap_item) {
+                    Ok(outcome) => {
+                        self.set_item_state(
+                            job_id,
+                            slot_idx,
+                            JobItemState::Completed,
+                            Some(outcome),
+                            None,
+                        );
                     }
-                    if is_batch_abort_error(mapped.code) {
-                        abort_batch_error = Some(mapped);
+                    Err(error) => {
+                        let item_cancelled = error.code == ErrorCode::JobCancelled
+                            || error.code == ErrorCode::RequestCancelled;
+                        if item_cancelled {
+                            was_cancelled = true;
+                            self.set_item_state(
+                                job_id,
+                                slot_idx,
+                                JobItemState::Cancelled,
+                                None,
+                                None,
+                            );
+                            self.mark_remaining_items(
+                                job_id,
+                                slot_idx + 1,
+                                JobItemState::Cancelled,
+                                None,
+                            );
+                            break;
+                        }
+                        let mapped = map_job_error(error);
+                        last_error = Some(mapped.clone());
+                        self.set_item_state(
+                            job_id,
+                            slot_idx,
+                            JobItemState::Failed,
+                            None,
+                            Some(mapped.clone()),
+                        );
+                        if kind != JobKind::BoardIndividual {
+                            break;
+                        }
+                        if is_batch_abort_error(mapped.code) {
+                            abort_batch_error = Some(mapped);
+                        }
                     }
                 }
             }
-        }
+        });
 
         let mut journal = journal.into_inner().unwrap_or_else(|e| e.into_inner());
         let items_snapshot = self
@@ -834,13 +886,16 @@ pub struct ItemContext<'a> {
     engine: &'a JobEngine,
     job_id: &'a str,
     item_index: u32,
-    next_index: Option<u32>,
+    later: &'a [JobSnapshotItem],
     workspace: &'a JobWorkspace,
     /// Set for work that runs ahead of an item.
     own_dir: Option<PathBuf>,
     journal: &'a Mutex<JobJournal>,
     cancel: &'a CancelToken,
     commit_gate: &'a CommitGate,
+    helpers: Option<&'a StartHelper<'a>>,
+    /// Set while a download runs that another one of the job may run beside.
+    fetch_turn: Option<FetchTurn>,
 }
 
 impl<'a> ItemContext<'a> {
@@ -852,9 +907,28 @@ impl<'a> ItemContext<'a> {
         self.item_index
     }
 
-    /// The index of the item that runs after this one.
-    pub fn next_item_index(&self) -> Option<u32> {
-        self.next_index
+    /// The indexes of the items that run after this one, in their order.
+    pub fn later_item_indices(&self) -> impl Iterator<Item = u32> + use<'a> {
+        self.later.iter().map(|item| item.index)
+    }
+
+    /// Runs `helper` on a thread that lives no longer than the items of the job. It has this job's
+    /// journal and a folder of its own, is cancelled when the items are over, and has no say in
+    /// the state or progress of the job. `false` if this context cannot start one.
+    pub fn start_helper(&self, folder: &str, helper: Helper) -> bool {
+        self.helpers.map(|start| start(folder, helper)).is_some()
+    }
+
+    pub(crate) fn set_fetch_turn(&mut self, turn: Option<FetchTurn>) {
+        self.fetch_turn = turn;
+    }
+
+    /// Before a download asks the platform again: waits until it is the only one of the job.
+    pub(crate) fn go_alone(&self) -> Result<(), AppError> {
+        match &self.fetch_turn {
+            Some(turn) => turn.go_alone(self.cancel),
+            None => Ok(()),
+        }
     }
 
     pub fn workspace_dir(&self) -> &Path {
@@ -868,12 +942,14 @@ impl<'a> ItemContext<'a> {
             engine: self.engine,
             job_id: self.job_id,
             item_index: self.item_index,
-            next_index: None,
+            later: &[],
             workspace: self.workspace,
             own_dir: Some(dir),
             journal: self.journal,
             cancel: self.cancel,
             commit_gate: self.commit_gate,
+            helpers: None,
+            fetch_turn: None,
         }
     }
 
@@ -915,6 +991,11 @@ impl<'a> ItemContext<'a> {
 
     pub fn acquire_slot(&self, kind: SlotKind) -> Result<SlotPermit, AppError> {
         self.engine.slots.acquire(kind, self.cancel)
+    }
+
+    /// A slot that is free and that nobody waits for.
+    pub fn try_acquire_slot(&self, kind: SlotKind) -> Option<SlotPermit> {
+        self.engine.slots.try_acquire(kind)
     }
 
     pub fn progress_reporter(&self) -> ProgressReporter {

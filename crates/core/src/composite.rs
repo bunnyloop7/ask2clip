@@ -13,10 +13,10 @@ use crate::engine::ffprobe::MediaInfo;
 use crate::engine::ytdlp::Pick;
 use crate::geometry::{display_ratio, output_size};
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind, composite_output_name};
+use crate::look_ahead::{Ahead, LookAhead, Request};
 use crate::media_pipeline::{
-    EncodeClock, SourceDescriptor, ToolRuntime, acquire_source_for_cut, list_video_frames,
-    measure_and_build_loudnorm, probe_media_info, probe_video_frames, run_ffmpeg,
-    verify_stream_coverage,
+    EncodeClock, SourceDescriptor, ToolRuntime, list_video_frames, measure_and_build_loudnorm,
+    probe_media_info, probe_video_frames, run_ffmpeg, verify_stream_coverage,
 };
 use crate::qc::{ExtendedQcInput, evaluate_fps, evaluate_stream_start, run_extended_qc};
 use crate::storage::cache::CacheStore;
@@ -224,28 +224,45 @@ pub fn run_composite_export(
     let mut stage_a: Vec<(PathBuf, MediaInfo, u64, u64, bool)> =
         Vec::with_capacity(params.clips.len());
     let mut protected_inputs: Vec<PathBuf> = Vec::new();
-    let mut _leases = Vec::new();
+    let mut _sources = Vec::new();
+    let requests: Vec<Request> = params
+        .clips
+        .iter()
+        .map(|clip| Request {
+            source: clip.source.clone(),
+            range: Some((clip.in_ms, clip.out_ms)),
+            cut: Cut::Precise,
+            pick,
+            cookie_file: clip.cookie_file.clone(),
+            tools: params.tools.clone(),
+            paths: params.paths.clone(),
+        })
+        .collect();
+    // Nothing is fetched early with cookies.
+    let early: Vec<Option<Request>> = requests
+        .iter()
+        .map(|request| (!request.source.login_required).then(|| request.clone()))
+        .collect();
+    let mut look_ahead = LookAhead::default();
 
-    for (idx, clip) in params.clips.iter().enumerate() {
+    for (idx, (clip, request)) in params.clips.iter().zip(&requests).enumerate() {
         ctx.check_cancelled()?;
-        let _net = ctx.acquire_slot(SlotKind::Download)?;
-        let (mut path, lease) = acquire_source_for_cut(
+        let is_needed_again = requests[idx + 1..]
+            .iter()
+            .any(|later| later.is_same_file(request));
+        let fetched = look_ahead.fetch(
             ctx,
             cache,
-            &clip.source,
-            Some((clip.in_ms, clip.out_ms)),
-            Cut::Precise,
-            pick,
-            clip.cookie_file.as_deref(),
-            &params.tools,
-            &params.paths,
+            request,
+            &early[idx + 1..],
+            Ahead::Joined,
+            is_needed_again,
         )?;
-        if let Some(l) = lease {
-            protected_inputs.push(l.path().to_path_buf());
-            _leases.push(l);
+        let mut path = fetched.0.clone();
+        if let Some(lease) = &fetched.1 {
+            protected_inputs.push(lease.path().to_path_buf());
         }
-        drop(_net);
-
+        _sources.push(fetched);
         let mut info = probe_media_info(
             &params.tools.ffprobe,
             &path,

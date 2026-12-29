@@ -10,6 +10,7 @@ permissions = [
   "allow-codec-probe-report",
   "allow-probe-source",
   "allow-fetch-storyboard",
+  "allow-lookup-picture",
   "allow-prepare-preview",
   "allow-edl-get-board",
   "allow-edl-recover-board",

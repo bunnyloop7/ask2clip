@@ -24,7 +24,7 @@ use crate::engine::progress::{
 use crate::engine::ytdlp::{Fetch, Pick, YtDlp};
 use crate::jobs::engine::DEFAULT_STALL_TIMEOUT;
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind};
-use crate::look_ahead::LookAhead;
+use crate::look_ahead::{Ahead, CLIPS_AHEAD, LookAhead, Request};
 use crate::loudness;
 use crate::preview::{
     CodecSupport, MediaFile, PreviewPath, decide_preview_path, preview_mime_for_ext,
@@ -169,6 +169,7 @@ fn written_bytes(folder: &Path) -> u64 {
 }
 
 pub type RenewLookup = Arc<dyn Fn(&CancelToken) -> Result<Vec<u8>, AppError> + Send + Sync>;
+pub type IsLookupFresh = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// The output of an earlier lookup, which spares a download its own.
 #[derive(Clone, Default)]
@@ -177,24 +178,35 @@ pub enum SavedLookup {
     Missing,
     /// Read, and renewed if it has expired, only when something has to be downloaded. A job may
     /// have waited in the queue until then.
-    Known(RenewLookup),
+    Known {
+        renew: RenewLookup,
+        is_fresh: IsLookupFresh,
+    },
 }
 
 impl fmt::Debug for SavedLookup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Missing => "Missing",
-            Self::Known(_) => "Known",
+            Self::Known { .. } => "Known",
         })
     }
 }
 
 impl SavedLookup {
+    /// Whether a download can use it as it is, so that nothing is asked of the platform.
+    pub(crate) fn is_fresh(&self) -> bool {
+        match self {
+            Self::Missing => false,
+            Self::Known { is_fresh, .. } => is_fresh(),
+        }
+    }
+
     /// Without a result the download looks the video up itself.
     fn load(&self, cancel: &CancelToken) -> Result<Option<Vec<u8>>, AppError> {
         match self {
             Self::Missing => Ok(None),
-            Self::Known(renew) => match renew(cancel) {
+            Self::Known { renew, .. } => match renew(cancel) {
                 Ok(raw) => Ok(Some(raw)),
                 Err(error)
                     if cancel.is_cancelled() || error.code == ErrorCode::SourceRateLimited =>
@@ -450,7 +462,7 @@ pub fn run_quick_export(
     cache: &CacheStore,
     params: &QuickExportParams,
 ) -> Result<ItemOutcome, AppError> {
-    run_queued_export(ctx, cache, params, None, &mut LookAhead::default())
+    run_queued_export(ctx, cache, params, &[], &mut LookAhead::default())
 }
 
 pub(crate) fn check_params(params: &QuickExportParams) -> Result<(), AppError> {
@@ -525,49 +537,48 @@ pub(crate) fn export_pick(params: &QuickExportParams) -> Pick {
     }
 }
 
-/// `run_quick_export` for a job with several clips: the source of `next` is fetched while this clip
-/// is processed.
+/// `run_quick_export` for a job with several clips: sources of the clips in `later`, which run
+/// after this one, are fetched early.
 pub fn run_queued_export(
     ctx: &mut ItemContext<'_>,
     cache: &CacheStore,
     params: &QuickExportParams,
-    next: Option<&QuickExportParams>,
+    later: &[&QuickExportParams],
     look_ahead: &mut LookAhead,
 ) -> Result<ItemOutcome, AppError> {
     check_params(params)?;
-    match params.format {
-        ExportFormat::Video => {}
-        ExportFormat::Png => return still::run(ctx, cache, params),
-        format => return sound_and_gif::run(ctx, cache, params, format),
+    if params.format != ExportFormat::Video {
+        // These fetch by their own rules, and may have to wait for a fetch that runs.
+        ctx.set_stage(JobState::Fetching)?;
+        let _alone = look_ahead.hold_back(ctx)?;
+        return match params.format {
+            ExportFormat::Png => still::run(ctx, cache, params),
+            format => sound_and_gif::run(ctx, cache, params, format),
+        };
     }
 
     ctx.set_stage(JobState::Fetching)?;
-    let (downloaded_path, _lease_guard) = match look_ahead.take(params) {
-        Some(fetched) => fetched,
-        None => {
-            let _net_permit = ctx.acquire_slot(SlotKind::Download)?;
-            acquire_source_for_cut(
-                ctx,
-                cache,
-                &params.source,
-                params.range,
-                params.cut,
-                export_pick(params),
-                params.cookie_file.as_deref(),
-                &params.tools,
-                &params.paths,
-            )
-            .inspect_err(|error| look_ahead.note(error))?
-        }
-    };
-    let protected_inputs: Vec<PathBuf> = _lease_guard
+    let request = Request::of(params);
+    let early: Vec<_> = later
+        .iter()
+        .take(CLIPS_AHEAD)
+        .map(|next| {
+            look_ahead
+                .is_wanted(params, next)
+                .then(|| Request::of(next))
+        })
+        .collect();
+    let is_needed_again = later
+        .iter()
+        .any(|next| Request::of(next).is_same_file(&request));
+    let fetched = look_ahead.fetch(ctx, cache, &request, &early, Ahead::Clips, is_needed_again)?;
+    let (downloaded_path, lease) = &*fetched;
+    let protected_inputs: Vec<PathBuf> = lease
         .iter()
         .map(|lease| lease.path().to_path_buf())
         .collect();
 
-    look_ahead.run_beside(ctx, cache, params, next, |ctx| {
-        export_fetched(ctx, params, downloaded_path, &protected_inputs)
-    })
+    export_fetched(ctx, params, downloaded_path.clone(), &protected_inputs)
 }
 
 /// Cuts, checks and saves the clip from the file that was fetched for it.
@@ -1802,6 +1813,7 @@ fn download_source(
         if !res.status.success() {
             if !has_fresh_address && is_address_refused(&res.log) {
                 has_fresh_address = true;
+                ctx.go_alone()?;
                 let _ = fs::remove_dir_all(&dl_dir);
                 dl_dir = allocate_download_dir(ctx.workspace_dir())?;
                 continue;
@@ -2192,14 +2204,15 @@ pub(crate) mod tests {
 
     #[test]
     fn only_a_rate_limit_keeps_a_failed_renewal_from_trying_the_address() {
-        let failing = |code| {
-            SavedLookup::Known(Arc::new(move |_: &CancelToken| {
+        let failing = |code| SavedLookup::Known {
+            is_fresh: Arc::new(|| false),
+            renew: Arc::new(move |_: &CancelToken| {
                 Err(AppError {
                     code,
                     retryable: true,
                     detail_redacted: "renewal failed".into(),
                 })
-            }))
+            }),
         };
         let cancel = CancelToken::default();
         let other = failing(ErrorCode::ExtractorFailed).load(&cancel);

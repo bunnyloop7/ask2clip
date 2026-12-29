@@ -31,6 +31,18 @@ export function canRetryJob(job: JobSummary): boolean {
   );
 }
 
+/** Another job repeats this one, unless that one was cancelled. */
+export function wasRetried(jobId: string, jobs: readonly JobSummary[]): boolean {
+  return jobs.some((child) => child.parent_job_id === jobId && child.state !== 'CANCELLED');
+}
+
+export function hasJobOutput(job: JobSummary): boolean {
+  return (
+    job.state === 'COMPLETED' ||
+    (job.state === 'PARTIALLY_COMPLETED' && job.items.some((item) => item.state === 'completed'))
+  );
+}
+
 /** `record` with `key` as its newest entry. Keys must not look like array indexes. */
 export function keepNewest<T>(
   record: Readonly<Record<string, T>>,

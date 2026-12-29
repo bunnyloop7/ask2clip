@@ -2,6 +2,7 @@ export * from './board';
 export * from './clip-list';
 export * from './errors';
 export * from './errors/qc';
+export * from './export-bar';
 export type * from './generated/contracts';
 export * from './geometry';
 export * from './i18n';

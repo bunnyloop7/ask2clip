@@ -1152,6 +1152,83 @@ kbd {
   opacity: 1;
 }
 
+.export-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 25;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-popover);
+}
+
+/* A control that takes the focus must not come to rest behind the bar. */
+:root:has(.export-bar) {
+  scroll-padding-bottom: 150px;
+}
+
+.export-bar > .toast-bar {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  left: 0;
+}
+
+.export-bar-job {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.export-bar-job > .progress-block {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.export-bar-job .progress-bar-track {
+  flex: 1 1 60px;
+}
+
+/* The stage and the percent keep their width; the bar gives way. */
+.export-bar-job .progress-block > :last-child {
+  flex-shrink: 0;
+}
+
+.export-bar-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+}
+
+.export-bar-range {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1 1 190px;
+  min-width: 0;
+}
+
+.export-bar-actions {
+  display: flex;
+  gap: 6px;
+  max-width: 100%;
+  margin-left: auto;
+}
+
+/* Long labels are cut off before the buttons could overlap. */
+.export-bar-actions > * {
+  min-width: 0;
+}
+
 @media (hover: none) {
   .clip-check {
     opacity: 1;

@@ -933,7 +933,15 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     playback.dispatch({ type: 'start', clips: boardClips, fromId: selectedClipId });
   }, [boardClips, selectedClipId]);
 
-  const clipPictures = useClipPictures(board?.edl, probedMap);
+  const thumbTokenForSourceKey = (sourceKey: string): string | null =>
+    probedMap[sourceKey]?.thumb_token ??
+    candidates.find((c) => c.source_key === sourceKey)?.thumb_token ??
+    null;
+  const clipPictures = useClipPictures(
+    board?.edl,
+    probedMap,
+    (sourceKey) => thumbTokenForSourceKey(sourceKey) !== null,
+  );
 
   const jumpToSourceAt = useCallback(
     async (sourceKey: string, atMs: number) => {
@@ -1520,11 +1528,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     cancelPendingNudge();
     setTypedClipRange(next.inMs, next.outMs);
   };
-
-  const thumbTokenForSourceKey = (sourceKey: string): string | null =>
-    probedMap[sourceKey]?.thumb_token ??
-    candidates.find((c) => c.source_key === sourceKey)?.thumb_token ??
-    null;
 
   const clipOrder = board?.edl.sequence ?? NO_IDS;
   const clipById = useMemo(
@@ -3046,8 +3049,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                           inMs={clip.in_ms}
                           outMs={clip.out_ms}
                           os={bootstrap.os}
-                          sprites={clipPictures[sourceKey] ?? NO_SPRITES}
+                          sprites={clipPictures.sprites[sourceKey] ?? NO_SPRITES}
                           thumbToken={sourceKey ? thumbTokenForSourceKey(sourceKey) : null}
+                          stillToken={clipPictures.stills[sourceKey] ?? null}
                           isSelected={chosenSet.has(clipId)}
                           isCurrent={selectedClipId === clipId}
                           isDragging={draggedClipId === clipId}
