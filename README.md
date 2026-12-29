@@ -7,7 +7,7 @@
 > Cut the moment you need from an online video with one hotkey — or ask in plain language, review the full source, fine-tune, and combine clips into one export.
 
 > [!NOTE]
-> **Status: v0.1.1 is released.** Download it for Windows (x64) or macOS (Apple Silicon) from [GitHub Releases](https://github.com/bunnyloop7/ask2clip/releases/latest). Slices 0–4 are implemented (Quick Clip, Workbench EDL, hybrid preview, composite export, isolated cookies, opt-in Mode 1 AI with DLP & 64-case injection validation, Tool Doctor, third-party notices, and installers). See [04 · Milestones](docs/04_MVP_MILESTONES_AND_OPEN_QUESTIONS.md) for verified and environment-limited items.
+> **Status: v0.1.2 is released.** Download it for Windows (x64) or macOS (Apple Silicon) from [GitHub Releases](https://github.com/bunnyloop7/ask2clip/releases/latest). Slices 0–4 are implemented (Quick Clip, Workbench EDL, hybrid preview, composite export, isolated cookies, opt-in Mode 1 AI with DLP & 64-case injection validation, Tool Doctor, third-party notices, and installers). See [04 · Milestones](docs/04_MVP_MILESTONES_AND_OPEN_QUESTIONS.md) for verified and environment-limited items.
 
 ---
 
