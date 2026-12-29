@@ -147,10 +147,16 @@ const CATALOG: Record<ErrorCode, LocaleEntry> = {
   ),
   SOURCE_FORMAT_UNAVAILABLE: entry(
     false,
-    ['No playable video format is available.', 'Try another video or quality setting.'],
-    ['没有可用的视频格式。', '请尝试其他视频或画质选项。'],
-    ['利用可能な動画形式がありません。', '別の動画または画質設定をお試しください。'],
-    ['재생 가능한 영상 형식이 없습니다.', '다른 영상이나 화질 설정을 선택하세요.'],
+    ['No playable video was found.', 'Check that the post has a video, or choose another quality.'],
+    ['未找到可播放的视频。', '请确认帖子中有视频，或选择其他画质。'],
+    [
+      '再生できる動画が見つかりません。',
+      '投稿に動画があるか確認するか、別の画質を選択してください。',
+    ],
+    [
+      '재생할 수 있는 영상을 찾지 못했습니다.',
+      '게시물에 영상이 있는지 확인하거나 다른 화질을 선택하세요.',
+    ],
   ),
   SOURCE_RATE_LIMITED: entry(
     true,

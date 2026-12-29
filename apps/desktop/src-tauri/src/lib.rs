@@ -8,14 +8,16 @@ pub mod media_scheme;
 use std::path::PathBuf;
 
 use ask2clip_core::storage::StoragePaths;
-use tauri::{Emitter, Manager, WebviewWindowBuilder, WindowEvent};
+use tauri::{Manager, WebviewWindowBuilder, WindowEvent};
 
 use crate::app::shortcut::register_startup_shortcut;
+use crate::app::window_state::{observe_window, restore_windows, save_windows};
 use crate::app::{
-    AppState, SecondInstanceAction, parse_second_instance_args, request_quit, setup_tray,
+    AppState, SecondInstanceAction, bring_up, parse_second_instance_args, request_quit, setup_tray,
+    show_workbench,
 };
 #[cfg(target_os = "macos")]
-use crate::app::{WorkbenchRoute, show_workbench};
+use crate::app::{Reopen, WindowSeen, WorkbenchRoute, on_reopen};
 
 pub fn run() {
     let app = tauri::Builder::default()
@@ -25,14 +27,7 @@ pub fn run() {
             }
             match parse_second_instance_args(&argv) {
                 SecondInstanceAction::FocusQuick => app::show_quick(handle, "second_instance"),
-                SecondInstanceAction::OpenWorkbench(route) => {
-                    if let Some(window) = handle.get_webview_window("workbench") {
-                        let _ = window.show();
-                        let _ = window.set_focus();
-                        let _ =
-                            window.emit("workbench://route", serde_json::json!({ "route": route }));
-                    }
-                }
+                SecondInstanceAction::OpenWorkbench(route) => show_workbench(handle, route),
                 SecondInstanceAction::Ignore => {}
             }
         }))
@@ -71,6 +66,7 @@ pub fn run() {
                 .app_cache_dir()
                 .unwrap_or_else(|_| data_dir.clone());
             let paths = StoragePaths::new(config_dir, data_dir, cache_dir);
+            let windows_file = paths.windows_file();
             let state = AppState::load(paths);
             state.attach_job_events(app.handle().clone());
             let show_onboarding = !state.onboarding_done();
@@ -80,6 +76,7 @@ pub fn run() {
             for window in &app.config().app.windows {
                 WebviewWindowBuilder::from_config(app.handle(), window)?.build()?;
             }
+            restore_windows(app.handle(), windows_file);
 
             setup_tray(app.handle())?;
             register_startup_shortcut(app.handle(), &startup_shortcut);
@@ -89,17 +86,20 @@ pub fn run() {
                 && !hidden_start
                 && let Some(window) = app.get_webview_window("workbench")
             {
-                let _ = window.show();
-                let _ = window.set_focus();
+                bring_up(&window);
             }
 
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        .on_window_event(|window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 let _ = window.hide();
+                save_windows(window.app_handle());
             }
+            WindowEvent::Resized(_) => observe_window(window, false),
+            WindowEvent::Moved(_) => observe_window(window, true),
+            _ => {}
         })
         .invoke_handler(ipc::handler())
         .build(tauri::generate_context!())
@@ -107,15 +107,32 @@ pub fn run() {
 
     app.run(|handle, event| match event {
         #[cfg(target_os = "macos")]
-        tauri::RunEvent::Reopen {
-            has_visible_windows: false,
-            ..
-        } => {
-            let route = handle
-                .try_state::<AppState>()
-                .filter(|state| !state.onboarding_done())
-                .map_or(WorkbenchRoute::Board, |_| WorkbenchRoute::Onboarding);
-            show_workbench(handle, route);
+        tauri::RunEvent::Reopen { .. } => {
+            let seen = |label| {
+                let window = handle.get_webview_window(label);
+                let is = |ask: fn(&tauri::WebviewWindow) -> tauri::Result<bool>| {
+                    window.as_ref().is_some_and(|w| ask(w).unwrap_or(false))
+                };
+                WindowSeen {
+                    visible: is(tauri::WebviewWindow::is_visible),
+                    minimized: is(tauri::WebviewWindow::is_minimized),
+                }
+            };
+            match on_reopen(seen("quick"), seen("workbench")) {
+                Reopen::Restore(label) => {
+                    if let Some(window) = handle.get_webview_window(label) {
+                        bring_up(&window);
+                    }
+                }
+                Reopen::OpenWorkbench => {
+                    let route = handle
+                        .try_state::<AppState>()
+                        .filter(|state| !state.onboarding_done())
+                        .map_or(WorkbenchRoute::Board, |_| WorkbenchRoute::Onboarding);
+                    show_workbench(handle, route);
+                }
+                Reopen::Nothing => {}
+            }
         }
         tauri::RunEvent::ExitRequested {
             code: None, api, ..
@@ -128,6 +145,7 @@ pub fn run() {
             }
         }
         tauri::RunEvent::Exit => {
+            save_windows(handle);
             if let Some(state) = handle.try_state::<AppState>() {
                 state.cancel_all_jobs();
             }

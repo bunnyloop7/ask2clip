@@ -108,6 +108,14 @@ fn ytdlp_cases() -> Cases {
             tool.download(&youtube, Pick::Encode(limit), whole(None)),
         ),
         case(
+            "whole video, one of several",
+            YtDlp {
+                paced: true,
+                ..tool
+            }
+            .download(&youtube, Pick::Copy(original), whole(None)),
+        ),
+        case(
             "section",
             tool.download(&youtube, Pick::Copy(original), section(None)),
         ),

@@ -51,8 +51,10 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::app::shortcut::rebind_shortcut;
+use crate::app::window_state::save_windows;
 use crate::app::{
-    AppState, JobParams, SettingsPatch, WorkbenchRoute, link_url, show_workbench_with_list,
+    AppState, JobParams, SettingsPatch, WorkbenchRoute, link_url, refresh_tray,
+    show_workbench_with_list,
 };
 use crate::clipboard::copy_files;
 use crate::detect::{self, DetectResult};
@@ -209,13 +211,15 @@ pub fn window_open_workbench(
 }
 
 #[tauri::command]
-pub fn window_hide_quick(window: WebviewWindow) -> Result<(), AppError> {
+pub fn window_hide_quick(app: AppHandle, window: WebviewWindow) -> Result<(), AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
     window.hide().map_err(|_| AppError {
         code: ErrorCode::InternalStateError,
         retryable: false,
         detail_redacted: "failed to hide quick window".into(),
-    })
+    })?;
+    save_windows(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -267,6 +271,7 @@ pub fn settings_update(
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
     let autostart_change = patch.autostart;
     let (settings, boot) = state.update_settings(patch)?;
+    refresh_tray(&app);
     if let Some(enable) = autostart_change {
         let _ = if enable {
             app.autolaunch().enable()
@@ -286,6 +291,7 @@ pub fn settings_reset(
 ) -> Result<Settings, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
     let (settings, boot) = state.reset_settings()?;
+    refresh_tray(&app);
     let _ = app.emit("settings://changed", &boot);
     Ok(settings)
 }
@@ -1146,18 +1152,16 @@ pub async fn doctor_run_plan(
 fn doctor_run_plan_blocking(app: AppHandle, plan_id: String) -> Result<String, AppError> {
     let state = app.state::<AppState>();
     let preview = state.peek_doctor_plan(&plan_id)?;
-    let mut prompt = format!(
-        "Run package manager command?\n\n{}",
-        preview.command_preview
-    );
+    let texts = state.texts();
+    let mut prompt = format!("{}\n\n{}", texts.install_question, preview.command_preview);
     if let Some(ref hint) = preview.rollback_hint {
         prompt.push_str("\n\n");
-        prompt.push_str(hint);
+        prompt.push_str(texts.rollback_hint(hint));
     }
     let confirmed = app
         .dialog()
         .message(prompt)
-        .title("Tool Doctor")
+        .title(texts.install_title)
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancel)
         .blocking_show();
@@ -1364,7 +1368,7 @@ pub async fn edl_export_file(app: AppHandle, window: WebviewWindow) -> Result<bo
         let Some(picked) = app
             .dialog()
             .file()
-            .add_filter("Clip EDL JSON", &["json"])
+            .add_filter(app.state::<AppState>().texts().file_clip_edl, &["json"])
             .set_file_name("board.edl.json")
             .blocking_save_file()
         else {
@@ -1412,7 +1416,7 @@ pub async fn edl_export_nle(
         let (content, filter_label, ext, default_name) = match format {
             NleExportFormat::Fcpxml => (
                 generate_board_fcpxml(&edl),
-                "Final Cut Pro XML",
+                state.texts().file_fcpxml,
                 "fcpxml",
                 "board.fcpxml",
             ),
@@ -1426,7 +1430,7 @@ pub async fn edl_export_nle(
                         detail_redacted: "no loaded transcript cues overlap the board clips".into(),
                     });
                 }
-                (srt, "SubRip Subtitle", "srt", "board.srt")
+                (srt, state.texts().file_srt, "srt", "board.srt")
             }
         };
         let Some(picked) = app
@@ -1463,7 +1467,7 @@ pub async fn edl_import_file(
         let Some(picked) = app
             .dialog()
             .file()
-            .add_filter("Clip EDL JSON", &["json"])
+            .add_filter(app.state::<AppState>().texts().file_clip_edl, &["json"])
             .blocking_pick_file()
         else {
             return Ok(None);
@@ -1921,7 +1925,7 @@ pub async fn transcript_export_srt(
         let Some(picked) = app
             .dialog()
             .file()
-            .add_filter("SubRip Subtitle", &["srt"])
+            .add_filter(app.state::<AppState>().texts().file_srt, &["srt"])
             .set_file_name("clip.srt")
             .blocking_save_file()
         else {
@@ -2233,7 +2237,7 @@ pub async fn diagnostics_export(app: AppHandle, window: WebviewWindow) -> Result
         let Some(picked) = app
             .dialog()
             .file()
-            .add_filter("Diagnostics JSON", &["json"])
+            .add_filter(app.state::<AppState>().texts().file_diagnostics, &["json"])
             .set_file_name("ask2clip-diagnostics.json")
             .blocking_save_file()
         else {
@@ -2265,7 +2269,7 @@ pub async fn cookies_set_file(
         let Some(picked) = app
             .dialog()
             .file()
-            .add_filter("Netscape Cookies", &["txt"])
+            .add_filter(app.state::<AppState>().texts().file_cookies, &["txt"])
             .blocking_pick_file()
         else {
             return Ok(None);

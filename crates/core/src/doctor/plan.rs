@@ -11,6 +11,14 @@ use crate::storage::sha256_hex;
 
 pub const DOCTOR_PLAN_TTL: Duration = Duration::from_secs(10 * 60);
 
+/// The desktop app translates these for its confirmation dialog.
+pub const HINT_AFTER_VERSION_INSTALL: &str =
+    "After brew version-install, manage future updates manually and re-run Doctor scan.";
+pub const HINT_PREVIOUS_VERSION: &str =
+    "If the updated version causes issues, pin or install the previous version.";
+pub const HINT_SCAN_AGAIN: &str =
+    "Re-run Doctor scan after completion to verify tool capabilities.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DoctorAction {
@@ -389,17 +397,10 @@ fn build_manager_args(
     };
 
     let rollback_hint = match (manager, action) {
-        (ToolManager::Brew, DoctorAction::Rollback) => Some(
-            "After brew version-install, manage future updates manually and re-run Doctor scan."
-                .into(),
-        ),
-        (_, DoctorAction::Update) => Some(
-            "If the updated version causes issues, pin or install the previous version.".into(),
-        ),
+        (ToolManager::Brew, DoctorAction::Rollback) => Some(HINT_AFTER_VERSION_INSTALL.into()),
+        (_, DoctorAction::Update) => Some(HINT_PREVIOUS_VERSION.into()),
         (_, DoctorAction::Install) => None,
-        (_, DoctorAction::SwitchChannel | DoctorAction::Rollback) => {
-            Some("Re-run Doctor scan after completion to verify tool capabilities.".into())
-        }
+        (_, DoctorAction::SwitchChannel | DoctorAction::Rollback) => Some(HINT_SCAN_AGAIN.into()),
     };
 
     let os_args = raw_args.iter().map(OsString::from).collect();

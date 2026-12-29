@@ -12,6 +12,7 @@ import {
   type ClipSelection,
   type ClipStep,
   type Cut,
+  canonicalVideoUrl,
   chapterClips,
   clampClipRange,
   clipAfterRemoval,
@@ -34,6 +35,7 @@ import {
   type JsRuntime,
   keepNewest,
   type Locale,
+  linkListEntries,
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
   MAX_BOARD_CLIPS,
@@ -80,6 +82,7 @@ import { ErrorAlert } from './components/ErrorAlert';
 import { JobAnnouncer } from './components/JobAnnouncer';
 import { JobList } from './components/JobList';
 import type { JobProgressView } from './components/JobStatusCard';
+import { LinkListStatus, PendingLinkRow } from './components/LinkRows';
 import { PastedRangesBar, pasteIntoTimeField, usePastedRanges } from './components/PastedRanges';
 import { ScenePicture } from './components/ScenePicture';
 import { ShortcutsModal } from './components/ShortcutsModal';
@@ -94,6 +97,7 @@ import {
 import { THIRD_PARTY_NOTICES } from './notices.generated';
 import { useBoardPlayback } from './useBoardPlayback';
 import { useClipPictures } from './useClipPictures';
+import { useLinkList } from './useLinkList';
 import {
   type NextPreview,
   type PreviewReadyEvent,
@@ -1348,6 +1352,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         requestId: `search_${Date.now()}`,
         queries: clean,
       });
+      linkList.dispatch({ type: 'clear' });
       setCandidates(found);
       setErrorCode(null);
     } catch (err: unknown) {
@@ -1371,66 +1376,71 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     }
   };
 
-  const loadUrlList = async (lines: string[]) => {
-    if (lines.length === 0) return;
-    let firstOpened = false;
+  /** The turn at which the newest list was loaded: nothing opened since may be replaced. */
+  const linkTurnRef = useRef(0);
+  const linkList = useLinkList({
+    // A start time in the link needs a lookup of its own to be read.
+    known: (url) => {
+      const video = /[?&#](t|start)=/.test(url) ? null : canonicalVideoUrl(url);
+      return video
+        ? Object.values(probedMap).find((info) => canonicalVideoUrl(info.url) === video)
+        : undefined;
+    },
+    onReady: (info) => {
+      setProbedMap((prev) => ({ ...prev, [info.source_key]: info }));
+      setCandidates((prev) => {
+        const ready: Candidate = {
+          source_key: info.source_key,
+          title: info.title,
+          channel: info.channel,
+          duration_ms: info.duration_ms,
+          thumb_token: info.thumb_token,
+          detail: 'ready',
+        };
+        const old = prev.find((c) => c.source_key === info.source_key);
+        if (!old) return [...prev, ready];
+        const thumb_token = info.thumb_token ?? old.thumb_token;
+        return prev.map((c) =>
+          c === old ? { ...old, ...ready, thumb_token, error: undefined } : c,
+        );
+      });
+      setAiSelectedKeys((prev) =>
+        prev.includes(info.source_key) ? prev : [...prev, info.source_key].slice(0, 10),
+      );
+      if (info.subtitles.length > 0) {
+        void invoke('fetch_transcripts', {
+          items: [{ source_key: info.source_key, lang: null }],
+        }).catch(() => {});
+      }
+    },
+    onOpen: (info) => {
+      if (linkTurnRef.current === openTurnRef.current) {
+        void activateSource(info, info.start_hint_ms ?? 0);
+      }
+    },
+  });
+
+  const loadUrlList = (urls: string[], leftOut = 0) => {
+    if (urls.length === 0) return;
     boardPlayback.stop();
     openTurnRef.current += 1;
-    const turn = openTurnRef.current;
-    for (const rawUrl of lines.slice(0, 10)) {
-      try {
-        const info = await invoke<SourceInfo>('probe_source', {
-          requestId: `url_${Date.now()}`,
-          url: rawUrl,
-          sourceKey: null,
-        });
-        setProbedMap((prev) => ({ ...prev, [info.source_key]: info }));
-        setCandidates((prev) => {
-          if (prev.some((c) => c.source_key === info.source_key)) return prev;
-          return [
-            {
-              source_key: info.source_key,
-              title: info.title,
-              channel: info.channel,
-              duration_ms: info.duration_ms,
-              thumb_token: info.thumb_token,
-              detail: 'ready',
-            },
-            ...prev,
-          ];
-        });
-        setAiSelectedKeys((prev) =>
-          prev.includes(info.source_key) ? prev : [...prev, info.source_key].slice(0, 10),
-        );
-        if (info.subtitles.length > 0) {
-          void invoke('fetch_transcripts', {
-            items: [{ source_key: info.source_key, lang: null }],
-          }).catch(() => {});
-        }
-        if (!firstOpened) {
-          firstOpened = true;
-          if (turn === openTurnRef.current) void activateSource(info, info.start_hint_ms ?? 0);
-        }
-        setErrorCode(null);
-      } catch (err: unknown) {
-        setErrorCode(parseErrorCode(err));
-      }
-    }
+    linkTurnRef.current = openTurnRef.current;
+    linkList.load(urls, leftOut);
   };
 
-  const loadPastedUrls = async () => {
+  const loadPastedUrls = () => {
     const lines = pasteUrlsText
       .split(/\r?\n/)
       .map((line) => line.trim())
       .filter(Boolean);
     if (lines.length === 0) return;
-    await loadUrlList(lines);
+    loadUrlList(lines);
     setPasteUrlsText('');
   };
 
-  useWorkbenchRoute(setTab, (urls) => {
+  useWorkbenchRoute(setTab, (urls, leftOut) => {
     setSourceInputMode('urls');
-    void loadUrlList(urls);
+    loadUrlList(urls, leftOut);
   });
 
   const requestSegmentAiPreview = async (excludeInspected: boolean) => {
@@ -1894,8 +1904,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         setIsDragOver(false);
         const raw =
           event.dataTransfer.getData('text/uri-list') || event.dataTransfer.getData('text/plain');
-        const urls = extractDroppedUrls(raw, 10);
-        if (urls.length > 0) void loadUrlList(urls);
+        // All of them: the list says how many it leaves out.
+        loadUrlList(extractDroppedUrls(raw, Number.MAX_SAFE_INTEGER));
       }}
     >
       {isDragOver && <div className="drop-overlay">{t.dropUrlOverlay}</div>}
@@ -2073,16 +2083,37 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     type="button"
                     className="btn-primary"
                     disabled={!pasteUrlsText.trim()}
-                    onClick={() => void loadPastedUrls()}
+                    onClick={loadPastedUrls}
                   >
                     {t.boardAddUrls}
                   </button>
                 </div>
               )}
 
-              {candidates.length > 0 && (
+              <LinkListStatus
+                list={linkList.list}
+                t={t}
+                onStop={() => linkList.dispatch({ type: 'stop' })}
+                onDismiss={() => linkList.dispatch({ type: 'dismiss_left_out' })}
+              />
+
+              {(candidates.length > 0 || linkList.list.rows.length > 0) && (
                 <div className="wb-scroll-list">
-                  {candidates.map((cand) => {
+                  {linkListEntries(linkList.list, candidates).map(({ link, video: cand }) => {
+                    if (link) {
+                      const token = linkList.pictures[link.url];
+                      return (
+                        <PendingLinkRow
+                          key={`link_${link.id}`}
+                          row={link}
+                          picture={token && mediaUrlForToken(bootstrap.os, token)}
+                          locale={bootstrap.locale}
+                          t={t}
+                          onRetry={() => linkList.dispatch({ type: 'retry', id: link.id })}
+                          onRemove={() => linkList.dispatch({ type: 'remove', id: link.id })}
+                        />
+                      );
+                    }
                     const isProbing = Boolean(probingKeys[cand.source_key]);
                     const statusLabel = isProbing
                       ? t.candidateStatusProbing

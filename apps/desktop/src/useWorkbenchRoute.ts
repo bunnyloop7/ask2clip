@@ -11,7 +11,7 @@ const ROUTES: readonly string[] = ['board', 'onboarding', 'settings', 'doctor'];
  */
 export function useWorkbenchRoute(
   onRoute: (route: Route) => void,
-  onUrls: (urls: string[]) => void,
+  onUrls: (urls: string[], leftOut: number) => void,
 ) {
   // The listener is set up once and must reach the handlers of the newest render.
   const handlers = useRef({ onRoute, onUrls });
@@ -19,11 +19,11 @@ export function useWorkbenchRoute(
     handlers.current = { onRoute, onUrls };
   });
   useEffect(() => {
-    const unlisten = listen<{ route: string; urls?: string[] }>(
+    const unlisten = listen<{ route: string; urls?: string[]; left_out?: number }>(
       'workbench://route',
       ({ payload }) => {
         if (ROUTES.includes(payload.route)) handlers.current.onRoute(payload.route as Route);
-        if (payload.urls?.length) handlers.current.onUrls(payload.urls);
+        if (payload.urls?.length) handlers.current.onUrls(payload.urls, payload.left_out ?? 0);
       },
     );
     return () => {

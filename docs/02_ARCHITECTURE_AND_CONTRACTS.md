@@ -131,6 +131,10 @@ SHUTTING_DOWN: 진행 중 Job 취소 → 롤백 → 최대 5초 대기 → 종�
 - 자동 실행은 OS 로그인 항목 등록으로 처리하고, 실행 인수로 "숨김 시작"을 구분한다.
 - 단일 인스턴스 인수 전달 시 2차 실행에서 넘어온 인수는 허용 목록(창 포커스·지정 화면 열기)만 수락하며, 임의 파일 경로·도구 플래그·자동 내보내기 실행은 무시한다.
 - Windows에서 탐색기 재시작으로 트레이 아이콘이 사라지지 않도록 `TaskbarCreated` 메시지를 수신해 트레이 아이콘을 자동 재등록한다.
+- 창을 여는 모든 경로는 최소화 해제 → 표시 → 포커스를 한 함수로 한다. macOS의 `Reopen`은 창이 보고하는 상태로 되살릴 창을 정한다.
+- 워크벤치의 크기·위치·최대화와 팝업의 크기는 `windows.json`(§8.1)에 두고, 창이 숨을 때와 앱이 끝날 때 원자적으로 저장한다. 최소화·최대화 상태의 크기는 평상시 크기로 저장하지 않는다. 복원할 때는 있는 모니터의 작업 영역 안으로 맞춘다.
+- 알림·작업 표시줄(독) 진행률·트레이 설명은 Rust가 작업 이벤트를 받아 처리한다. 알림은 작업당 한 번, 진행률과 설명은 바뀔 때만 초당 2번 이하로 갱신한다.
+- 트레이 메뉴·네이티브 확인·알림의 글은 Rust의 한 모듈에 4개 언어로 둔다.
 - 팝업은 숨김 상태로 미리 만들어 두어 단축키 → 표시 지연을 줄인다. 표시 위치는 커서가 속한 모니터의 작업 영역(음수 좌표·혼합 DPI 스케일 포함) 안에 클램프한다. 숨긴 WebView는 렌더링이 지연될 수 있으므로 "데이터 준비 완료"와 "화면 표시 완료"를 분리해 확인한다. macOS WKWebView는 숨김 창(`visible: false`)에서 MP4 프레임 디코딩을 생략하므로, 미리보기 재생은 창을 표시한 뒤 시작한다([스파이크 ③](spikes/3-codecs.md)). Rust가 `window://shown { show_id }`를 보내면 창은 다음 화면 갱신 뒤 `window_report_painted { show_id }`로 답한다. 2초(초기값) 안에 답이 없으면 창을 한 번 다시 만들고, 그래도 없으면 알림과 진단 로그를 남긴다. 팝업 지연(§7)도 이 두 시각의 차이로 잰다.
 
 ### 2.2 Quick Clip 세션 상태
@@ -142,7 +146,7 @@ EDITING → EXPORTING(job_id) → DONE
 오류 분기: SOURCE_ERROR, AI_REJECTED, JOB_FAILED, JOB_CANCELLED
 ```
 
-- `EXPORTING` 중 팝업을 닫아도 Job은 계속된다. 창이 숨어 있을 때 끝나면 OS 알림으로 알리고, 다시 열면 `job_list`로 마지막 상태를 복원한다. 새 URL로 다음 작업을 바로 시작할 수 있으며 이전 Job은 목록에 남는다. 목록은 이번 실행의 저장 작업을 최신순으로 보여 주며, 진행 중인 것과 끝난 것 3개를 펼치고 더 오래된 것은 접는다. 취소·복사·폴더 열기는 작업마다 한다.
+- `EXPORTING` 중 팝업을 닫아도 Job은 계속된다. 보이면서 포커스를 가진 앱 창이 없을 때 끝나면 OS 알림으로 알리고, 다시 열면 `job_list`로 마지막 상태를 복원한다. 새 URL로 다음 작업을 바로 시작할 수 있으며 이전 Job은 목록에 남는다. 목록은 이번 실행의 저장 작업을 최신순으로 보여 주며, 진행 중인 것과 끝난 것 3개를 펼치고 더 오래된 것은 접는다. 취소·복사·폴더 열기는 작업마다 한다.
 - 팝업은 포커스를 잃어도 닫히지 않는다(닫힘 조건은 문서 01 §4.1).
 - 세션마다 `session_id`와 세대 번호를 둔다. URL이 바뀌거나 다시 조회하면 세대가 올라가고, 늦게 도착한 이전 세대의 조회·AI 응답은 버린다.
 - `Esc`로 닫을 때 남기는 5분 초안은 Rust 메모리 세션에만 두고 디스크에 쓰지 않으며, 쿠키·비밀값은 담지 않는다. 앱 종료 시 즉시 폐기한다.
@@ -430,14 +434,14 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `app_get_bootstrap` | 공통 | → `Bootstrap` | 창이 뜰 때 1회. 언어·단축키·마지막 컷 방식·온보딩 여부. `quick`이 전체 설정을 읽지 않게 하기 위한 읽기 전용 명령 |
 | `app_get_status` | 공통 | → `AppStatus` | 도구·단축키·AI 게이트 요약. 비활성 버튼의 사유 표시용 |
 | `app_open_link` | 공통 | `{ link_id }` | 도구 홈페이지 등 앱에 고정된 링크 목록만 기본 브라우저로 연다. URL은 받지 않는다 |
-| `window_open_workbench` | quick | `{ route: board \| onboarding \| settings \| doctor, urls? }` | `urls`는 팝업에 함께 붙여 넣은 링크다. 지원하는 주소만 최대 10개를 `workbench://route`에 실어 보내고, 워크벤치는 주소 붙여넣기 목록처럼 불러온다 |
+| `window_open_workbench` | quick | `{ route: board \| onboarding \| settings \| doctor, urls? }` | `urls`는 팝업에 함께 붙여 넣은 링크다. 지원하는 주소만 최대 10개를 `workbench://route`에 실어 보내고, 넘친 것이 있으면 그 수를 `left_out`으로 함께 보낸다. 워크벤치는 주소 붙여넣기 목록처럼 불러온다 |
 | `window_hide_quick` | quick | | `Esc`·닫기 버튼 |
 | `window_report_painted` | 공통 | `{ show_id }` | §2.1 표시 확인 |
 | `onboarding_complete` | workbench | `{ responsible_use_version, autostart }` → 자동 실행 등록 결과 | 책임 있는 사용 확인 전에는 조회·내보내기 명령을 거부 |
 | `detect_source_url` | quick | → `{ url?, via: clipboard \| accessibility \| none, skipped?: protected \| denied \| busy }` | 단축키 시점 1회 |
 | `codec_probe_report` | 공통 | `{ webview_version, supported[] }` | §5.2 프로브 결과 전달 |
-| `probe_source` | 공통 | `{ request_id, url }` 또는 `{ request_id, source_key }` → `SourceInfo` | 라이브·DRM이면 오류. 제한 시간 30초(초기값). `source_key`는 검색 후보를 자세히 조회할 때 쓴다 |
-| `lookup_picture` | 공통 | `{ url }` → 미디어 토큰 또는 `null` | 팝업이 조회하는 동안, 그리고 워크벤치의 아직 조회하지 않은 클립 줄에 보여 줄 그림(영상당 1번, 한 번에 하나씩). YouTube만 주소의 ID로 `i.ytimg.com/vi/<id>/mqdefault.jpg`를 받아 `thumbs`에 보관한다. 다른 플랫폼·받기 실패·404는 `null`. URL 규칙은 `probe_source`와 같고 조회를 시작하거나 늦추지 않는다. 너비 120px 이하의 대체 그림은 화면에서 감춘다 |
+| `probe_source` | 공통 | `{ request_id, url }` 또는 `{ request_id, source_key }` → `SourceInfo` | 라이브·DRM이면 오류. 제한 시간 30초(초기값). `source_key`는 검색 후보를 자세히 조회할 때 쓴다. 워크벤치의 링크 목록은 동시에 2개까지 조회한다 |
+| `lookup_picture` | 공통 | `{ url }` → 미디어 토큰 또는 `null` | 팝업이 조회하는 동안, 그리고 워크벤치의 아직 조회하지 않은 클립 줄과 링크 줄에 보여 줄 그림(영상당 1번, 한 번에 하나씩). YouTube만 주소의 ID로 `i.ytimg.com/vi/<id>/mqdefault.jpg`를 받아 `thumbs`에 보관한다. 다른 플랫폼·받기 실패·404는 `null`. URL 규칙은 `probe_source`와 같고 조회를 시작하거나 늦추지 않는다. 너비 120px 이하의 대체 그림은 화면에서 감춘다 |
 | `fetch_storyboard` | 공통 | `{ source_key, known_only?, at_ms? }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색·클립 목록 그림용(가용 시). 이미지 6장 안에서 영상 전체를 덮는 가장 큰 크기를 고른다. `known_only`는 이번 실행에서 조회한 결과만 쓰고(만료 무관) 없으면 조회하지 않고 `SOURCE_NOT_PROBED`. 이미지는 동시에 받고, 디스크에 있으면 다시 받지 않는다. `at_ms`를 주면 가장 큰 크기의 스토리보드에서 그 시각이 든 1장만 돌려주며 `known_only`처럼 새로 조회하지 않는다 |
 | `prepare_preview` | 공통 | `{ source_key, window?, force_proxy?, stream? }` → `job_id` | 완료 시 `preview://ready`. `stream`이 `true`면 L 등급을 받지 않고 바로 재생할 수 있는지 먼저 본다(§5.1) |
 | `quick_draft_save` / `quick_draft_get` | quick | `{ source_key, draft }` / `{ source_key }` → `{ draft? }` | 5분 메모리 초안 보관·복원(디스크 미저장, 비밀값 금지) |
@@ -796,6 +800,7 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
 | `<data>/board/board.json`, `board.json.bak` | 보드 정본과 직전 정상본 | §3.4 규칙 |
 | `<data>/journal/<job_id>.json` | Job 저널(§2.3) | 정리 완료 시 삭제 |
 | `<data>/tools.json` | 도구 지문, 기능 프로브·인코더 시험 결과, 마지막 정상 버전 | 지워도 다시 진단해 복구 |
+| `<data>/windows.json` | 워크벤치 창의 크기·위치·최대화 상태, 팝업 크기 | 없거나 읽을 수 없거나 이상하면 기본 크기 |
 | `<data>/consent.json` | AI 백엔드 동의 기록(제공사·모델·정책 버전·시각) | 읽을 수 없으면 동의 없음으로 처리 |
 | `<cache>/cache/…` | 문서 03 §7의 모든 캐시·임시 폴더 | 캐시 비우기는 이 폴더 안만 |
 

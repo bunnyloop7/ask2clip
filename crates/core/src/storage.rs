@@ -66,6 +66,10 @@ impl StoragePaths {
         self.data_dir.join("tools.json")
     }
 
+    pub fn windows_file(&self) -> PathBuf {
+        self.data_dir.join("windows.json")
+    }
+
     pub fn consent_file(&self) -> PathBuf {
         self.data_dir.join("consent.json")
     }

@@ -111,6 +111,10 @@ const YTDLP: &[(ErrorCode, bool, &[&str])] = &[
             "exited with code 202",
             "exited with code 203",
             "exited with code 195",
+            // A download that lost a piece, after the retries.
+            "not found, unable to continue",
+            "Giving up after 3 fragment retries",
+            "Giving up after 3 retries",
         ],
     ),
     (ErrorCode::DiskSpaceLow, true, &[DISK_FULL]),
@@ -533,6 +537,26 @@ mod tests {
             ("ffmpeg exited with code 202", NetworkUnavailable, true),
             ("ffmpeg exited with code 203", NetworkUnavailable, true),
             ("ffmpeg exited with code 195", NetworkUnavailable, true),
+            (
+                "fragment 12 not found, unable to continue",
+                NetworkUnavailable,
+                true,
+            ),
+            (
+                "[download] Got error: HTTP Error 503. Giving up after 3 fragment retries",
+                NetworkUnavailable,
+                true,
+            ),
+            (
+                "[download] Got error: 5 bytes read, 7 more expected. Giving up after 3 retries",
+                NetworkUnavailable,
+                true,
+            ),
+            (
+                "[download] Got error: HTTP Error 429: Too Many Requests. Giving up after 3 retries",
+                SourceRateLimited,
+                true,
+            ),
             (
                 "unable to write data: [Errno 28] No space left on device",
                 DiskSpaceLow,

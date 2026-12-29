@@ -1,5 +1,8 @@
+pub mod job_status;
 pub mod placement;
 pub mod shortcut;
+pub mod texts;
+pub mod window_state;
 
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -30,9 +33,9 @@ use ask2clip_core::doctor::plan::{
 use ask2clip_core::doctor::{Doctor, ScanReport, SearchEnv};
 use ask2clip_core::dto::{
     AiMode, AiPreview, AiRequestKind, AiResult, AiSettings, AppError, AppStatus, Bootstrap,
-    CacheLimits, CookieFiles, Cue, DetectSettings, ErrorCode, FeatureId, FeatureState, JobKind,
-    JobState, JobSummary, JsRuntime, LinkId, Locale, Os, Platform, QuickPrefs, Settings,
-    SourceInfo, ToolId, ToolManager, ToolReport, ToolState, ToolStatus,
+    CacheLimits, CookieFiles, Cue, DetectSettings, ErrorCode, FeatureId, FeatureState, JobSummary,
+    JsRuntime, LinkId, Locale, Os, Platform, QuickPrefs, Settings, SourceInfo, ToolId, ToolManager,
+    ToolReport, ToolState, ToolStatus,
 };
 use ask2clip_core::edl::ClipEdl;
 use ask2clip_core::jobs::{JobEngine, JobEvent, is_terminal};
@@ -44,7 +47,8 @@ use ask2clip_core::preview::{
 };
 use ask2clip_core::process::CancelToken;
 use ask2clip_core::source::{
-    NormalizedUrl, ProbedSource, RenewalTurn, SourceRegistry, SourceRenewals, supported_urls,
+    NormalizedUrl, ProbedSource, RenewalTurn, SourceRegistry, SourceRenewals, left_out_urls,
+    supported_urls,
 };
 use ask2clip_core::storage::cache::{CacheKind, CacheStore, CacheUsage};
 use ask2clip_core::storage::log::{LogRing, RedactionConfig};
@@ -54,16 +58,18 @@ use ask2clip_core::storage::{StoragePaths, now_utc_secs};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::http::{Request, Response};
-use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder};
 use tauri::tray::TrayIconBuilder;
 #[cfg(not(target_os = "macos"))]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow, Wry};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
-use tauri_plugin_notification::NotificationExt;
 
+use crate::app::job_status::{Activity, Notifier, notify_if_away, start_indicator};
+use crate::app::texts::{Texts, texts};
 use crate::media_scheme::{serve_resolved_media_entry, validate_and_lookup_media};
 
+pub const TRAY_ID: &str = "ask2clip-tray";
 const QUICK_DRAFT_TTL: Duration = Duration::from_secs(5 * 60);
 /// How many export jobs can still be retried.
 const MAX_JOB_PARAMS: usize = 50;
@@ -214,6 +220,9 @@ impl AppState {
     pub fn attach_job_events(&self, app: AppHandle) {
         let last_progress: Arc<Mutex<HashMap<String, (Instant, bool)>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let notifier = Mutex::new(Notifier::default());
+        let activity = Arc::new(Mutex::new(Activity::default()));
+        let indicator = start_indicator(app.clone(), activity.clone());
         self.job_engine.on_event(move |event| match event {
             JobEvent::State(summary) => {
                 if let Some(state) = app.try_state::<AppState>() {
@@ -225,28 +234,19 @@ impl AppState {
                         .count() as u32;
                     state.lock().active_jobs = count;
                 }
-                if summary.kind == JobKind::QuickExport && summary.state == JobState::Completed {
-                    let quick_hidden = app
-                        .get_webview_window("quick")
-                        .and_then(|w| w.is_visible().ok())
-                        .is_some_and(|visible| !visible);
-                    if quick_hidden {
-                        let out = summary
-                            .items
-                            .first()
-                            .and_then(|i| i.output_name.as_deref())
-                            .unwrap_or("clip");
-                        let _ = app
-                            .notification()
-                            .builder()
-                            .title("ask2clip")
-                            .body(format!("Export completed: {out}"))
-                            .show();
-                    }
-                }
+                activity
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .state(&summary);
+                let _ = indicator.send(());
+                notify_if_away(&app, &notifier, &summary);
                 let _ = app.emit("job://state", &summary);
             }
             JobEvent::Progress(progress) => {
+                activity
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .progress(&progress.job_id, progress.pct);
                 let mut guard = last_progress.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
                 let should_emit =
@@ -1317,6 +1317,11 @@ impl AppState {
         self.lock().settings.clone()
     }
 
+    /// For what the operating system shows.
+    pub fn texts(&self) -> &'static Texts {
+        texts(self.lock().settings.locale)
+    }
+
     pub fn cached_scan(&self) -> Option<ScanReport> {
         self.lock().last_scan.clone()
     }
@@ -1726,17 +1731,38 @@ pub fn parse_second_instance_args(argv: &[String]) -> SecondInstanceAction {
     action
 }
 
-pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
-    let open_quick = MenuItemBuilder::with_id("tray_quick", "Quick Clip").build(app)?;
-    let open_workbench = MenuItemBuilder::with_id("tray_workbench", "Workbench").build(app)?;
-    let open_settings = MenuItemBuilder::with_id("tray_settings", "Settings").build(app)?;
-    let quit = MenuItemBuilder::with_id("tray_quit", "Quit").build(app)?;
+fn current_texts(app: &AppHandle) -> &'static Texts {
+    app.try_state::<AppState>()
+        .map_or_else(|| texts(Locale::En), |state| state.texts())
+}
 
-    let menu = MenuBuilder::new(app)
+fn tray_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
+    let texts = current_texts(app);
+    let open_quick = MenuItemBuilder::with_id("tray_quick", texts.tray_quick).build(app)?;
+    let open_workbench =
+        MenuItemBuilder::with_id("tray_workbench", texts.tray_workbench).build(app)?;
+    let open_settings =
+        MenuItemBuilder::with_id("tray_settings", texts.tray_settings).build(app)?;
+    let quit = MenuItemBuilder::with_id("tray_quit", texts.tray_quit).build(app)?;
+
+    MenuBuilder::new(app)
         .items(&[&open_quick, &open_workbench, &open_settings, &quit])
-        .build()?;
+        .build()
+}
 
-    let mut builder = TrayIconBuilder::with_id("ask2clip-tray")
+/// Call after the language has changed.
+pub fn refresh_tray(app: &AppHandle) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID)
+        && let Ok(menu) = tray_menu(app)
+    {
+        let _ = tray.set_menu(Some(menu));
+    }
+}
+
+pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
+    let menu = tray_menu(app)?;
+
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .tooltip("ask2clip")
         .show_menu_on_left_click(cfg!(target_os = "macos"))
@@ -1769,14 +1795,47 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Also brings back a window that is minimized, which showing and focusing alone do not.
+pub fn bring_up(window: &WebviewWindow) {
+    let _ = window.unminimize();
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
+/// What a window reports when the app is reopened from the macOS Dock.
+#[derive(Debug, Clone, Copy)]
+pub struct WindowSeen {
+    pub visible: bool,
+    pub minimized: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reopen {
+    Restore(&'static str),
+    OpenWorkbench,
+    Nothing,
+}
+
+/// Decided by the windows themselves: AppKit may or may not count a minimized one as visible.
+pub fn on_reopen(quick: WindowSeen, workbench: WindowSeen) -> Reopen {
+    if workbench.minimized {
+        Reopen::Restore("workbench")
+    } else if quick.minimized {
+        Reopen::Restore("quick")
+    } else if !quick.visible && !workbench.visible {
+        Reopen::OpenWorkbench
+    } else {
+        Reopen::Nothing
+    }
+}
+
 pub fn show_quick(handle: &AppHandle, reason: &str) {
     let show_id = handle
         .try_state::<AppState>()
         .map(|state| state.next_show_id())
         .unwrap_or_else(|| "show_0".to_owned());
     if let Some(window) = handle.get_webview_window("quick") {
-        let _ = window.show();
-        let _ = window.set_focus();
+        bring_up(&window);
         let _ = window.emit(
             "window://shown",
             serde_json::json!({ "show_id": show_id, "reason": reason }),
@@ -1796,14 +1855,18 @@ pub fn show_workbench(handle: &AppHandle, route: WorkbenchRoute) {
 /// Opens the workbench and lets it load the given addresses as if they had been pasted there.
 pub fn show_workbench_with_list(handle: &AppHandle, route: WorkbenchRoute, urls: &[String]) {
     if let Some(window) = handle.get_webview_window("workbench") {
-        let _ = window.show();
-        let _ = window.set_focus();
+        bring_up(&window);
         let _ = window.emit("workbench://route", route_payload(route, urls));
     }
 }
 
 fn route_payload(route: WorkbenchRoute, urls: &[String]) -> Value {
-    serde_json::json!({ "route": route, "urls": supported_urls(urls) })
+    let mut payload = serde_json::json!({ "route": route, "urls": supported_urls(urls) });
+    let left_out = left_out_urls(urls);
+    if left_out > 0 {
+        payload["left_out"] = left_out.into();
+    }
+    payload
 }
 
 pub fn request_quit(handle: &AppHandle) {
@@ -1818,15 +1881,16 @@ pub fn request_quit(handle: &AppHandle) {
         handle.exit(0);
         return;
     }
+    let texts = current_texts(handle);
     let handle_clone = handle.clone();
     handle
         .dialog()
-        .message("Active jobs are still running. Cancel them and quit?")
+        .message(texts.quit_question)
         .title("ask2clip")
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancelCustom(
-            "Cancel jobs and quit".into(),
-            "Keep working".into(),
+            texts.quit_confirm.into(),
+            texts.quit_keep.into(),
         ))
         .show(move |confirmed| {
             if confirmed {
@@ -1865,6 +1929,25 @@ mod tests {
             route_payload(WorkbenchRoute::Board, &urls),
             serde_json::json!({ "route": "board", "urls": ["https://youtu.be/dQw4w9WgXcQ"] })
         );
+    }
+
+    #[test]
+    fn reopening_restores_a_minimized_window_before_it_opens_one() {
+        let seen = |visible, minimized| WindowSeen { visible, minimized };
+        let hidden = seen(false, false);
+        // A minimized window may report itself as visible or not.
+        for visible in [false, true] {
+            assert_eq!(
+                on_reopen(hidden, seen(visible, true)),
+                Reopen::Restore("workbench")
+            );
+            assert_eq!(
+                on_reopen(seen(visible, true), hidden),
+                Reopen::Restore("quick")
+            );
+        }
+        assert_eq!(on_reopen(hidden, hidden), Reopen::OpenWorkbench);
+        assert_eq!(on_reopen(seen(true, false), hidden), Reopen::Nothing);
     }
 
     #[test]

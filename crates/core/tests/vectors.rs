@@ -4,7 +4,7 @@
 use std::{fs, path::PathBuf};
 
 use ask2clip_core::geometry::output_size;
-use ask2clip_core::source::{UrlInputOrigin, normalize_url, supported_urls};
+use ask2clip_core::source::{UrlInputOrigin, left_out_urls, normalize_url, supported_urls};
 use ask2clip_core::time::FrameRate;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -95,6 +95,8 @@ fn a_list_handed_over_holds_at_most_ten_supported_links() {
     let kept = supported_urls(&list);
     assert_eq!(kept, (0..10).map(video).collect::<Vec<_>>());
     assert!(supported_urls(&["ftp://x.com/a".to_owned()]).is_empty());
+    assert_eq!(left_out_urls(&list), 2);
+    assert_eq!(left_out_urls(&kept), 0);
 }
 
 #[test]

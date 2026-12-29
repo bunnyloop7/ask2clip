@@ -118,6 +118,8 @@
 | `--encoding utf-8` | Windows 코드 페이지와 무관하게 출력을 읽는다. 빼면 한·일·중 글자가 깨진다(문서 04 §6.3) |
 | `--no-mtime` | 결과 파일 시각을 업로드 날짜로 바꾸지 않는다(정리기·캐시가 수정 시각을 쓴다) |
 | `--socket-timeout 15 --retries 3 --fragment-retries 3 --extractor-retries 1` | 기본 재시도(10회)는 취소·제한 시간보다 오래 걸릴 수 있다. 모두 초기값 |
+| `--abort-on-unavailable-fragments` | 재시도 뒤에도 못 받은 조각을 건너뛰지 않고 실패로 끝낸다. 건너뛰면 중간이 빠진 파일이 정상 결과로 남는다. 모든 받기에 넣고, 실패는 다시 시도할 수 있는 네트워크 오류로 알린다 |
+| `--concurrent-fragments 4` | 전체 받기에서 조각을 4개씩 받는다(실측: 59초 영상 6.0→3.2초, 3.5분 영상 7.8→4.3초). 구간 받기와 여러 영상을 잇달아 처리하는 작업에는 넣지 않는다 |
 | `--sleep-requests 1`, `--sleep-subtitles 2` | 조회 요청 사이, 자막 다운로드 사이 지연(초기값). 두 옵션은 적용 대상이 달라 함께 쓴다. **여러 영상을 잇달아 처리하는 작업(자막 일괄, 후보 상세 조회)에만** 넣는다. 사용자가 기다리는 단건 조회에 넣으면 조회 1회가 요청 수만큼 느려진다 |
 
 ### 3.3 명령 템플릿
@@ -229,7 +231,7 @@
 | 8 | `Unsupported URL`, `No suitable extractor` | `URL_UNSUPPORTED` | 없음 |
 | 9 | `This live event will begin`, `Premieres in` | `SOURCE_LIVE_UNSUPPORTED` | 없음 |
 | 10 | `no longer available`, `has been removed`, `Video unavailable`, `This video is unavailable`, `isn't available anymore`, `live stream recording is not available`, `This video does not exist`, `Video not available, status code`, `Requested tweet is unavailable`, `This Post was deleted`, `This Post is from an account that no longer exists`, `This Post is from a suspended account`, `This live event has ended` | `SOURCE_UNAVAILABLE` | 없음 |
-| 11 | `getaddrinfo`, `timed out`, `Connection refused`, `Connection reset`, `Network is unreachable`, 연결이 끊긴 `ffmpeg exited with code <n>`(아래) | `NETWORK_UNAVAILABLE` | 있음(자동 1회, §3.3) |
+| 11 | `getaddrinfo`, `timed out`, `Connection refused`, `Connection reset`, `Network is unreachable`, 조각을 받지 못해 끝낸 `not found, unable to continue`·`Giving up after 3 fragment retries`·`Giving up after 3 retries`, 연결이 끊긴 `ffmpeg exited with code <n>`(아래) | `NETWORK_UNAVAILABLE` | 있음(자동 1회, §3.3) |
 | 12 | `No space left` | `DISK_SPACE_LOW` | 있음 |
 | — | 그 밖 전부 | `EXTRACTOR_FAILED` | 있음 + 도구 업데이트 안내 |
 
