@@ -5,6 +5,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use ask2clip_core::composite::{ChapterClip, chapter_metadata};
 use ask2clip_core::dto::ErrorCode;
@@ -34,11 +35,14 @@ fn find(tool: &str) -> PathBuf {
     file.unwrap_or_else(|| panic!("{tool} is not installed"))
 }
 
+const TOOL_LIMIT: Duration = Duration::from_secs(120);
+
 fn start(tool: &str, args: Args) -> Finished {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let running = Running::start(&find(tool), args, folder).unwrap();
-    let finished = running.wait_for_output(&CancelToken::default(), None);
-    finished.unwrap()
+    let running = Running::start(&find(tool), args.clone(), folder).unwrap();
+    // A tool that hangs must name its command instead of holding up the whole run.
+    let finished = running.wait_for_output(&CancelToken::default(), Some(TOOL_LIMIT));
+    finished.unwrap_or_else(|error| panic!("{tool} {args:?}\n{error:?}"))
 }
 
 fn run(tool: &str, args: Args) -> Vec<u8> {
@@ -850,6 +854,7 @@ fn another_speed_keeps_picture_and_sound_together_and_the_pitch() {
         let sound_only = job.join(format!("{pct}.m4a"));
         ffmpeg_run(ffmpeg::sound(
             &source.file,
+            ffmpeg::is_mono(&source.info),
             0,
             cut.length_us,
             speed,

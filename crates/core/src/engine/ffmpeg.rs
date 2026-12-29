@@ -77,10 +77,22 @@ pub struct Source<'a> {
     pub short_edge: u32,
     pub color: Color,
     pub has_audio: bool,
+    pub is_mono: bool,
     /// Only for precise cuts. `shape` and `short_edge` are those of this part.
     pub crop: Option<CropArea>,
     /// Only for precise cuts and GIFs.
     pub retime: Option<Retime>,
+}
+
+/// Whether the sound that a cut takes has a single channel.
+pub fn is_mono(info: &MediaInfo) -> bool {
+    info.audio.first().and_then(|audio| audio.channels) == Some(1)
+}
+
+/// For cuts without a size limit. The AAC encoder of FFmpeg 9.1 never ends if it has to give a
+/// single channel 192k and the sound sets in after silence.
+fn audio_rate(is_mono: bool) -> &'static str {
+    if is_mono { "128k" } else { "192k" }
 }
 
 impl<'a> Source<'a> {
@@ -94,6 +106,7 @@ impl<'a> Source<'a> {
             short_edge,
             color: Color::of(&video.colors, short_edge)?,
             has_audio: !info.audio.is_empty(),
+            is_mono: is_mono(info),
             crop: None,
             retime: None,
         })
@@ -264,7 +277,7 @@ pub fn precise_cut_with_audio(
     let mut args = precise_cut_filters(source, cut, None, audio_norm_filter, source.has_audio)
         .encoder(encoder, Purpose::Export);
     if source.has_audio {
-        args = args.with(["-c:a", "aac", "-b:a", "192k"]);
+        args = args.with(["-c:a", "aac", "-b:a", audio_rate(source.is_mono)]);
     }
     args.output(output)
 }
@@ -428,8 +441,10 @@ impl SoundCodec {
 }
 
 /// Only the sound. `from_us` counts from the start of the file, `length_us` is that of the source.
+#[allow(clippy::too_many_arguments)]
 pub fn sound(
     source: &Path,
+    is_mono: bool,
     from_us: u64,
     length_us: u64,
     speed: Speed,
@@ -447,7 +462,7 @@ pub fn sound(
         .with(["-map", "0:a:0"])
         .without_tags()
         .option("-af", exact_audio(length_us, speed, norm_filter))
-        .with(["-c:a", encoder, "-b:a", "192k"])
+        .with(["-c:a", encoder, "-b:a", audio_rate(is_mono)])
         .output(output)
 }
 

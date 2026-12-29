@@ -89,6 +89,7 @@ mod tests {
             short_edge,
             color: Color::Tagged,
             has_audio: true,
+            is_mono: false,
             crop: None,
             retime: Retime::new(speed, (30, 1)),
         };

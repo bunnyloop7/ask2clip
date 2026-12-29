@@ -174,6 +174,7 @@ fn ffmpeg_cases() -> Cases {
         short_edge: 1080,
         color: Color::Tagged,
         has_audio: true,
+        is_mono: false,
         crop: None,
         retime: None,
     };
@@ -360,6 +361,7 @@ fn ffmpeg_cases() -> Cases {
             "sound, M4A",
             ffmpeg::sound(
                 source.file,
+                false,
                 10_250_000,
                 5_000_000,
                 Speed::NORMAL,
@@ -372,6 +374,7 @@ fn ffmpeg_cases() -> Cases {
             "sound, MP3, loudness",
             ffmpeg::sound(
                 source.file,
+                false,
                 10_250_000,
                 5_000_000,
                 Speed::NORMAL,
@@ -444,6 +447,7 @@ fn ffmpeg_cases() -> Cases {
     let sped_sound = |pct, codec, norm| {
         ffmpeg::sound(
             Path::new("<job>/source.mp4"),
+            false,
             10_250_000,
             5_000_000,
             speed(pct),
@@ -453,6 +457,18 @@ fn ffmpeg_cases() -> Cases {
         )
     };
     cases.extend([
+        case(
+            "precise cut, one audio channel",
+            ffmpeg::precise_cut(
+                &Source {
+                    is_mono: true,
+                    ..source
+                },
+                &cut,
+                x264,
+                mp4,
+            ),
+        ),
         case(
             "precise cut, 2x",
             ffmpeg::precise_cut(&faster, &cut, x264, mp4),
