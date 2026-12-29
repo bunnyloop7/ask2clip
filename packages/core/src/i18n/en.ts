@@ -299,6 +299,18 @@ export const en = {
   playBoardBtn: 'Play board',
   stopBoardBtn: 'Stop',
   outputSourceEdge: 'source',
+  transcriptPlaceOne: '1 place',
+  transcriptPlaces: '{n} places',
+  transcriptPrevPlace: 'Previous place',
+  transcriptNextPlace: 'Next place',
+  addAllToBoard: 'Add all to the board',
+  addChaptersToBoard: 'Add all chapters to the board ({n})',
+  confirmAddClips: 'Add {n} clips?',
+  clipsAdded: 'Clips added to the board: {n}',
+  clipsLeftOut: 'Left out because the board is full: {n}',
+  clipsAlreadyOnBoard: 'Already on the board',
+  recentVideos: 'Recent videos',
+  clearRecentVideos: 'Clear list',
 } as const;
 
 export type MessageKey = keyof typeof en;

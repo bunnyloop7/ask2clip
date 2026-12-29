@@ -23,7 +23,20 @@ pub fn clip_output_name(
 ) -> String {
     let range_part =
         range_ms.map(|(in_ms, out_ms)| format!("_{}-{}", format_hms(in_ms), format_hms(out_ms)));
-    named(title, platform, media_id, range_part, ext)
+    named("", title, platform, media_id, range_part, ext)
+}
+
+/// [`clip_output_name`] for a board clip saved on its own: its label, unless empty, leads the name.
+pub fn board_clip_output_name(
+    label: &str,
+    title: &str,
+    platform: Platform,
+    media_id: &str,
+    (in_ms, out_ms): (u64, u64),
+    ext: &str,
+) -> String {
+    let range_part = Some(format!("_{}-{}", format_hms(in_ms), format_hms(out_ms)));
+    named(label, title, platform, media_id, range_part, ext)
 }
 
 /// Like [`clip_output_name`], with the one time of a picture.
@@ -35,10 +48,11 @@ pub fn still_output_name(
     ext: &str,
 ) -> String {
     let time_part = Some(format!("_{}", format_hms(at_ms)));
-    named(title, platform, media_id, time_part, ext)
+    named("", title, platform, media_id, time_part, ext)
 }
 
 fn named(
+    label: &str,
     title: &str,
     platform: Platform,
     media_id: &str,
@@ -62,7 +76,32 @@ fn named(
     } else {
         clean_title
     };
+    let label = label_stem(label, &suffix);
+    let base = if label.is_empty() {
+        base
+    } else {
+        format!("{label} - {base}")
+    };
     build_limited_name(&base, &suffix, &fallback)
+}
+
+/// UTF-16 units and UTF-8 bytes left for the stem beside the suffix and a collision number.
+fn stem_limits(suffix: &str) -> (usize, usize) {
+    let suffix_utf16 = suffix.encode_utf16().count();
+    (
+        MAX_UTF16_UNITS.saturating_sub(suffix_utf16 + NUMBER_RESERVE),
+        MAX_UTF8_BYTES.saturating_sub(suffix.len() + NUMBER_RESERVE),
+    )
+}
+
+/// A label takes at most half of the stem, so it never pushes the title out.
+fn label_stem(raw: &str, suffix: &str) -> String {
+    let (max_utf16, max_utf8) = stem_limits(suffix);
+    let clean = sanitize_stem(raw);
+    // Spoken lines often start with "...", and a leading dot hides the file on macOS.
+    let clean = clean.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+    let short = truncate_both(clean, max_utf16 / 2, max_utf8 / 2);
+    trim_trailing_dots_and_space(&short).to_owned()
 }
 
 pub fn composite_output_name(utc_secs: u64) -> String {
@@ -93,10 +132,7 @@ pub fn partial_path(output_dir: &Path, final_name: &str, job_id: &str) -> PathBu
 }
 
 fn build_limited_name(base: &str, suffix: &str, fallback: &str) -> String {
-    let suffix_utf16 = suffix.encode_utf16().count();
-    let suffix_utf8 = suffix.len();
-    let max_utf16 = MAX_UTF16_UNITS.saturating_sub(suffix_utf16 + NUMBER_RESERVE);
-    let max_utf8 = MAX_UTF8_BYTES.saturating_sub(suffix_utf8 + NUMBER_RESERVE);
+    let (max_utf16, max_utf8) = stem_limits(suffix);
 
     let mut stem = truncate_both(base, max_utf16, max_utf8);
     stem = trim_trailing_dots_and_space(&stem).to_owned();
@@ -277,6 +313,59 @@ mod tests {
             still_output_name("///", Platform::X, "123", 0, "png"),
             "x_123_00h00m00s.png"
         );
+    }
+
+    #[test]
+    fn a_board_clip_label_leads_the_file_name() {
+        let name = |label, title| {
+            let range = (615_999, 642_500);
+            board_clip_output_name(label, title, Platform::Youtube, "abc", range, "mp4")
+        };
+        assert_eq!(
+            name("Label", "Title"),
+            "Label - Title_00h10m15s-00h10m42s.mp4"
+        );
+        for no_label in ["", "   ", "/?*..."] {
+            assert_eq!(name(no_label, "Title"), "Title_00h10m15s-00h10m42s.mp4");
+        }
+        assert_eq!(
+            name(" ...What is a: \"pointer\"? ", "Title"),
+            "What is a pointer - Title_00h10m15s-00h10m42s.mp4"
+        );
+        assert_eq!(
+            name("Intro", "///"),
+            "Intro - youtube_abc_00h10m15s-00h10m42s.mp4"
+        );
+        assert_eq!(
+            name("con.x", "Title"),
+            "_con.x - Title_00h10m15s-00h10m42s.mp4"
+        );
+    }
+
+    #[test]
+    fn a_long_label_leaves_room_for_title_times_and_number() {
+        let times = "_00h00m00s-00h00m05s.mp4";
+        let (max_utf16, max_utf8) = stem_limits(times);
+        for (label, title) in [("a", "b"), ("가", "나"), ("😀", "t")] {
+            let generated = board_clip_output_name(
+                &label.repeat(120),
+                &title.repeat(300),
+                Platform::Youtube,
+                "id1",
+                (0, 5000),
+                "mp4",
+            );
+            assert!(generated.ends_with(times), "{generated}");
+            let (head, rest) = generated.split_once(" - ").unwrap();
+            assert!(head.encode_utf16().count() <= max_utf16 / 2);
+            assert!(head.len() <= max_utf8 / 2);
+            assert!(rest.starts_with(title), "{generated}");
+
+            let numbered = numbered_candidate(Path::new("."), &generated, 9999);
+            let name = numbered.file_name().unwrap().to_str().unwrap();
+            assert!(name.encode_utf16().count() <= MAX_UTF16_UNITS);
+            assert!(name.len() <= MAX_UTF8_BYTES);
+        }
     }
 
     #[test]

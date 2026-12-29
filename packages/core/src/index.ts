@@ -5,6 +5,8 @@ export type * from './generated/contracts';
 export * from './geometry';
 export * from './i18n';
 export * from './jobs';
+export * from './occurrences';
+export * from './recent';
 export * from './review';
 export * from './scene';
 export * from './search';

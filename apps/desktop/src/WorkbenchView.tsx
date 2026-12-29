@@ -11,6 +11,7 @@ import {
   type ClipEdl,
   type Cue,
   type Cut,
+  chapterClips,
   clampClipRange,
   describeCompositeOutput,
   extractDroppedUrls,
@@ -58,6 +59,7 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AddClipsButton, type BoardAddHandlers } from './components/AddClipsButton';
 import { ClipPicture } from './components/ClipPicture';
 import { ErrorAlert } from './components/ErrorAlert';
 import { JobList } from './components/JobList';
@@ -678,6 +680,16 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       }
     },
     [board, cancelPendingNudge, loadBoard],
+  );
+
+  // The board reloads itself on `edl://changed`.
+  const boardAdd: BoardAddHandlers = {
+    onError: (err) => setErrorCode(parseErrorCode(err)),
+  };
+
+  const chapterBoardClips = useMemo(
+    () => (selectedSource ? chapterClips(selectedSource.chapters, selectedSource.duration_ms) : []),
+    [selectedSource],
   );
 
   /** One lookup per video, also when playing the board asks for it twice. */
@@ -2207,6 +2219,15 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                       {t.sendToWorkbench}
                     </button>
                   )}
+                  {chapterBoardClips.length > 0 && (
+                    <AddClipsButton
+                      {...boardAdd}
+                      source={selectedSource}
+                      clips={chapterBoardClips}
+                      label={t.addChaptersToBoard.replace('{n}', String(chapterBoardClips.length))}
+                      t={t}
+                    />
+                  )}
                 </div>
 
                 {(bootstrap.ai_destination !== null || aiResult?.kind === 'segment_proposal') && (
@@ -2392,6 +2413,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     inMs={effectiveInMs}
                     outMs={effectiveOutMs}
                     source={selectedSource}
+                    boardAdd={boardAdd}
                     searchQuery={localTerm}
                     hits={hits}
                     rangeActionLabel={selectedClip ? t.transcriptSelectRange : t.sendToWorkbench}

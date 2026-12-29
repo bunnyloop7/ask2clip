@@ -153,7 +153,11 @@ const MAX_QUOTE_CHARS = 5_000;
 const UNSPACED_END = /[\p{sc=Han}\p{sc=Hira}\p{sc=Kana}\u3000-\u303f\u30fc\uff00-\uff65]$/u;
 const UNSPACED_START = /^[\p{sc=Han}\p{sc=Hira}\p{sc=Kana}\u3000-\u303f\u30fc\uff00-\uff65]/u;
 
-function joinLines(lines: readonly string[]): string {
+export function isUnspacedScript(char: string): boolean {
+  return UNSPACED_START.test(char);
+}
+
+export function joinLines(lines: readonly string[]): string {
   let text = '';
   for (const line of lines.map((part) => part.trim()).filter(Boolean)) {
     const glued = text === '' || (UNSPACED_END.test(text) && UNSPACED_START.test(line));

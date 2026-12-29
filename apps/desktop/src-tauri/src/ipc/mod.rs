@@ -20,7 +20,7 @@ use ask2clip_core::engine::failure::{Private, ytdlp_error};
 use ask2clip_core::engine::ytdlp::YtDlp;
 use ask2clip_core::jobs::{
     ItemContext, ItemOutcome, JobRequest, JobSnapshot, JobSnapshotItem, JobWorkspace,
-    clip_output_name, composite_output_name, still_output_name,
+    board_clip_output_name, clip_output_name, composite_output_name, still_output_name,
 };
 use ask2clip_core::media_pipeline::{
     PreviewParams, QuickExportParams, SavedLookup, SourceDescriptor, ToolRuntime,
@@ -1986,11 +1986,12 @@ pub fn export_board(
             saved_lookup: SavedLookup::Missing,
         });
         let cookie_file = state.platform_cookie_path(desc.platform);
-        let out_name = clip_output_name(
+        let out_name = board_clip_output_name(
+            &clip.label,
             &desc.title,
             desc.platform,
             &desc.media_id,
-            Some((clip.in_ms, clip.out_ms)),
+            (clip.in_ms, clip.out_ms),
             "mp4",
         );
         snap_items.push(JobSnapshotItem {

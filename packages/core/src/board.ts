@@ -1,4 +1,41 @@
-import type { Clip, Source, SourceInfo } from './generated/contracts';
+import type { Chapter, Clip, Source, SourceInfo } from './generated/contracts';
+import { MAX_BOARD_CLIP_MS, MIN_CLIP_MS, sanitizeInlineText } from './review';
+
+/** The limits of the board document. */
+export const MAX_BOARD_CLIPS = 200;
+export const MAX_CLIP_LABEL_CHARS = 120;
+
+export interface NewBoardClip {
+  in_ms: number;
+  out_ms: number;
+  label: string;
+}
+
+function cutText(text: string, maxChars: number): string {
+  return Array.from(text).slice(0, maxChars).join('').trimEnd();
+}
+
+/** A range that is longer than a clip may be becomes numbered parts of equal length. */
+export function boardClipParts(inMs: number, outMs: number, title: string): NewBoardClip[] {
+  const count = Math.ceil((outMs - inMs) / MAX_BOARD_CLIP_MS);
+  const at = (part: number) => inMs + Math.round(((outMs - inMs) * part) / count);
+  return Array.from({ length: count }, (_, part) => {
+    const number = count > 1 && title ? ` (${part + 1}/${count})` : '';
+    const label = cutText(title, MAX_CLIP_LABEL_CHARS - number.length) + number;
+    return { in_ms: at(part), out_ms: at(part + 1), label };
+  });
+}
+
+/** Chapters that are too short for a clip are left out. */
+export function chapterClips(chapters: readonly Chapter[], durationMs: number): NewBoardClip[] {
+  return chapters.flatMap((chapter) => {
+    const inMs = Math.max(0, Math.floor(chapter.start_ms));
+    const outMs = Math.min(Math.floor(durationMs), Math.floor(chapter.end_ms));
+    return outMs - inMs < MIN_CLIP_MS
+      ? []
+      : boardClipParts(inMs, outMs, sanitizeInlineText(chapter.title));
+  });
+}
 
 export type BoardRange = Pick<Clip, 'in_ms' | 'out_ms' | 'label'> & { id: string };
 
@@ -82,4 +119,35 @@ export function nextBoardStep(run: BoardRun | null, event: BoardRunEvent): Board
     if (isSame) return { run, playId: null };
   }
   return { run: null, playId: null };
+}
+
+export interface BoardAddPlan {
+  /** For one `edl_apply_ops` call, so that one undo removes all. */
+  ops: Record<string, unknown>[];
+  /** Ranges that do not fit on the board any more. */
+  leftOut: number;
+}
+
+/** Ranges that this video has on the board exactly like that are not added again. */
+export function planBoardAdd(
+  edl: { sources: readonly Source[]; clips: readonly Clip[] },
+  video: Pick<SourceInfo, 'source_key' | 'platform' | 'media_id'>,
+  clips: readonly NewBoardClip[],
+): BoardAddPlan {
+  const onBoard = new Set(
+    boardRangesOfSource(edl, video).map((range) => `${range.in_ms}-${range.out_ms}`),
+  );
+  const fresh = clips.filter((clip) => !onBoard.has(`${clip.in_ms}-${clip.out_ms}`));
+  const fitting = fresh.slice(0, Math.max(0, MAX_BOARD_CLIPS - edl.clips.length));
+  return {
+    ops: fitting.map((clip) => ({
+      op: 'add_clip',
+      source: { source_key: video.source_key },
+      in_ms: clip.in_ms,
+      out_ms: clip.out_ms,
+      label: clip.label || null,
+      before_clip_id: null,
+    })),
+    leftOut: fresh.length - fitting.length,
+  };
 }

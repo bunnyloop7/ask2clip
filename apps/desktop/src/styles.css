@@ -1104,6 +1104,14 @@ kbd {
   text-align: left;
 }
 
+.recent-videos {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+}
+
 .candidate-picture {
   display: block;
   flex-shrink: 0;

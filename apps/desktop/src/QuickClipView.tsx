@@ -11,6 +11,7 @@ import {
   type Crop,
   type Cue,
   type Cut,
+  chapterClips,
   chapterToRange,
   type ExportFormat,
   extractDroppedUrls,
@@ -39,6 +40,8 @@ import {
   type Quality,
   type QuickExportPreset,
   type QuickExportPresetId,
+  rememberRange,
+  rememberVideo,
   resolveShortcut,
   SHORT_EDGE_PRESETS,
   type ShortcutTargetKind,
@@ -59,10 +62,12 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AddClipsButton, type BoardAddHandlers } from './components/AddClipsButton';
 import { CropFrame } from './components/CropFrame';
 import { ErrorAlert } from './components/ErrorAlert';
 import { JobList } from './components/JobList';
 import type { JobProgressView } from './components/JobStatusCard';
+import { type RecentVideo, RecentVideoList } from './components/RecentVideoList';
 import { ScenePicture } from './components/ScenePicture';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { TranscriptPanel } from './components/TranscriptPanel';
@@ -192,6 +197,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const addQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showChapters, setShowChapters] = useState(false);
+  /** In memory only. */
+  const [recent, setRecent] = useState<readonly RecentVideo[]>([]);
+  const [showRecent, setShowRecent] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
 
@@ -500,7 +508,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   );
 
   const loadSource = useCallback(
-    async (rawUrl: string, restore?: SentRange) => {
+    async (rawUrl: string, restore?: SentRange | RecentVideo) => {
       const trimmed = rawUrl.trim();
       if (!trimmed) return;
       const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
@@ -552,10 +560,23 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         setTranscriptLang(info.subtitles[0]?.lang ?? '');
         const initialStart = restore?.inMs ?? draft?.in_ms ?? info.start_hint_ms ?? 0;
         const initialEnd = restore?.outMs ?? draft?.out_ms ?? info.duration_ms;
-        if (restore) applySentOptions(restore);
+        // A recent video brings back its range only, not the options.
+        if (restore && 'cut' in restore) applySentOptions(restore);
         setStartText(formatTime(initialStart));
         setEndText(formatTime(initialEnd));
         setCurrentMs(initialStart);
+        setRecent((prev) =>
+          rememberVideo(prev, {
+            sourceKey: info.source_key,
+            url: info.url,
+            title: info.title,
+            channel: info.channel,
+            durationMs: info.duration_ms,
+            thumbToken: info.thumb_token,
+            inMs: initialStart,
+            outMs: initialEnd,
+          }),
+        );
         pendingSeekMsRef.current = initialStart > 0 ? initialStart : null;
         const lWindow =
           info.preview_tier === 'L' ? previewWindowForTarget(initialStart, info.duration_ms) : null;
@@ -620,6 +641,19 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       .then(add)
       .catch((err: unknown) => setErrorCode(parseAppError(err)));
   }, [inMs, outMs, rangeValid, source, t.boardAdded]);
+
+  const boardAdd: BoardAddHandlers = {
+    onAdded: (message) => setNotice({ text: message, opensBoard: true }),
+    onError: (err) => setErrorCode(parseAppError(err)),
+    enqueue: (add) => {
+      addQueueRef.current = addQueueRef.current.then(add);
+    },
+  };
+
+  const chapterBoardClips = useMemo(
+    () => (source ? chapterClips(source.chapters, source.duration_ms) : []),
+    [source],
+  );
 
   const savePicture = useCallback(async () => {
     if (!source) return;
@@ -766,6 +800,29 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       void loadSource(sent.url, sent);
     }
   };
+
+  useEffect(() => {
+    if (!source || !rangeValid || inMs === null || outMs === null) return;
+    setRecent((prev) => rememberRange(prev, source.source_key, inMs, outMs));
+  }, [source, rangeValid, inMs, outMs]);
+
+  const openRecent = (video: RecentVideo) => {
+    saveDraft();
+    setShowRecent(false);
+    setUrlInput(video.url);
+    setPendingSwitchUrl(null);
+    void loadSource(video.url, video);
+  };
+
+  const clearRecent = () => {
+    setRecent([]);
+    setShowRecent(false);
+  };
+
+  // The video that is open is not offered, unless another one is being looked up.
+  const offeredRecent = recent.filter(
+    (video) => probingId !== null || video.sourceKey !== source?.source_key,
+  );
 
   const retryJob = async (jobId: string) => {
     // Before the call, so that an error of the new job is not cleared.
@@ -1329,6 +1386,19 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           placeholder={t.urlPlaceholder}
           aria-label={t.urlPlaceholder}
         />
+        {source && offeredRecent.length > 0 && (
+          <button
+            type="button"
+            className={`pill-btn ${showRecent ? 'pill-active' : ''}`}
+            tabIndex={0}
+            aria-expanded={showRecent}
+            aria-label={t.recentVideos}
+            title={t.recentVideos}
+            onClick={() => setShowRecent((prev) => !prev)}
+          >
+            &#9662;
+          </button>
+        )}
         <button type="button" onClick={() => void runDetect(false)}>
           {t.detectUrl}
         </button>
@@ -1346,6 +1416,18 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           </button>
         )}
       </form>
+
+      {source && showRecent && offeredRecent.length > 0 && (
+        <section className="card">
+          <RecentVideoList
+            os={bootstrap.os}
+            videos={offeredRecent}
+            t={t}
+            onOpen={openRecent}
+            onClear={clearRecent}
+          />
+        </section>
+      )}
 
       {errorCode && (
         <ErrorAlert
@@ -1413,6 +1495,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               {t.quickOpenWorkbench}
             </button>
           </div>
+          {recent.length > 0 && (
+            <RecentVideoList
+              os={bootstrap.os}
+              videos={recent}
+              t={t}
+              onOpen={openRecent}
+              onClear={clearRecent}
+            />
+          )}
         </section>
       )}
 
@@ -1872,6 +1963,17 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
 
           {showChapters && source.chapters.length > 0 && (
             <div className="chapters disclosure-body">
+              {chapterBoardClips.length > 0 && (
+                <div className="row">
+                  <AddClipsButton
+                    {...boardAdd}
+                    source={source}
+                    clips={chapterBoardClips}
+                    label={t.addChaptersToBoard.replace('{n}', String(chapterBoardClips.length))}
+                    t={t}
+                  />
+                </div>
+              )}
               <div className="row wrap">
                 {source.chapters.map((chapter) => (
                   <button
@@ -1906,6 +2008,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               outMs={outMs}
               source={source}
               onQuoteCopied={() => setNotice({ text: t.quoteCopied })}
+              boardAdd={boardAdd}
               searchQuery={transcriptQuery}
               hits={transcriptHits}
               rangeActionLabel={t.transcriptSelectRange}

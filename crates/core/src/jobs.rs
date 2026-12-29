@@ -13,8 +13,8 @@ pub use engine::{
     JobSnapshotItem, ProgressReporter,
 };
 pub use filename::{
-    PARTIAL_SUFFIX, clip_output_name, composite_output_name, numbered_candidate, partial_path,
-    still_output_name,
+    PARTIAL_SUFFIX, board_clip_output_name, clip_output_name, composite_output_name,
+    numbered_candidate, partial_path, still_output_name,
 };
 pub use finalize::{CommitGate, CommittedOutput, FinalizeError, FinalizeRequest, Finalizer};
 pub use idempotency::{IdempotencyOutcome, IdempotencyStore};
