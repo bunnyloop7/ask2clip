@@ -1146,12 +1146,14 @@ fn open_stream(
         return Ok(None);
     }
     let saved = source.saved_lookup.load(ctx.cancel_token())?;
-    let Some(address) = saved.as_deref().and_then(single_file_address) else {
+    let Some((address, available_at)) = saved.as_deref().and_then(single_file_address) else {
         return Ok(None);
     };
-    let media = match RemoteMedia::open(runtime, address) {
+    let media = match RemoteMedia::open(runtime, address, available_at, ctx.cancel_token()) {
         Ok(media) => media,
         Err(error) => {
+            // A cancelled job must not go on to the download.
+            ctx.check_cancelled()?;
             tracing::warn!(detail = %error.detail_redacted, "could not play without a download");
             return Ok(None);
         }

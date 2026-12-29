@@ -527,6 +527,12 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             });
         if (!isNewest()) return;
         setSource(info);
+        // A jump in the old video during the lookup may have shown a part of it again.
+        setPreviewToken(null);
+        setPreviewPath(null);
+        setPreviewWindow(null);
+        setMediaOriginMs(0);
+        setWaveform(null);
         setCrop((prev) => prev && { ...prev, position: 500 });
         setTranscriptLang(info.subtitles[0]?.lang ?? '');
         const initialStart = restore?.inMs ?? draft?.in_ms ?? info.start_hint_ms ?? 0;
