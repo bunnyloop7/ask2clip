@@ -1,6 +1,7 @@
 import {
   canRetryJob,
   errorGuidance,
+  formatRemaining,
   formatTime,
   isJobFinished,
   type JobKind,
@@ -238,7 +239,10 @@ export function JobStatusCard({
             <span>{labelJobState(progress?.stage ?? job.state, t)}</span>
             {pct !== null && <span>{Math.round(pct * 100)}%</span>}
             {progress?.bytes != null && <span>{formatBytesShort(progress.bytes)}</span>}
-            {progress?.eta_s != null && <span>ETA {progress.eta_s}s</span>}
+            {/* An estimate of a stage that is over says nothing about this one. */}
+            {progress?.eta_s != null && progress.stage === job.state && (
+              <span>{formatRemaining(progress.eta_s, t)}</span>
+            )}
           </div>
         </div>
       )}

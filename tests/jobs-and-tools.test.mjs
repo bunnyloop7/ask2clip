@@ -2,9 +2,11 @@ import {
   ALL_ERROR_CODES,
   canRetryJob,
   errorGuidance,
+  formatRemaining,
   isFixedInToolDoctor,
   isYtDlpOutdated,
   keepNewest,
+  messagesFor,
   splitJobs,
   upsertJob,
 } from '@ask2clip/core';
@@ -88,5 +90,21 @@ describe('tool problems', () => {
     expect(isYtDlpOutdated('2026.12.12', now)).toBe(false);
     expect(isYtDlpOutdated('nightly', now)).toBe(false);
     expect(isYtDlpOutdated(null, now)).toBe(false);
+  });
+});
+
+describe('formatRemaining', () => {
+  it('rounds to 5 s under a minute and to minutes above', () => {
+    const t = messagesFor('en');
+    const text = (seconds) => formatRemaining(seconds, t);
+    expect(text(0)).toBe('less than 5 s left');
+    expect(text(4)).toBe('less than 5 s left');
+    expect(text(5)).toBe('about 5 s left');
+    expect(text(13)).toBe('about 15 s left');
+    expect(text(57)).toBe('about 55 s left');
+    expect(text(58)).toBe('about 1 min left');
+    expect(text(89)).toBe('about 1 min left');
+    expect(text(90)).toBe('about 2 min left');
+    expect(text(3600)).toBe('about 60 min left');
   });
 });

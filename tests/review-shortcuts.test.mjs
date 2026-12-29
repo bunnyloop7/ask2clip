@@ -11,6 +11,7 @@ import {
   findActiveCueIndex,
   findHeatmapPeaks,
   formatCitation,
+  formatQuote,
   hasReachedStop,
   isTargetInPreviewWindow,
   L_PREVIEW_WINDOW_MS,
@@ -764,5 +765,80 @@ describe('playing the selection', () => {
     expect(key('KeyS', { ctrlKey: true })).toBeNull();
     expect(key('KeyS', { targetKind: 'text_input' })).toBeNull();
     expect(key('KeyP', { isComposing: true })).toBeNull();
+  });
+});
+
+describe('formatQuote', () => {
+  const source = {
+    platform: 'youtube',
+    url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    title: 'Talk',
+    channel: 'Chan',
+  };
+  const cite = 'Talk · Chan · https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1';
+  const quoted = (text) => `“${text}”\n${cite}`;
+  const cue = (start_ms, end_ms, text, words) => ({ start_ms, end_ms, text, words });
+  const word = (start_ms, end_ms, text) => ({ start_ms, end_ms, text });
+
+  test('takes the words that are inside the range by more than half', () => {
+    const cues = [
+      cue(0, 3000, 'one two three', [
+        word(500, 1500, 'one'),
+        word(1500, 2000, ' two'),
+        word(2000, 3000, ' three'),
+      ]),
+      cue(3000, 4000, 'four', [word(3000, 4000, 'four')]),
+    ];
+    expect(formatQuote(source, cues, 1000, 3600)).toBe(quoted('two three four'));
+    expect(formatQuote(source, cues, 1000, 3500)).toBe(quoted('two three'));
+  });
+
+  test('takes cues without words that overlap by more than half of the cue or the range', () => {
+    const cues = [
+      cue(0, 1500, 'before'),
+      cue(1500, 2500, 'first\nline\u202e'),
+      cue(2500, 3500, 'second'),
+      cue(3500, 9000, 'after'),
+    ];
+    expect(formatQuote(source, cues, 1000, 3200)).toBe(quoted('first line second'));
+    expect(formatQuote(source, [cue(0, 10_000, 'long line')], 1000, 2000)).toBe(
+      quoted('long line'),
+    );
+  });
+
+  test('joins Korean with spaces and Japanese without', () => {
+    const range = [1000, 3000];
+    expect(
+      formatQuote(source, [cue(1000, 2000, '안녕하세요'), cue(2000, 3000, '여러분')], ...range),
+    ).toBe(quoted('안녕하세요 여러분'));
+    expect(
+      formatQuote(
+        source,
+        [cue(1000, 2000, 'こんにちは、'), cue(2000, 3000, '皆さん\nです')],
+        ...range,
+      ),
+    ).toBe(quoted('こんにちは、皆さんです'));
+  });
+
+  test('is null without a range or without words in it', () => {
+    const cues = [cue(5000, 6000, 'later')];
+    expect(formatQuote(source, cues, null, null)).toBeNull();
+    expect(formatQuote(source, cues, 1000, 1000)).toBeNull();
+    expect(formatQuote(source, cues, 1000, 2000)).toBeNull();
+    expect(formatQuote(source, [], 1000, 2000)).toBeNull();
+    expect(formatQuote({ ...source, platform: 'threads' }, cues, 5000, 6000)).toBeNull();
+  });
+
+  test('cuts long quotes at a word', () => {
+    const text = 'word '.repeat(2000);
+    const result = formatQuote(source, [cue(1000, 2000, text)], 1000, 2000);
+    const quote = result.slice(1, result.indexOf('”'));
+    expect(quote.length).toBeLessThanOrEqual(5000);
+    expect(quote.endsWith('word…')).toBe(true);
+    const japanese = formatQuote(source, [cue(1000, 2000, 'あ'.repeat(6000))], 1000, 2000);
+    const kept = japanese.slice(1, japanese.indexOf('\u201d'));
+    expect(kept.length).toBeLessThanOrEqual(5000);
+    expect(kept.length).toBeGreaterThan(4990);
+    expect(kept.endsWith('\u2026')).toBe(true);
   });
 });

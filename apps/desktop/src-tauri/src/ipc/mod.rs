@@ -48,6 +48,7 @@ use crate::app::shortcut::rebind_shortcut;
 use crate::app::{AppState, JobParams, SettingsPatch, WorkbenchRoute, link_url, show_workbench};
 use crate::clipboard::copy_files;
 use crate::detect::{self, DetectResult};
+use crate::keep_awake::KeepAwake;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowScope {
@@ -919,6 +920,8 @@ fn start_export_job(app: AppHandle, state: &AppState, job_id: String, params: Jo
     let engine = state.job_engine();
     let cache = state.cache();
     std::thread::spawn(move || {
+        // Dropped with the closure's locals, also if the job panics.
+        let awake = KeepAwake::hold();
         let summary = engine.execute_registered(&job_id, None, |ctx, item| match &params {
             JobParams::Clips(clips) => {
                 let clip = clips.get(&item.index).ok_or_else(|| AppError {
@@ -930,6 +933,7 @@ fn start_export_job(app: AppHandle, state: &AppState, job_id: String, params: Jo
             }
             JobParams::Composite(composite) => run_composite_export(ctx, &cache, composite),
         });
+        drop(awake);
         let folder = match &params {
             JobParams::Clips(clips) => clips.values().next().map(|clip| &clip.output_dir),
             JobParams::Composite(composite) => Some(&composite.output_dir),

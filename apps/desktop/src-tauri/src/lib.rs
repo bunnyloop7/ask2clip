@@ -2,6 +2,7 @@ pub mod app;
 pub mod clipboard;
 pub mod detect;
 pub mod ipc;
+pub mod keep_awake;
 pub mod media_scheme;
 
 use std::path::PathBuf;

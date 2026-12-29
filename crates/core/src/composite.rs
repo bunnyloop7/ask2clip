@@ -14,7 +14,7 @@ use crate::engine::ytdlp::Pick;
 use crate::geometry::{display_ratio, output_size};
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind, composite_output_name};
 use crate::media_pipeline::{
-    SourceDescriptor, ToolRuntime, acquire_source_for_cut, list_video_frames,
+    EncodeClock, SourceDescriptor, ToolRuntime, acquire_source_for_cut, list_video_frames,
     measure_and_build_loudnorm, probe_media_info, probe_video_frames, run_ffmpeg,
     verify_stream_coverage,
 };
@@ -242,11 +242,14 @@ pub fn run_composite_export(
     let any_source_has_audio = stage_a
         .iter()
         .any(|(_, info, _, _, _)| !info.audio.is_empty());
-    let total_clips = stage_a.len().max(1) as f64;
+    // By frames, so that the share, and the time left with it, is right for clips of any length.
+    let all_frames = cum_frames.max(1) as f64;
     for (attempt, &encoder) in encoders.iter().enumerate() {
         let can_retry = attempt + 1 < encoders.len();
         let mut has_failed = false;
         total_cloned_frames = 0;
+        let clock = EncodeClock::start();
+        let mut done_frames = 0u64;
         for (idx, (path, info, in_ms, eff_out_ms, _)) in stage_a.iter().enumerate() {
             ctx.check_cancelled()?;
             let src = ffmpeg::Source::new(path, info).ok_or_else(|| AppError {
@@ -333,13 +336,15 @@ pub fn run_composite_export(
             })?;
             let planned_us = cut_plan.length_us;
             let reporter = ctx.progress_reporter();
+            let timing = clock.clone();
+            let (before, frames) = (done_frames as f64, frame_counts[idx] as f64);
             let res = run_ffmpeg(ctx, &params.tools.ffmpeg, args, move |enc| {
-                let overall = (idx as f64 + enc.share(planned_us)) / total_clips;
+                let overall = ((before + frames * enc.share(planned_us)) / all_frames).min(1.0);
                 reporter.report(
                     JobState::Processing,
-                    Some(overall.min(1.0)),
+                    Some(overall),
                     Some(enc.total_size),
-                    None,
+                    timing.seconds_left(overall),
                 );
             });
             let failure = match res {
@@ -355,11 +360,13 @@ pub fn run_composite_export(
                 }
                 return Err(error);
             }
+            done_frames = done_frames.saturating_add(frame_counts[idx]);
+            let overall = done_frames as f64 / all_frames;
             ctx.report_progress(
                 JobState::Processing,
-                Some((idx + 1) as f64 / total_clips),
+                Some(overall),
                 None,
-                None,
+                clock.seconds_left(overall),
             );
         }
         if !has_failed {

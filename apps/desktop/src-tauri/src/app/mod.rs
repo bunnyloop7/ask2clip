@@ -212,7 +212,7 @@ impl AppState {
     }
 
     pub fn attach_job_events(&self, app: AppHandle) {
-        let last_progress: Arc<Mutex<HashMap<String, Instant>>> =
+        let last_progress: Arc<Mutex<HashMap<String, (Instant, bool)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         self.job_engine.on_event(move |event| match event {
             JobEvent::State(summary) => {
@@ -249,11 +249,16 @@ impl AppState {
             JobEvent::Progress(progress) => {
                 let mut guard = last_progress.lock().unwrap_or_else(|e| e.into_inner());
                 let now = Instant::now();
-                let should_emit = guard
-                    .get(&progress.job_id)
-                    .is_none_or(|prev| now.duration_since(*prev) >= Duration::from_millis(100));
+                let should_emit =
+                    guard
+                        .get(&progress.job_id)
+                        .is_none_or(|&(prev, had_estimate)| {
+                            // The event that ends an estimate must not get lost.
+                            now.duration_since(prev) >= Duration::from_millis(100)
+                                || (had_estimate && progress.eta_s.is_none())
+                        });
                 if should_emit {
-                    guard.insert(progress.job_id.clone(), now);
+                    guard.insert(progress.job_id.clone(), (now, progress.eta_s.is_some()));
                     let _ = app.emit(
                         "job://progress",
                         serde_json::json!({

@@ -2131,6 +2131,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     durationMs={selectedSource.duration_ms}
                     inMs={effectiveInMs}
                     outMs={effectiveOutMs}
+                    source={selectedSource}
                     searchQuery={localTerm}
                     hits={hits}
                     rangeActionLabel={selectedClip ? t.transcriptSelectRange : t.sendToWorkbench}

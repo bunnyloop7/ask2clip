@@ -1890,6 +1890,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               durationMs={source.duration_ms}
               inMs={inMs}
               outMs={outMs}
+              source={source}
+              onQuoteCopied={() => setNotice({ text: t.quoteCopied })}
               searchQuery={transcriptQuery}
               hits={transcriptHits}
               rangeActionLabel={t.transcriptSelectRange}

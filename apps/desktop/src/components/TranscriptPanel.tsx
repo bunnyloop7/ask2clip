@@ -1,10 +1,12 @@
 import {
   type Cue,
   findActiveCueIndex,
+  formatQuote,
   formatTime,
   type Hit,
   MAX_BOARD_CLIP_MS,
   type MessageCatalog,
+  type SourceInfo,
   type SubtitleTrack,
   spansToRange,
   splitHighlightSegments,
@@ -21,6 +23,10 @@ export interface TranscriptPanelProps {
   durationMs: number;
   inMs?: number | null;
   outMs?: number | null;
+  /** What a copied quote names as its source. */
+  source: SourceInfo;
+  /** Without it, the button itself says that the quote was copied. */
+  onQuoteCopied?: () => void;
   searchQuery: string;
   hits?: readonly Hit[];
   rangeActionLabel?: string;
@@ -91,6 +97,8 @@ export function TranscriptPanel({
   durationMs,
   inMs,
   outMs,
+  source,
+  onQuoteCopied,
   searchQuery,
   hits,
   rangeActionLabel,
@@ -178,6 +186,13 @@ export function TranscriptPanel({
   const hasWords = useMemo(() => cues.some((cue) => cue.words), [cues]);
   const spanAt = (cueIdx: number, word: number | null): TimeSpan | undefined =>
     word === null ? cues[cueIdx] : cues[cueIdx]?.words?.[word];
+  const quote = useMemo(() => formatQuote(source, cues, inMs, outMs), [source, cues, inMs, outMs]);
+  const [copiedQuote, setCopiedQuote] = useState<string | null>(null);
+  const copyQuote = async (text: string) => {
+    await navigator.clipboard.writeText(text);
+    if (onQuoteCopied) onQuoteCopied();
+    else setCopiedQuote(text);
+  };
   const hitActionText = rangeActionLabel ?? t.transcriptSelectRange;
 
   return (
@@ -220,6 +235,17 @@ export function TranscriptPanel({
           {onSnapCurrentRange && cues.length > 0 && (
             <button type="button" className="pill-btn" onClick={onSnapCurrentRange}>
               {t.snapToTranscript}
+            </button>
+          )}
+          {cues.length > 0 && (
+            <button
+              type="button"
+              className="pill-btn"
+              disabled={quote === null}
+              title={quote === null ? t.copyQuoteUnavailable : undefined}
+              onClick={() => quote !== null && void copyQuote(quote)}
+            >
+              {quote !== null && quote === copiedQuote ? t.quoteCopied : t.copyQuote}
             </button>
           )}
           {onExportSrt && cues.length > 0 && (

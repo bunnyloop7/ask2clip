@@ -19,7 +19,7 @@ use crate::engine::failure::{Private, Stage, ffmpeg_error, is_address_refused, y
 use crate::engine::ffmpeg::{self, BudgetPass, Color, Encoder};
 use crate::engine::ffprobe::{self, MediaInfo, StreamKind};
 use crate::engine::progress::{
-    DownloadLine, DownloadProgress, EncodeProgress, Encoded, ExpectedSize,
+    DownloadLine, DownloadProgress, EncodeProgress, Encoded, ExpectedSize, RemainingTime,
 };
 use crate::engine::ytdlp::{Fetch, Pick, YtDlp};
 use crate::jobs::engine::DEFAULT_STALL_TIMEOUT;
@@ -881,9 +881,11 @@ fn encode_with_first_working(
     args_for: impl Fn(Encoder) -> Args,
 ) -> Result<(), AppError> {
     let mut result = Ok(());
+    let clock = EncodeClock::start();
     for &encoder in encoders {
         let args = args_for(encoder);
-        result = encode_and_check(ctx, ffmpeg_path, args, planned_us, (0.0, 1.0), staged);
+        let whole = (0.0, 1.0);
+        result = encode_and_check(ctx, ffmpeg_path, args, planned_us, whole, &clock, staged);
         match &result {
             Err(error) if error.code != ErrorCode::JobCancelled => {
                 tracing::warn!(
@@ -905,10 +907,11 @@ fn encode_and_check(
     args: Args,
     planned_us: u64,
     share: (f64, f64),
+    clock: &EncodeClock,
     staged: &Path,
 ) -> Result<(), AppError> {
     let private = Private::default();
-    let encoded = run_encoder(ctx, ffmpeg_path, args, planned_us, share)?;
+    let encoded = run_encoder(ctx, ffmpeg_path, args, planned_us, share, clock)?;
     if !encoded.status.success() {
         return Err(ffmpeg_error(&encoded.log, Stage::Write, &private));
     }
@@ -919,20 +922,44 @@ fn encode_and_check(
     Ok(())
 }
 
+/// Measures one encoding stage for its remaining time. Start it once the slot is there.
+#[derive(Clone)]
+pub(crate) struct EncodeClock {
+    started: Instant,
+    remaining: Arc<Mutex<RemainingTime>>,
+}
+
+impl EncodeClock {
+    pub(crate) fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            remaining: Arc::default(),
+        }
+    }
+
+    pub(crate) fn seconds_left(&self, share: f64) -> Option<u64> {
+        let mut remaining = self.remaining.lock().unwrap_or_else(|e| e.into_inner());
+        remaining.update(share, self.started.elapsed())
+    }
+}
+
 pub(crate) fn run_encoder(
     ctx: &mut ItemContext<'_>,
     ffmpeg_path: &Path,
     args: Args,
     planned_us: u64,
     (from, to): (f64, f64),
+    clock: &EncodeClock,
 ) -> Result<Finished, AppError> {
     let reporter = ctx.progress_reporter();
+    let clock = clock.clone();
     run_ffmpeg(ctx, ffmpeg_path, args, move |state| {
+        let share = from + (to - from) * state.share(planned_us);
         reporter.report(
             JobState::Processing,
-            Some(from + (to - from) * state.share(planned_us)),
+            Some(share),
             Some(state.total_size),
-            None,
+            clock.seconds_left(share),
         );
     })
 }
@@ -950,7 +977,9 @@ fn encode_within(
     let private = Private::default();
     let mut budget = target_size::budget(target, source, cut);
     let measure = ffmpeg::precise_cut_within(source, cut, &budget, BudgetPass::Measure);
-    let measured = run_encoder(ctx, ffmpeg_path, measure, cut.length_us, (0.0, 0.4))?;
+    let clock = EncodeClock::start();
+    let first = (0.0, 0.4);
+    let measured = run_encoder(ctx, ffmpeg_path, measure, cut.length_us, first, &clock)?;
     if !measured.status.success() {
         return Err(ffmpeg_error(&measured.log, Stage::Write, &private));
     }
@@ -960,7 +989,8 @@ fn encode_within(
             output: staged,
         };
         let write = ffmpeg::precise_cut_within(source, cut, &budget, pass);
-        encode_and_check(ctx, ffmpeg_path, write, cut.length_us, (0.4, 1.0), staged)?;
+        let rest = (0.4, 1.0);
+        encode_and_check(ctx, ffmpeg_path, write, cut.length_us, rest, &clock, staged)?;
         let bytes = fs::metadata(staged).map_or(u64::MAX, |file| file.len());
         if bytes <= target.bytes() {
             return Ok(());

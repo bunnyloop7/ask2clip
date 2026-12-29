@@ -147,6 +147,61 @@ export function formatCitation(
 
 export type TimeSpan = Pick<Cue, 'start_ms' | 'end_ms'>;
 
+const MAX_QUOTE_CHARS = 5_000;
+/** Scripts that are written without spaces between words. Korean is not one of them. */
+const UNSPACED_END = /[\p{sc=Han}\p{sc=Hira}\p{sc=Kana}\u3000-\u303f\u30fc\uff00-\uff65]$/u;
+const UNSPACED_START = /^[\p{sc=Han}\p{sc=Hira}\p{sc=Kana}\u3000-\u303f\u30fc\uff00-\uff65]/u;
+
+function joinLines(lines: readonly string[]): string {
+  let text = '';
+  for (const line of lines.map((part) => part.trim()).filter(Boolean)) {
+    const glued = text === '' || (UNSPACED_END.test(text) && UNSPACED_START.test(line));
+    text += glued ? line : ` ${line}`;
+  }
+  return text;
+}
+
+function truncateAtWord(text: string): string {
+  if (text.length <= MAX_QUOTE_CHARS) return text;
+  let kept = '';
+  for (const { segment } of new Intl.Segmenter(undefined, { granularity: 'word' }).segment(text)) {
+    if (kept.length + segment.length >= MAX_QUOTE_CHARS) break;
+    kept += segment;
+  }
+  // A single word can be longer than all of the limit.
+  return `${kept.trimEnd() || text.slice(0, MAX_QUOTE_CHARS - 1)}\u2026`;
+}
+
+function overlapMs(span: TimeSpan, inMs: number, outMs: number): number {
+  return Math.max(0, Math.min(span.end_ms, outMs) - Math.max(span.start_ms, inMs));
+}
+
+function cueTextInRange(cue: Cue, inMs: number, outMs: number): string {
+  if (cue.words) {
+    return cue.words
+      .filter((word) => overlapMs(word, inMs, outMs) * 2 > word.end_ms - word.start_ms)
+      .map((word) => word.text)
+      .join('');
+  }
+  const shared = overlapMs(cue, inMs, outMs) * 2;
+  return shared > cue.end_ms - cue.start_ms || shared > outMs - inMs ? cue.text : '';
+}
+
+/** What is said in the range, followed by its source. `null` if there is nothing to quote. */
+export function formatQuote(
+  source: Pick<SourceInfo, 'platform' | 'url' | 'title' | 'channel'>,
+  cues: readonly Cue[],
+  inMs: number | null | undefined,
+  outMs: number | null | undefined,
+): string | null {
+  if (inMs == null || outMs == null || !(outMs > inMs)) return null;
+  const lines = cues.flatMap((cue) => cueTextInRange(cue, inMs, outMs).split(/[\r\n]+/));
+  const text = sanitizeInlineText(joinLines(lines));
+  const citation = formatCitation(source, inMs);
+  if (!text || !citation) return null;
+  return `\u201c${truncateAtWord(text)}\u201d\n${citation}`;
+}
+
 export function clampClipRange(
   rawInMs: number,
   rawOutMs: number,

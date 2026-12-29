@@ -200,6 +200,7 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
 
 - **시작 시 정리기**: `jobs/` 아래 폴더의 `.owner.lock`을 잡을 수 있으면 주인이 사라진 폴더로 보고 지운다. PID는 재사용될 수 있으므로 판정에 쓰지 않는다. 잠금 파일이 없는 폴더와 심볼릭 링크·정션은 앱이 만든 것이 아닐 수 있어 지우지 않고 기록만 한다. 저널에 남은 대상 폴더 partial 파일은 정확한 경로로만 지운다.
 - **동시성**: 다운로드 최대 2개, 내보내기 인코딩 1개(CPU 부하), 미리보기 프록시 1개를 별도 슬롯으로 둔다. 긴 합본 중에도 미리보기가 막히지 않게 하기 위해서다. 나머지는 대기열.
+- **절전 방지**: 내보내기 Job 스레드가 도는 동안만 그 스레드가 시스템 유휴 절전을 막고(Windows `SetThreadExecutionState`, macOS `beginActivityWithOptions`), 스레드가 끝나면(실패·취소·panic 포함) 풀린다.
 
 ### 2.4 자식 프로세스 트리 소유
 
@@ -477,7 +478,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | 이벤트 | 내용 |
 | --- | --- |
 | `job://state` | `JobSummary` (항목별 상태·`qc`는 `items[]`에 있다. 단일 Job은 항목이 1개) |
-| `job://progress` | `{ job_id, item_index, stage, pct?, bytes?, eta_s? }` (초당 최대 10회) |
+| `job://progress` | `{ job_id, item_index, stage, pct?, bytes?, eta_s? }` (초당 최대 10회. `eta_s`가 사라지는 이벤트는 버리지 않는다). 인코딩의 `eta_s`는 단계의 진행 비율과 걸린 시간으로 계산해 평활하며(3초·2% 전에는 없음), 화면은 `stage`가 Job 상태와 같을 때만 쓴다 |
 | `job://copied` | `{ job_id }`. `copy_when_done`이 켜져 있어 끝난 `quick_export` 파일을 클립보드에 복사했을 때 |
 | `edl://changed` | `{ rev }` |
 | `preview://ready` | `{ source_key, media_token, path: native \| proxy \| stream, window?, media_origin_ms }`. `media_origin_ms`는 미디어 0초에 해당하는 원본 시각이며, UI는 이 값으로만 원본 시각을 계산한다 |

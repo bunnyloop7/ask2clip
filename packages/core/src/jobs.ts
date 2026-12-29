@@ -1,4 +1,5 @@
 import type { JobKind, JobState, JobSummary } from './generated/contracts';
+import type { MessageCatalog } from './i18n';
 
 const TERMINAL_STATES: ReadonlySet<JobState> = new Set<JobState>([
   'COMPLETED',
@@ -59,4 +60,12 @@ export function splitJobs(
     (!isJobFinished(job.state) || finished <= limit ? recent : older).push(job);
   }
   return { recent, older };
+}
+
+/** Coarse on purpose: the estimate behind it is no better. */
+export function formatRemaining(seconds: number, t: MessageCatalog): string {
+  if (seconds < 5) return t.remainingFewSeconds;
+  const rounded = Math.round(seconds / 5) * 5;
+  if (rounded < 60) return t.remainingSeconds.replace('{n}', String(rounded));
+  return t.remainingMinutes.replace('{n}', String(Math.max(1, Math.round(seconds / 60))));
 }

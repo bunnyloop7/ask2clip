@@ -14,8 +14,9 @@ use crate::engine::{Args, failure};
 use crate::geometry::{Ratio, contain};
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind};
 use crate::media_pipeline::{
-    QuickExportParams, SourceDescriptor, acquire_source_for_cut, measure_and_build_loudnorm,
-    probe_media_info, replace_extension, run_encoder, run_ffmpeg, verify_stream_coverage,
+    EncodeClock, QuickExportParams, SourceDescriptor, acquire_source_for_cut,
+    measure_and_build_loudnorm, probe_media_info, replace_extension, run_encoder, run_ffmpeg,
+    verify_stream_coverage,
 };
 use crate::qc::{ExtendedQcInput, run_extended_qc};
 use crate::storage::cache::CacheStore;
@@ -222,7 +223,8 @@ fn encode(
     check: Args,
     length_us: u64,
 ) -> Result<(), AppError> {
-    let encoded = run_encoder(ctx, program, args, length_us, (0.0, 1.0))?;
+    let clock = EncodeClock::start();
+    let encoded = run_encoder(ctx, program, args, length_us, (0.0, 1.0), &clock)?;
     if !encoded.status.success() {
         return Err(write_error(&encoded.log));
     }
