@@ -272,7 +272,7 @@ pub fn youtube_picture_url(address: &NormalizedUrl) -> Option<String> {
         .then(|| format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
 }
 
-fn is_youtube_id(text: &str) -> bool {
+pub(crate) fn is_youtube_id(text: &str) -> bool {
     text.len() == 11 && text.bytes().all(|b| is_word(b) || b == b'-')
 }
 

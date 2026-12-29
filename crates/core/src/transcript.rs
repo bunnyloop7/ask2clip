@@ -6,7 +6,7 @@ use crate::dto::{
     AppError, Candidate, CandidateDetail, Chapter, Cue, CueWord, ErrorCode, EvidenceKind, Hit,
     SubtitleKind, SubtitleTrack,
 };
-use crate::source::deduplicate_rolling_cues;
+use crate::source::{deduplicate_rolling_cues, is_youtube_id};
 
 const MAX_SEARCH_CANDIDATES: usize = 10;
 const SEARCH_WINDOW_MS: u64 = 45_000;
@@ -402,9 +402,11 @@ pub fn search_thumbnail_urls(raw_bytes: &[u8]) -> HashMap<String, String> {
                 .filter(|t| width(t) >= 320)
                 .min_by_key(|t| width(t))
                 .or_else(|| listed.iter().max_by_key(|t| width(t)));
-            let url = https(entry.get("thumbnail"))
-                .or_else(|| https(fitting.and_then(|t| t.get("url"))))
-                .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"));
+            let url = https(fitting.and_then(|t| t.get("url")))
+                .or_else(|| https(entry.get("thumbnail")))
+                .or_else(|| {
+                    is_youtube_id(id).then(|| format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
+                })?;
             Some((format!("youtube:{id}"), url))
         })
         .collect()
@@ -609,12 +611,15 @@ mod tests {
     #[test]
     fn search_results_carry_views_and_a_picture_address() {
         let json = br#"{ "entries": [
-            {"id": "abcdefghijk", "view_count": 1234567, "thumbnails": [
+            {"id": "abcdefghijk", "view_count": 1234567,
+             "thumbnail": "https://i.ytimg.com/large.jpg", "thumbnails": [
                 {"url": "https://i.ytimg.com/small.jpg", "width": 120},
                 {"url": "https://i.ytimg.com/fit.jpg", "width": 360},
                 {"url": "https://i.ytimg.com/large.jpg", "width": 1280}
             ]},
-            {"id": "dQw4w9WgXcQ", "thumbnails": [{"url": "http://i.ytimg.com/plain.jpg"}]}
+            {"id": "dQw4w9WgXcQ", "thumbnails": [{"url": "http://i.ytimg.com/plain.jpg"}]},
+            {"id": "lllllllllll", "thumbnail": "https://i.ytimg.com/only.jpg"},
+            {"id": "../not-an-id"}
         ] }"#;
         let candidates = parse_search_candidates(json).unwrap();
         assert_eq!(candidates[0].view_count, Some(1_234_567));
@@ -626,6 +631,8 @@ mod tests {
             urls["youtube:dQw4w9WgXcQ"],
             "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg"
         );
+        assert_eq!(urls["youtube:lllllllllll"], "https://i.ytimg.com/only.jpg");
+        assert!(!urls.contains_key("youtube:../not-an-id"));
     }
 
     #[test]

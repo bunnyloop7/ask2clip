@@ -15,6 +15,7 @@ import type {
 } from './generated/contracts';
 import { outputSize } from './geometry';
 import type { MessageCatalog } from './i18n';
+import { parseTime } from './time';
 
 export const MIN_CLIP_MS = 500;
 export const MAX_BOARD_CLIP_MS = 30 * 60 * 1000;
@@ -556,6 +557,50 @@ export function nudgeRangeEdge(
   const maxOut = Math.min(total, inMs + maxLen);
   const nextOut = Math.max(minOut, Math.min(maxOut, Math.round(outMs + deltaMs)));
   return { inMs, outMs: nextOut };
+}
+
+function plainTimeText(text: string): string {
+  return text
+    .replace(/[\uff01-\uff5e]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/\u2212/g, '-')
+    .trim();
+}
+
+/** `+`, `-` and `=` change the time that was there instead of naming a new one. */
+export function isTimeEdit(text: string): boolean {
+  return /^[+=-]/.test(plainTimeText(text));
+}
+
+/**
+ * The range after `+5`, `-0.5` or `=30` (the length) typed into the field of `edge`, within the
+ * limits of the handles. `null` for any other text.
+ */
+export function resolveTimeInput(
+  text: string,
+  {
+    edge,
+    inMs,
+    outMs,
+    durationMs,
+    maxClipMs,
+  }: {
+    edge: 'in' | 'out';
+    inMs: number | null;
+    outMs: number | null;
+    durationMs: number;
+    maxClipMs?: number | null;
+  },
+): { inMs: number; outMs: number } | null {
+  const [, sign, amount] = /^([+=-])\s*(.+)$/.exec(plainTimeText(text)) ?? [];
+  if (!sign || !amount || inMs === null || outMs === null) return null;
+  const millis = /^(\d+)\s*ms$/i.exec(amount)?.[1];
+  const seconds = /^(\d+(?:\.\d{1,3})?)\s*s$/i.exec(amount)?.[1];
+  const ms = millis ? Number(millis) : parseTime(seconds ?? amount);
+  if (ms === null || !Number.isSafeInteger(ms)) return null;
+  const current = edge === 'in' ? inMs : outMs;
+  const length = edge === 'in' ? outMs - ms : inMs + ms;
+  const target = sign === '=' ? length : current + (sign === '+' ? ms : -ms);
+  return nudgeRangeEdge(inMs, outMs, edge, target - current, durationMs, maxClipMs);
 }
 
 export interface StoryboardTileMatch {

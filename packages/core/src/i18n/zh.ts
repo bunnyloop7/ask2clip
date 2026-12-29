@@ -28,6 +28,7 @@ export const zh: MessageCatalog = {
   chapters: '章节',
   startTime: '开始',
   endTime: '结束',
+  timeInputHint: '+5 或 -0.5 移动此时间，=30 设定时长。按 Enter 应用。',
   cutMode: '剪切方式',
   cutFast: '快速剪切（关键帧）',
   cutPrecise: '精确剪切（重编码 MP4）',

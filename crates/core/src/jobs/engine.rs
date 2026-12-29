@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -426,6 +426,8 @@ impl JobEngine {
         let mut abort_batch_error: Option<AppError> = None;
         let mut last_error: Option<AppError> = None;
         let mut was_cancelled = false;
+        // Shared with work that runs ahead of an item, which only records its processes here.
+        let journal = Mutex::new(journal);
 
         for (slot_idx, snap_item) in snapshot.items.iter().enumerate() {
             if cancel.is_cancelled() {
@@ -450,8 +452,10 @@ impl JobEngine {
                 engine: self,
                 job_id,
                 item_index: snap_item.index,
+                next_index: snapshot.items.get(slot_idx + 1).map(|item| item.index),
                 workspace: &workspace,
-                journal: &mut journal,
+                own_dir: None,
+                journal: &journal,
                 cancel: &cancel,
                 commit_gate: &item_gate,
             };
@@ -499,6 +503,7 @@ impl JobEngine {
             }
         }
 
+        let mut journal = journal.into_inner().unwrap_or_else(|e| e.into_inner());
         let items_snapshot = self
             .summary(job_id)
             .map(|summary| summary.items)
@@ -800,6 +805,7 @@ pub struct ProgressReporter {
     engine: JobEngine,
     job_id: String,
     item_index: u32,
+    is_silent: bool,
 }
 
 impl ProgressReporter {
@@ -810,6 +816,9 @@ impl ProgressReporter {
         bytes: Option<u64>,
         eta_s: Option<u64>,
     ) {
+        if self.is_silent {
+            return;
+        }
         self.engine.emit_progress(JobProgress {
             job_id: self.job_id.clone(),
             item_index: self.item_index,
@@ -825,8 +834,11 @@ pub struct ItemContext<'a> {
     engine: &'a JobEngine,
     job_id: &'a str,
     item_index: u32,
+    next_index: Option<u32>,
     workspace: &'a JobWorkspace,
-    journal: &'a mut JobJournal,
+    /// Set for work that runs ahead of an item.
+    own_dir: Option<PathBuf>,
+    journal: &'a Mutex<JobJournal>,
     cancel: &'a CancelToken,
     commit_gate: &'a CommitGate,
 }
@@ -840,8 +852,33 @@ impl<'a> ItemContext<'a> {
         self.item_index
     }
 
+    /// The index of the item that runs after this one.
+    pub fn next_item_index(&self) -> Option<u32> {
+        self.next_index
+    }
+
     pub fn workspace_dir(&self) -> &Path {
-        self.workspace.dir()
+        self.own_dir.as_deref().unwrap_or(self.workspace.dir())
+    }
+
+    /// A context for work next to this item on another thread: the same job, journal and cancel
+    /// token, a folder of its own, and no say in the state or progress of the job.
+    pub fn ahead(&self, dir: PathBuf) -> ItemContext<'a> {
+        ItemContext {
+            engine: self.engine,
+            job_id: self.job_id,
+            item_index: self.item_index,
+            next_index: None,
+            workspace: self.workspace,
+            own_dir: Some(dir),
+            journal: self.journal,
+            cancel: self.cancel,
+            commit_gate: self.commit_gate,
+        }
+    }
+
+    fn journal(&self) -> MutexGuard<'a, JobJournal> {
+        self.journal.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn temp_dir(&self) -> &Path {
@@ -866,9 +903,13 @@ impl<'a> ItemContext<'a> {
 
     pub fn set_stage(&mut self, stage: JobState) -> Result<(), AppError> {
         self.check_cancelled()?;
+        if self.own_dir.is_some() {
+            return Ok(());
+        }
         self.engine.set_job_state(self.job_id, stage, None)?;
-        self.journal.state = stage;
-        self.engine.journals.write(self.journal)?;
+        let mut journal = self.journal();
+        journal.state = stage;
+        self.engine.journals.write(&journal)?;
         Ok(())
     }
 
@@ -881,6 +922,7 @@ impl<'a> ItemContext<'a> {
             engine: self.engine.clone(),
             job_id: self.job_id.to_owned(),
             item_index: self.item_index,
+            is_silent: self.own_dir.is_some(),
         }
     }
 
@@ -891,14 +933,7 @@ impl<'a> ItemContext<'a> {
         bytes: Option<u64>,
         eta_s: Option<u64>,
     ) {
-        self.engine.emit_progress(JobProgress {
-            job_id: self.job_id.to_owned(),
-            item_index: self.item_index,
-            stage,
-            pct,
-            bytes,
-            eta_s,
-        });
+        self.progress_reporter().report(stage, pct, bytes, eta_s);
     }
 
     pub fn run_process(
@@ -910,27 +945,30 @@ impl<'a> ItemContext<'a> {
         on_line: impl FnMut(&str) + Send + 'static,
     ) -> Result<Finished, AppError> {
         self.check_cancelled()?;
-        let running = Running::start(program, args, self.workspace.dir())?;
+        let running = Running::start(program, args, self.workspace_dir())?;
         let record = running.record();
         if let Some(rec) = &record {
-            self.journal.processes.push(rec.clone());
-            self.engine.journals.write(self.journal)?;
+            let mut journal = self.journal();
+            journal.processes.push(rec.clone());
+            self.engine.journals.write(&journal)?;
         }
         let result = running.wait_with_monitor(self.cancel, timeout, stall, on_line);
         if let Some(rec) = &record {
-            self.journal.processes.retain(|existing| existing != rec);
-            let _ = self.engine.journals.write(self.journal);
+            let mut journal = self.journal();
+            journal.processes.retain(|existing| existing != rec);
+            let _ = self.engine.journals.write(&journal);
         }
         result.map_err(map_job_error)
     }
 
     pub fn register_partial_target(&mut self, partial: &Path) -> Result<(), AppError> {
-        self.journal.targets.push(JournalTarget {
+        let mut journal = self.journal();
+        journal.targets.push(JournalTarget {
             item: self.item_index,
             partial_path: partial.to_string_lossy().into_owned(),
             final_path: None,
         });
-        self.engine.journals.write(self.journal)
+        self.engine.journals.write(&journal)
     }
 
     pub fn commit_output(
@@ -954,34 +992,36 @@ impl<'a> ItemContext<'a> {
                 gate: self.commit_gate,
             },
             |partial| {
-                self.journal.targets.push(JournalTarget {
+                let mut journal = self.journal();
+                journal.targets.push(JournalTarget {
                     item: item_index,
                     partial_path: partial.to_string_lossy().into_owned(),
                     final_path: None,
                 });
-                self.engine.journals.write(self.journal)
+                self.engine.journals.write(&journal)
             },
         );
         match result {
             Ok(committed) => {
-                if let Some(target) = self
-                    .journal
+                let mut journal = self.journal();
+                if let Some(target) = journal
                     .targets
                     .iter_mut()
                     .rev()
                     .find(|t| t.item == item_index && t.final_path.is_none())
                 {
                     target.final_path = Some(committed.final_path.to_string_lossy().into_owned());
-                    let _ = self.engine.journals.write(self.journal);
+                    let _ = self.engine.journals.write(&journal);
                 }
                 Ok(committed)
             }
             Err(failure) => {
                 if failure.remaining_partial.is_none() {
-                    self.journal
+                    let mut journal = self.journal();
+                    journal
                         .targets
                         .retain(|t| !(t.item == item_index && t.final_path.is_none()));
-                    let _ = self.engine.journals.write(self.journal);
+                    let _ = self.engine.journals.write(&journal);
                 }
                 Err(failure.error)
             }

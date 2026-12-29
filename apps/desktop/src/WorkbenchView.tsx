@@ -53,6 +53,7 @@ import {
   recordAcceleratorFromKey,
   reorderBeforeClipId,
   resolveShortcut,
+  resolveTimeInput,
   type Settings,
   SHORT_EDGE_PRESETS,
   type ShortcutTargetKind,
@@ -82,6 +83,7 @@ import type { JobProgressView } from './components/JobStatusCard';
 import { PastedRangesBar, pasteIntoTimeField, usePastedRanges } from './components/PastedRanges';
 import { ScenePicture } from './components/ScenePicture';
 import { ShortcutsModal } from './components/ShortcutsModal';
+import { TimeInput } from './components/TimeInput';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import {
   mediaUrlForToken,
@@ -1493,11 +1495,30 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       setClipEndText(formatTime(effectiveOutMs));
       return;
     }
-    setClipDraftRange({ inMs: parsedIn, outMs: parsedOut });
+    setTypedClipRange(parsedIn, parsedOut);
+  };
+
+  const setTypedClipRange = (inMs: number, outMs: number) => {
+    setClipDraftRange({ inMs, outMs });
     if (selectedClip) {
-      commitClipRange(selectedClip.clip_id, parsedIn, parsedOut);
+      commitClipRange(selectedClip.clip_id, inMs, outMs);
     }
-    seekTo(activeHandle === 'in' ? parsedIn : parsedOut);
+    seekTo(activeHandle === 'in' ? inMs : outMs);
+  };
+
+  const applyClipTimeEdit = (edge: 'in' | 'out', text: string) => {
+    if (!selectedSource) return;
+    const next = resolveTimeInput(text, {
+      edge,
+      inMs: parseTime(clipStartText) ?? effectiveInMs,
+      outMs: parseTime(clipEndText) ?? effectiveOutMs,
+      durationMs: selectedSource.duration_ms,
+      maxClipMs: MAX_BOARD_CLIP_MS,
+    });
+    // An unchanged range would only add an empty undo step.
+    if (!next || (next.inMs === effectiveInMs && next.outMs === effectiveOutMs)) return;
+    cancelPendingNudge();
+    setTypedClipRange(next.inMs, next.outMs);
   };
 
   const thumbTokenForSourceKey = (sourceKey: string): string | null =>
@@ -2459,10 +2480,12 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   <div className="row row-tight">
                     <label className="row row-tight">
                       <span className="field-label">{t.startTime}</span>
-                      <input
+                      <TimeInput
                         {...startField}
+                        title={t.timeInputHint}
                         value={clipStartText}
-                        onChange={(e) => setClipStartText(e.target.value)}
+                        onText={setClipStartText}
+                        onEdit={(text) => applyClipTimeEdit('in', text)}
                         onPaste={pasteTimes}
                         onBlur={applyTypedClipRange}
                         onKeyDown={(e) => {
@@ -2478,10 +2501,12 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     <span className="muted">–</span>
                     <label className="row row-tight">
                       <span className="field-label">{t.endTime}</span>
-                      <input
+                      <TimeInput
                         {...endField}
+                        title={t.timeInputHint}
                         value={clipEndText}
-                        onChange={(e) => setClipEndText(e.target.value)}
+                        onText={setClipEndText}
+                        onEdit={(text) => applyClipTimeEdit('out', text)}
                         onPaste={pasteTimes}
                         onBlur={applyTypedClipRange}
                         onKeyDown={(e) => {
@@ -2656,6 +2681,25 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                                 start: formatTime(prop.in_ms),
                                 end: formatTime(prop.out_ms),
                               };
+                              const editTime = (edge: 'in' | 'out', text: string) => {
+                                const next = resolveTimeInput(text, {
+                                  edge,
+                                  inMs: parseTime(edit.start) ?? prop.in_ms,
+                                  outMs: parseTime(edit.end) ?? prop.out_ms,
+                                  durationMs:
+                                    probedMap[prop.source_key]?.duration_ms ??
+                                    Number.MAX_SAFE_INTEGER,
+                                  maxClipMs: MAX_BOARD_CLIP_MS,
+                                });
+                                if (!next) return;
+                                setProposalEdits((prev) => ({
+                                  ...prev,
+                                  [prop.proposal_id]: {
+                                    start: formatTime(next.inMs),
+                                    end: formatTime(next.outMs),
+                                  },
+                                }));
+                              };
                               return (
                                 <div key={prop.proposal_id} className="job-card">
                                   <div className="header-row wrap">
@@ -2686,27 +2730,31 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                                     ))}
                                   </div>
                                   <div className="row wrap">
-                                    <input
+                                    <TimeInput
                                       className="mono time-input"
+                                      title={t.timeInputHint}
                                       value={edit.start}
                                       aria-label={t.startTime}
-                                      onChange={(e) =>
+                                      onText={(text) =>
                                         setProposalEdits((prev) => ({
                                           ...prev,
-                                          [prop.proposal_id]: { ...edit, start: e.target.value },
+                                          [prop.proposal_id]: { ...edit, start: text },
                                         }))
                                       }
+                                      onEdit={(text) => editTime('in', text)}
                                     />
-                                    <input
+                                    <TimeInput
                                       className="mono time-input"
+                                      title={t.timeInputHint}
                                       value={edit.end}
                                       aria-label={t.endTime}
-                                      onChange={(e) =>
+                                      onText={(text) =>
                                         setProposalEdits((prev) => ({
                                           ...prev,
-                                          [prop.proposal_id]: { ...edit, end: e.target.value },
+                                          [prop.proposal_id]: { ...edit, end: text },
                                         }))
                                       }
+                                      onEdit={(text) => editTime('out', text)}
                                     />
                                     <button
                                       type="button"

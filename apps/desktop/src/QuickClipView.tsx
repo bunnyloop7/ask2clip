@@ -42,6 +42,7 @@ import {
   rememberRange,
   rememberVideo,
   resolveShortcut,
+  resolveTimeInput,
   SHORT_EDGE_PRESETS,
   type ShortcutTargetKind,
   type SourceInfo,
@@ -71,6 +72,7 @@ import { PastedRangesBar, pasteIntoTimeField, usePastedRanges } from './componen
 import { type RecentVideo, RecentVideoList } from './components/RecentVideoList';
 import { ScenePicture } from './components/ScenePicture';
 import { ShortcutsModal } from './components/ShortcutsModal';
+import { TimeInput } from './components/TimeInput';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import {
   mediaUrlForToken,
@@ -975,6 +977,16 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     [inMs, outMs, seekTo, source],
   );
 
+  const applyTimeEdit = (edge: 'in' | 'out', text: string) => {
+    if (!source) return;
+    const durationMs = source.duration_ms;
+    const next = resolveTimeInput(text, { edge, inMs, outMs, durationMs });
+    if (!next) return;
+    setStartText(formatTime(next.inMs));
+    setEndText(formatTime(next.outMs));
+    seekTo(edge === 'in' ? next.inMs : next.outMs);
+  };
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (showShortcuts) return;
@@ -1753,7 +1765,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               <div className="row wrap">
                 <label className="row row-tight">
                   <span className="field-label">{t.startTime}</span>
-                  <input
+                  <TimeInput
                     {...timeFieldProps(
                       'in',
                       inMs,
@@ -1762,15 +1774,17 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                       setActiveHandle,
                       nudge,
                     )}
+                    title={t.timeInputHint}
                     value={startText}
-                    onChange={(e) => setStartText(e.target.value)}
+                    onText={setStartText}
+                    onEdit={(text) => applyTimeEdit('in', text)}
                     onPaste={pasteTimes}
                   />
                 </label>
                 <span className="muted">–</span>
                 <label className="row row-tight">
                   <span className="field-label">{t.endTime}</span>
-                  <input
+                  <TimeInput
                     {...timeFieldProps(
                       'out',
                       outMs,
@@ -1779,8 +1793,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                       setActiveHandle,
                       nudge,
                     )}
+                    title={t.timeInputHint}
                     value={endText}
-                    onChange={(e) => setEndText(e.target.value)}
+                    onText={setEndText}
+                    onEdit={(text) => applyTimeEdit('out', text)}
                     onPaste={pasteTimes}
                   />
                 </label>

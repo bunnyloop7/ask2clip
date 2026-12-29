@@ -13,6 +13,7 @@ pub mod edl;
 pub mod engine;
 pub mod geometry;
 pub mod jobs;
+pub mod look_ahead;
 pub mod loudness;
 pub mod media_pipeline;
 pub mod net;

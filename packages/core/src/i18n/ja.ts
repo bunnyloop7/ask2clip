@@ -28,6 +28,7 @@ export const ja: MessageCatalog = {
   chapters: 'チャプター',
   startTime: '開始',
   endTime: '終了',
+  timeInputHint: '+5 や -0.5 でこの時刻をずらし、=30 で長さを指定します。Enter で適用します。',
   cutMode: 'カット方式',
   cutFast: '高速カット（キーフレーム）',
   cutPrecise: '精密カット（MP4 再エンコード）',

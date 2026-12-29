@@ -28,6 +28,7 @@ export const ko: MessageCatalog = {
   chapters: '챕터',
   startTime: '시작',
   endTime: '끝',
+  timeInputHint: '+5, -0.5는 이 시각을 옮기고 =30은 길이를 정합니다. Enter로 적용합니다.',
   cutMode: '컷 방식',
   cutFast: '빠른 컷 (키프레임)',
   cutPrecise: '프레임 정밀 컷 (MP4 재인코딩)',

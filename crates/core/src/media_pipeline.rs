@@ -24,6 +24,7 @@ use crate::engine::progress::{
 use crate::engine::ytdlp::{Fetch, Pick, YtDlp};
 use crate::jobs::engine::DEFAULT_STALL_TIMEOUT;
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind};
+use crate::look_ahead::LookAhead;
 use crate::loudness;
 use crate::preview::{
     CodecSupport, MediaFile, PreviewPath, decide_preview_path, preview_mime_for_ext,
@@ -449,6 +450,10 @@ pub fn run_quick_export(
     cache: &CacheStore,
     params: &QuickExportParams,
 ) -> Result<ItemOutcome, AppError> {
+    run_queued_export(ctx, cache, params, None, &mut LookAhead::default())
+}
+
+pub(crate) fn check_params(params: &QuickExportParams) -> Result<(), AppError> {
     if params.source.login_required && params.cookie_file.is_none() {
         return Err(AppError {
             code: ErrorCode::SourceLoginRequired,
@@ -483,11 +488,8 @@ pub fn run_quick_export(
         });
     }
 
-    if is_picture {
-        return still::run(ctx, cache, params);
-    }
     if params.format != ExportFormat::Video {
-        return sound_and_gif::run(ctx, cache, params, params.format);
+        return Ok(());
     }
 
     let precise_range = params.range.filter(|_| params.cut == Cut::Precise);
@@ -511,33 +513,70 @@ pub fn run_quick_export(
             detail_redacted: "no working H.264 encoder available".into(),
         });
     }
+    Ok(())
+}
 
-    let pick = if precise_range.is_some() {
+/// The formats that the download of a video export asks for.
+pub(crate) fn export_pick(params: &QuickExportParams) -> Pick {
+    if params.range.is_some() && params.cut == Cut::Precise {
         Pick::Encode(params.quality)
     } else {
         Pick::Copy(params.quality)
-    };
+    }
+}
+
+/// `run_quick_export` for a job with several clips: the source of `next` is fetched while this clip
+/// is processed.
+pub fn run_queued_export(
+    ctx: &mut ItemContext<'_>,
+    cache: &CacheStore,
+    params: &QuickExportParams,
+    next: Option<&QuickExportParams>,
+    look_ahead: &mut LookAhead,
+) -> Result<ItemOutcome, AppError> {
+    check_params(params)?;
+    match params.format {
+        ExportFormat::Video => {}
+        ExportFormat::Png => return still::run(ctx, cache, params),
+        format => return sound_and_gif::run(ctx, cache, params, format),
+    }
 
     ctx.set_stage(JobState::Fetching)?;
-    let _net_permit = ctx.acquire_slot(SlotKind::Download)?;
+    let (downloaded_path, _lease_guard) = match look_ahead.take(params) {
+        Some(fetched) => fetched,
+        None => {
+            let _net_permit = ctx.acquire_slot(SlotKind::Download)?;
+            acquire_source_for_cut(
+                ctx,
+                cache,
+                &params.source,
+                params.range,
+                params.cut,
+                export_pick(params),
+                params.cookie_file.as_deref(),
+                &params.tools,
+                &params.paths,
+            )
+            .inspect_err(|error| look_ahead.note(error))?
+        }
+    };
+    let protected_inputs: Vec<PathBuf> = _lease_guard
+        .iter()
+        .map(|lease| lease.path().to_path_buf())
+        .collect();
 
-    let mut protected_inputs: Vec<PathBuf> = Vec::new();
-    let (downloaded_path, _lease_guard) = acquire_source_for_cut(
-        ctx,
-        cache,
-        &params.source,
-        params.range,
-        params.cut,
-        pick,
-        params.cookie_file.as_deref(),
-        &params.tools,
-        &params.paths,
-    )?;
-    if let Some(ref lease) = _lease_guard {
-        protected_inputs.push(lease.path().to_path_buf());
-    }
-    drop(_net_permit);
+    look_ahead.run_beside(ctx, cache, params, next, |ctx| {
+        export_fetched(ctx, params, downloaded_path, &protected_inputs)
+    })
+}
 
+/// Cuts, checks and saves the clip from the file that was fetched for it.
+fn export_fetched(
+    ctx: &mut ItemContext<'_>,
+    params: &QuickExportParams,
+    downloaded_path: PathBuf,
+    protected_inputs: &[PathBuf],
+) -> Result<ItemOutcome, AppError> {
     ctx.set_stage(JobState::Processing)?;
     let _encode_permit = ctx.acquire_slot(SlotKind::ExportEncode)?;
 
@@ -854,7 +893,7 @@ pub fn run_quick_export(
     }
 
     let committed =
-        ctx.commit_output(&staged, &params.output_dir, &final_name, &protected_inputs)?;
+        ctx.commit_output(&staged, &params.output_dir, &final_name, protected_inputs)?;
 
     Ok(ItemOutcome {
         output_name: Some(committed.file_name),

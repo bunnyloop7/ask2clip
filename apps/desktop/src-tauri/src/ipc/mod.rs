@@ -22,9 +22,10 @@ use ask2clip_core::jobs::{
     ItemContext, ItemOutcome, JobRequest, JobSnapshot, JobSnapshotItem, JobWorkspace,
     board_clip_output_name, clip_output_name, composite_output_name, still_output_name,
 };
+use ask2clip_core::look_ahead::LookAhead;
 use ask2clip_core::media_pipeline::{
     PreviewParams, QuickExportParams, SavedLookup, SourceDescriptor, ToolRuntime,
-    extract_preview_waveform, run_prepare_preview, run_quick_export,
+    extract_preview_waveform, run_prepare_preview, run_queued_export,
 };
 use ask2clip_core::net::fetch_pinned_image_blocking;
 use ask2clip_core::nle::{generate_board_fcpxml, generate_board_srt, generate_range_srt};
@@ -968,6 +969,7 @@ fn start_export_job(app: AppHandle, state: &AppState, job_id: String, params: Jo
     std::thread::spawn(move || {
         // Dropped with the closure's locals, also if the job panics.
         let awake = KeepAwake::hold();
+        let mut look_ahead = LookAhead::default();
         let summary = engine.execute_registered(&job_id, None, |ctx, item| match &params {
             JobParams::Clips(clips) => {
                 let clip = clips.get(&item.index).ok_or_else(|| AppError {
@@ -975,7 +977,8 @@ fn start_export_job(app: AppHandle, state: &AppState, job_id: String, params: Jo
                     retryable: false,
                     detail_redacted: "missing export item parameters".into(),
                 })?;
-                run_quick_export(ctx, &cache, clip)
+                let next = ctx.next_item_index().and_then(|index| clips.get(&index));
+                run_queued_export(ctx, &cache, clip, next, &mut look_ahead)
             }
             JobParams::Composite(composite) => run_composite_export(ctx, &cache, composite),
         });

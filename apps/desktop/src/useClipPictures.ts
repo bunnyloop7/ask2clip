@@ -29,7 +29,7 @@ export function useClipPictures(
     );
   }, []);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: a new lookup can make a video known.
+  // `probedMap` is a dependency because a new lookup can make a video known.
   useEffect(() => {
     if (!edl) return;
     const used = new Set(edl.clips.map((clip) => clip.source_id));

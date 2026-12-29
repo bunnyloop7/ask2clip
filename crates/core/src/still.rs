@@ -134,6 +134,7 @@ pub(crate) fn run(
         .ok_or_else(|| error(ErrorCode::RangeInvalid, "no video frame at this time"))?;
     let shown_ms = u64::try_from(shown.time_us / 1000).unwrap_or(0);
     // The first frame stands in if the download starts after the requested time.
+    // From 0 on it starts where the video does, so no earlier picture exists to miss.
     let starts_late =
         shown_ms > at_ms && from_ms > 0 && shown_ms > from_ms + LATE_START_TOLERANCE_MS;
     let ends_early = u64::try_from(shown.end_us / 1000).unwrap_or(0) < at_ms

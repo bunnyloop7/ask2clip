@@ -26,6 +26,7 @@ export const en = {
   chapters: 'Chapters',
   startTime: 'Start',
   endTime: 'End',
+  timeInputHint: '+5 or -0.5 moves this time, =30 sets the length. Enter applies it.',
   cutMode: 'Cut mode',
   cutFast: 'Fast cut (keyframe)',
   cutPrecise: 'Precise cut (re-encode MP4)',
