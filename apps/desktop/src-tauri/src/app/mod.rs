@@ -44,7 +44,7 @@ use ask2clip_core::preview::{
 };
 use ask2clip_core::process::CancelToken;
 use ask2clip_core::source::{
-    NormalizedUrl, ProbedSource, RenewalTurn, SourceRegistry, SourceRenewals,
+    NormalizedUrl, ProbedSource, RenewalTurn, SourceRegistry, SourceRenewals, supported_urls,
 };
 use ask2clip_core::storage::cache::{CacheKind, CacheStore, CacheUsage};
 use ask2clip_core::storage::log::{LogRing, RedactionConfig};
@@ -1790,11 +1790,20 @@ pub fn show_quick(handle: &AppHandle, reason: &str) {
 }
 
 pub fn show_workbench(handle: &AppHandle, route: WorkbenchRoute) {
+    show_workbench_with_list(handle, route, &[]);
+}
+
+/// Opens the workbench and lets it load the given addresses as if they had been pasted there.
+pub fn show_workbench_with_list(handle: &AppHandle, route: WorkbenchRoute, urls: &[String]) {
     if let Some(window) = handle.get_webview_window("workbench") {
         let _ = window.show();
         let _ = window.set_focus();
-        let _ = window.emit("workbench://route", serde_json::json!({ "route": route }));
+        let _ = window.emit("workbench://route", route_payload(route, urls));
     }
+}
+
+fn route_payload(route: WorkbenchRoute, urls: &[String]) -> Value {
+    serde_json::json!({ "route": route, "urls": supported_urls(urls) })
 }
 
 pub fn request_quit(handle: &AppHandle) {
@@ -1844,6 +1853,18 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         StoragePaths::new(dir.join("config"), dir.join("data"), dir.join("cache"))
+    }
+
+    #[test]
+    fn the_route_message_carries_only_links_that_can_be_loaded() {
+        let urls = [
+            "https://example.com/page".to_owned(),
+            "https://youtu.be/dQw4w9WgXcQ".to_owned(),
+        ];
+        assert_eq!(
+            route_payload(WorkbenchRoute::Board, &urls),
+            serde_json::json!({ "route": "board", "urls": ["https://youtu.be/dQw4w9WgXcQ"] })
+        );
     }
 
     #[test]

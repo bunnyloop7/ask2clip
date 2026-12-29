@@ -1,0 +1,51 @@
+[
+  {
+    "input": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+    "canonical": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+  },
+  {
+    "input": "HTTPS://WWW.YOUTUBE.COM/watch?v=dQw4w9WgXcQ",
+    "canonical": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+  },
+  {
+    "input": "https://youtu.be/dQw4w9WgXcQ?t=5",
+    "canonical": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+  },
+  {
+    "input": "https://m.youtube.com/shorts/dQw4w9WgXcQ",
+    "canonical": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+  },
+  {
+    "input": "https://music.youtube.com/watch?list=a&v=dQw4w9WgXcQ",
+    "canonical": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+  },
+  { "input": "https://www.youtube.com/playlist?list=abc", "canonical": null },
+  { "input": "https://youtube.com/watch?v=short", "canonical": null },
+  {
+    "input": "https://www.tiktok.com/@a.b-c_d/video/123",
+    "canonical": "https://www.tiktok.com/@a.b-c_d/video/123"
+  },
+  {
+    "input": "https://m.tiktok.com/@a/video/123",
+    "canonical": "https://www.tiktok.com/@a/video/123"
+  },
+  { "input": "https://www.tiktok.com/@a/video/0123", "canonical": null },
+  {
+    "input": "https://www.tiktok.com/t/Zab12",
+    "canonical": "https://www.tiktok.com/t/Zab12"
+  },
+  { "input": "https://m.tiktok.com/t/Zab12", "canonical": null },
+  { "input": "https://vm.tiktok.com/Zab12/", "canonical": "https://vm.tiktok.com/Zab12" },
+  { "input": "https://twitter.com/user/status/20", "canonical": "https://x.com/i/status/20" },
+  { "input": "https://x.com/user/status/20/video/1", "canonical": "https://x.com/i/status/20" },
+  {
+    "input": "https://x.com/user/status/20/video/2",
+    "canonical": "https://x.com/i/status/20/video/2"
+  },
+  { "input": "https://x.com/user", "canonical": null },
+  { "input": "https://www.youtube.com:8443/watch?v=dQw4w9WgXcQ", "canonical": null },
+  { "input": "https://name@www.youtube.com/watch?v=dQw4w9WgXcQ", "canonical": null },
+  { "input": "http://www.youtube.com/watch?v=dQw4w9WgXcQ", "canonical": null },
+  { "input": "https://www.threads.net/@a/post/abc", "canonical": null },
+  { "input": "https://example.com/watch?v=dQw4w9WgXcQ", "canonical": null }
+]

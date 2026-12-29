@@ -38,6 +38,7 @@ use ask2clip_core::source::{
 use ask2clip_core::storage::atomic::write_atomic;
 use ask2clip_core::storage::cache::CacheKind;
 use ask2clip_core::storage::{now_utc_secs, sha256_hex};
+use ask2clip_core::time::Speed;
 use ask2clip_core::transcript::{
     parse_search_candidates, parse_storyboard_sheet_at, parse_storyboard_sheets, parse_vtt,
     pick_subtitle_lang, search_local_transcript, search_thumbnail_urls,
@@ -50,7 +51,9 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::app::shortcut::rebind_shortcut;
-use crate::app::{AppState, JobParams, SettingsPatch, WorkbenchRoute, link_url, show_workbench};
+use crate::app::{
+    AppState, JobParams, SettingsPatch, WorkbenchRoute, link_url, show_workbench_with_list,
+};
 use crate::clipboard::copy_files;
 use crate::detect::{self, DetectResult};
 use crate::keep_awake::KeepAwake;
@@ -198,9 +201,10 @@ pub fn window_open_workbench(
     app: AppHandle,
     window: WebviewWindow,
     route: WorkbenchRoute,
+    urls: Option<Vec<String>>,
 ) -> Result<(), AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
-    show_workbench(&app, route);
+    show_workbench_with_list(&app, route, &urls.unwrap_or_default());
     Ok(())
 }
 
@@ -882,9 +886,15 @@ pub fn quick_export(
     crop: Option<Crop>,
     format: Option<ExportFormat>,
     at_ms: Option<u64>,
+    speed_pct: Option<u32>,
 ) -> Result<String, AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
     state.require_onboarding()?;
+    let speed = Speed::new(speed_pct.unwrap_or(100)).ok_or_else(|| AppError {
+        code: ErrorCode::RangeInvalid,
+        retryable: false,
+        detail_redacted: "this speed is not offered".into(),
+    })?;
     let source = describe_source(&app, &state, &source_key).ok_or_else(|| AppError {
         code: ErrorCode::SourceNotProbed,
         retryable: true,
@@ -908,6 +918,7 @@ pub fn quick_export(
             source.platform,
             &source.media_id,
             range_tuple,
+            speed,
             format.extension(),
         ),
     };
@@ -936,6 +947,7 @@ pub fn quick_export(
                     "crop": crop,
                     "format": format,
                     "at_ms": at_ms,
+                    "speed_pct": speed.pct(),
                 })
                 .to_string(),
             }],
@@ -954,6 +966,7 @@ pub fn quick_export(
             format,
             target_size,
             crop,
+            speed,
             normalize_loudness: norm_loudness,
             cookie_file,
             output_dir: output_dir.clone(),
@@ -2051,6 +2064,7 @@ pub fn export_board(
                 at_ms: None,
                 target_size: None,
                 crop: None,
+                speed: Speed::NORMAL,
                 normalize_loudness: edl.export.normalize_loudness.unwrap_or(false),
                 cookie_file: cookie_file.clone(),
                 output_dir: output_dir.clone(),

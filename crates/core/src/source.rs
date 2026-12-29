@@ -217,6 +217,18 @@ pub fn normalize_url(raw: &str, origin: UrlInputOrigin) -> Result<NormalizedUrl,
     }
 }
 
+/// As many addresses as the paste list of the workbench loads at once.
+pub const MAX_URL_LIST: usize = 10;
+
+/// The links of a list handed over to the workbench that it can load.
+pub fn supported_urls(urls: &[String]) -> Vec<String> {
+    urls.iter()
+        .filter(|url| normalize_url(url, UrlInputOrigin::Manual).is_ok())
+        .take(MAX_URL_LIST)
+        .cloned()
+        .collect()
+}
+
 pub fn parse_time_param(raw: &str) -> Option<u64> {
     let text = raw.trim();
     if text.is_empty() {

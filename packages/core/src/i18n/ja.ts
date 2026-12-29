@@ -52,6 +52,10 @@ export const ja: MessageCatalog = {
   targetSizeHint:
     '2パスでエンコードし、ファイルをこのサイズ未満に収めます。長い区間は解像度を下げます。',
   targetSizeTooLong: 'このファイルサイズには区間が長すぎます。最大の長さ:',
+  savedSpeed: '保存するクリップの速度',
+  lengthAtSpeed: '{speed} で {length}',
+  severalLinks: 'リンクが {n} 件あります。ここで開くのは最初の 1 件だけです。',
+  openAllInWorkbench: 'すべてワークベンチで開く',
   exportClip: '書き出し',
   exportBarLabel: '選択範囲と書き出し',
   barInvalidRange: '開始と終了の時刻を確認してください。',

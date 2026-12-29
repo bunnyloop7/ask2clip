@@ -105,6 +105,7 @@ import {
 } from './useNextPreview';
 import { useSelectionPlayback } from './useSelectionPlayback';
 import { useTranscript } from './useTranscript';
+import { useWorkbenchRoute } from './useWorkbenchRoute';
 
 type WorkbenchTab = 'board' | 'onboarding' | 'settings' | 'doctor' | 'about';
 
@@ -990,12 +991,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     void loadSettings();
     void runDoctor();
     void loadJobs();
-    const unlistenRoute = listen<{ route: string }>('workbench://route', (event) => {
-      const next = event.payload.route;
-      if (next === 'board' || next === 'onboarding' || next === 'settings' || next === 'doctor') {
-        setTab(next);
-      }
-    });
     const unlistenThumb = listen<{ source_key: string; thumb_token: string }>(
       'search://thumb',
       ({ payload }) =>
@@ -1095,7 +1090,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       }
     });
     return () => {
-      void unlistenRoute.then((fn) => fn());
       void unlistenThumb.then((fn) => fn());
       void unlistenDoctor.then((fn) => fn());
       void unlistenEdl.then((fn) => fn());
@@ -1433,6 +1427,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     await loadUrlList(lines);
     setPasteUrlsText('');
   };
+
+  useWorkbenchRoute(setTab, (urls) => {
+    setSourceInputMode('urls');
+    void loadUrlList(urls);
+  });
 
   const requestSegmentAiPreview = async (excludeInspected: boolean) => {
     const scopeKeys =

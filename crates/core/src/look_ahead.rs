@@ -422,6 +422,7 @@ mod tests {
     use super::*;
     use crate::dto::Quality;
     use crate::media_pipeline::tests::{long_source, offline_tools};
+    use crate::time::Speed;
 
     #[test]
     fn only_a_public_video_clip_with_its_own_section_is_fetched_early() {
@@ -435,6 +436,7 @@ mod tests {
             format: ExportFormat::Video,
             target_size: None,
             crop: None,
+            speed: Speed::NORMAL,
             normalize_loudness: false,
             cookie_file: None,
             output_dir: root.clone(),

@@ -8,7 +8,7 @@ use crate::edl::Fit;
 use crate::geometry::{
     CropArea, Ratio, blur_radius, contain, cover, crop_area, display_ratio, output_size,
 };
-use crate::time::{FrameRate, HeldFrame, PreciseCut};
+use crate::time::{FrameRate, HeldFrame, PreciseCut, Retime, Speed};
 
 /// A tick that fits all allowed frame rates.
 const TIME_BASE: &str = "1:120000";
@@ -79,6 +79,8 @@ pub struct Source<'a> {
     pub has_audio: bool,
     /// Only for precise cuts. `shape` and `short_edge` are those of this part.
     pub crop: Option<CropArea>,
+    /// Only for precise cuts and GIFs.
+    pub retime: Option<Retime>,
 }
 
 impl<'a> Source<'a> {
@@ -93,6 +95,33 @@ impl<'a> Source<'a> {
             color: Color::of(&video.colors, short_edge)?,
             has_audio: !info.audio.is_empty(),
             crop: None,
+            retime: None,
+        })
+    }
+
+    /// The same, saved at `speed`.
+    pub fn at_speed(self, info: &MediaInfo, speed: Speed) -> Self {
+        let average = info.video.first().map_or((0, 0), |v| v.average_rate);
+        Self {
+            retime: Retime::new(speed, average),
+            ..self
+        }
+    }
+
+    /// The frames and microseconds of the file that a precise cut writes.
+    pub fn output_length(&self, cut: &PreciseCut) -> (u64, u64) {
+        self.retimed(cut)
+            .map_or((cut.frames, cut.length_us), |Retime { speed, rate }| {
+                let length_us = speed.output_length(cut.length_us);
+                (rate.frames_us(length_us), length_us)
+            })
+    }
+
+    /// `retime` for this cut. A held frame has its own rate, which is kept.
+    fn retimed(&self, cut: &PreciseCut) -> Option<Retime> {
+        self.retime.map(|retime| Retime {
+            rate: cut.held.map_or(retime.rate, |held| held.rate),
+            ..retime
         })
     }
 
@@ -302,7 +331,18 @@ fn precise_cut_filters(
     audio_norm_filter: Option<&str>,
     has_audio: bool,
 ) -> Args {
-    let mut audio = exact_audio(cut.length_us, audio_norm_filter);
+    let speed = source.retime.map_or(Speed::NORMAL, |retime| retime.speed);
+    let mut audio = exact_audio(cut.length_us, speed, audio_norm_filter);
+    let retime = source
+        .retimed(cut)
+        .map_or(String::new(), |Retime { speed, rate }| {
+            let (frames, _) = source.output_length(cut);
+            format!(
+                "{},{},{HOLD_END},trim=end_frame={frames},",
+                stretch(speed),
+                fps(rate)
+            )
+        });
     let fitted = match size {
         None => format!(
             "scale={},pad=ceil(iw/2)*2:ceil(ih/2)*2",
@@ -328,13 +368,13 @@ fn precise_cut_filters(
     let mut args = first_streams(seek(source.file, cut));
     match cut.held {
         None => {
-            video = format!("trim=end_frame={},{video}", cut.frames);
+            video = format!("trim=end_frame={},{retime}{video}", cut.frames);
             args = args.with(["-fps_mode", "passthrough"]);
         }
         Some(HeldFrame { skip_us, rate }) => {
             let (skip, frames) = (seconds(skip_us), cut.frames);
             video = format!(
-                "{RESTART},{},trim=start={skip},{RESTART},{HOLD_END},trim=end_frame={frames},{video}",
+                "{RESTART},{},trim=start={skip},{RESTART},{HOLD_END},trim=end_frame={frames},{retime}{video}",
                 fps(rate)
             );
             audio = format!("atrim=start={skip},{RESTART_AUDIO},{audio}");
@@ -347,13 +387,28 @@ fn precise_cut_filters(
     args
 }
 
-/// Silence fills what is missing at either end.
-fn exact_audio(length_us: u64, norm_filter: Option<&str>) -> String {
-    let length = seconds(length_us);
+/// Silence fills what is missing at either end. `length_us` is that of the source. At another
+/// speed the sound is cut to it first and then played faster or slower at the same pitch.
+fn exact_audio(length_us: u64, speed: Speed, norm_filter: Option<&str>) -> String {
+    let exact = |length_us| {
+        let length = seconds(length_us);
+        format!("apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}")
+    };
+    let tempo = if speed == Speed::NORMAL {
+        String::new()
+    } else {
+        format!("{},atempo={},", exact(length_us), speed.factor())
+    };
     let norm = norm_filter.map_or(String::new(), |norm| format!("{norm},aresample=48000,"));
     format!(
-        "aresample=async=1:first_pts=0,{norm}apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}"
+        "aresample=async=1:first_pts=0,{tempo}{norm}{}",
+        exact(speed.output_length(length_us))
     )
+}
+
+/// Restarts the timestamps and divides them by the speed.
+fn stretch(speed: Speed) -> String {
+    format!("setpts=(PTS-STARTPTS)*100/{}", speed.pct())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,11 +427,12 @@ impl SoundCodec {
     }
 }
 
-/// Only the sound. `from_us` counts from the start of the file.
+/// Only the sound. `from_us` counts from the start of the file, `length_us` is that of the source.
 pub fn sound(
     source: &Path,
     from_us: u64,
     length_us: u64,
+    speed: Speed,
     codec: SoundCodec,
     norm_filter: Option<&str>,
     output: &Path,
@@ -390,7 +446,7 @@ pub fn sound(
         .option("-i", source)
         .with(["-map", "0:a:0"])
         .without_tags()
-        .option("-af", exact_audio(length_us, norm_filter))
+        .option("-af", exact_audio(length_us, speed, norm_filter))
         .with(["-c:a", encoder, "-b:a", "192k"])
         .output(output)
 }
@@ -413,9 +469,14 @@ pub fn gif(source: &Source, from_us: u64, length_us: u64, size: GifSize, output:
         height,
         rate,
     } = size;
-    let frames = (length_us * u64::from(rate) + 500_000) / 1_000_000;
+    let (stretched, output_us) = source.retime.map_or((String::new(), length_us), |retime| {
+        let speed = retime.speed;
+        let stretched = format!("{},", stretch(speed));
+        (stretched, speed.output_length(length_us))
+    });
+    let frames = (output_us * u64::from(rate) + 500_000) / 1_000_000;
     let video = format!(
-        "{}fps={rate}:start_time=0,{HOLD_END},trim=end_frame={frames},\
+        "{}{stretched}fps={rate}:start_time=0,{HOLD_END},trim=end_frame={frames},\
          scale={width}:{height}:{},setsar=1,{BT709_TAGS},format=bgra,split[all][some];\
          [some]fps=3,palettegen[palette];\
          [all][palette]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle",

@@ -4,6 +4,7 @@
 use std::{fs, path::PathBuf};
 
 use ask2clip_core::geometry::output_size;
+use ask2clip_core::source::{UrlInputOrigin, normalize_url, supported_urls};
 use ask2clip_core::time::FrameRate;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -68,6 +69,32 @@ fn output_sizes() {
         let size = output_size(case.ratio, case.short_edge);
         assert_eq!(size, case.size, "{:?} {}", case.ratio, case.short_edge);
     }
+}
+
+#[test]
+fn supported_addresses() {
+    #[derive(Deserialize)]
+    struct Address {
+        input: String,
+        canonical: Option<String>,
+    }
+    for case in read::<Vec<Address>>("tests/fixtures/vectors/url.json") {
+        let url = normalize_url(&case.input, UrlInputOrigin::Manual).ok();
+        let canonical = url.map(|url| url.canonical_url);
+        assert_eq!(canonical, case.canonical, "{}", case.input);
+    }
+}
+
+#[test]
+fn a_list_handed_over_holds_at_most_ten_supported_links() {
+    let video = |i: usize| format!("https://x.com/user/status/{}", i + 1);
+    let mut list = vec!["https://example.com/page".to_owned()];
+    list.extend((0..12).map(video));
+    list.insert(2, "not a link".to_owned());
+
+    let kept = supported_urls(&list);
+    assert_eq!(kept, (0..10).map(video).collect::<Vec<_>>());
+    assert!(supported_urls(&["ftp://x.com/a".to_owned()]).is_empty());
 }
 
 #[test]

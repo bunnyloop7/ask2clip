@@ -233,6 +233,7 @@ mod tests {
     use crate::media_pipeline::{quality_format_key, run_quick_export};
     use crate::storage::cache::{CacheKey, CacheKind};
     use crate::storage::now_utc_secs;
+    use crate::time::Speed;
 
     const DURATION_MS: u64 = 10_000;
 
@@ -310,6 +311,7 @@ mod tests {
                 format,
                 target_size: None,
                 crop,
+                speed: Speed::NORMAL,
                 normalize_loudness: false,
                 cookie_file: None,
                 output_dir,

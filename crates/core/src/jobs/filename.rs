@@ -2,6 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::dto::Platform;
 use crate::storage::decompose_utc;
+use crate::time::Speed;
 
 pub const PARTIAL_SUFFIX: &str = ".ask2clip-partial";
 const MAX_UTF16_UNITS: usize = 200;
@@ -19,10 +20,16 @@ pub fn clip_output_name(
     platform: Platform,
     media_id: &str,
     range_ms: Option<(u64, u64)>,
+    speed: Speed,
     ext: &str,
 ) -> String {
-    let range_part =
-        range_ms.map(|(in_ms, out_ms)| format!("_{}-{}", format_hms(in_ms), format_hms(out_ms)));
+    let speed_part = match speed {
+        Speed::NORMAL => String::new(),
+        other => format!("_{}x", other.factor()),
+    };
+    let range_part = range_ms.map(|(in_ms, out_ms)| {
+        format!("_{}-{}{speed_part}", format_hms(in_ms), format_hms(out_ms))
+    });
     named("", title, platform, media_id, range_part, ext)
 }
 
@@ -266,15 +273,29 @@ mod tests {
     #[test]
     fn sanitizes_reserved_names_ads_and_limits_length() {
         assert_eq!(
-            clip_output_name("CON", Platform::Youtube, "abc12345678", None, "mp4"),
+            clip_output_name(
+                "CON",
+                Platform::Youtube,
+                "abc12345678",
+                None,
+                Speed::NORMAL,
+                "mp4"
+            ),
             "_CON.mp4"
         );
         assert_eq!(
-            clip_output_name("con.stream", Platform::Youtube, "abc12345678", None, "mp4"),
+            clip_output_name(
+                "con.stream",
+                Platform::Youtube,
+                "abc12345678",
+                None,
+                Speed::NORMAL,
+                "mp4"
+            ),
             "_con.stream.mp4"
         );
         assert_eq!(
-            clip_output_name("lpt9", Platform::X, "123", None, "mkv"),
+            clip_output_name("lpt9", Platform::X, "123", None, Speed::NORMAL, "mkv"),
             "_lpt9.mkv"
         );
         assert_eq!(
@@ -283,17 +304,31 @@ mod tests {
                 Platform::Youtube,
                 "abc",
                 Some((615_999, 642_500)),
+                Speed::NORMAL,
                 "mp4"
             ),
             "fileadsbadname_00h10m15s-00h10m42s.mp4"
         );
         assert_eq!(
-            clip_output_name("///...   ", Platform::Tiktok, "7001", None, "mp4"),
+            clip_output_name(
+                "///...   ",
+                Platform::Tiktok,
+                "7001",
+                None,
+                Speed::NORMAL,
+                "mp4"
+            ),
             "tiktok_7001.mp4"
         );
         let long_ko = "가".repeat(200);
-        let generated =
-            clip_output_name(&long_ko, Platform::Youtube, "id1", Some((0, 5000)), "mp4");
+        let generated = clip_output_name(
+            &long_ko,
+            Platform::Youtube,
+            "id1",
+            Some((0, 5000)),
+            Speed::NORMAL,
+            "mp4",
+        );
         let numbered = numbered_candidate(Path::new("."), &generated, 9999);
         let name = numbered.file_name().unwrap().to_str().unwrap();
         assert!(name.encode_utf16().count() <= MAX_UTF16_UNITS);
@@ -301,6 +336,19 @@ mod tests {
 
         let partial = partial_path(Path::new("."), &generated, "01JEXAMPLE0000000000000001");
         assert!(partial.file_name().unwrap().len() <= 255);
+    }
+
+    #[test]
+    fn another_speed_is_part_of_the_name() {
+        let name = |range, pct| {
+            let speed = Speed::new(pct).unwrap();
+            clip_output_name("Title", Platform::Youtube, "abc", range, speed, "mp4")
+        };
+        let range = Some((41_000, 46_000));
+        assert_eq!(name(range, 100), "Title_00h00m41s-00h00m46s.mp4");
+        assert_eq!(name(range, 200), "Title_00h00m41s-00h00m46s_2x.mp4");
+        assert_eq!(name(range, 50), "Title_00h00m41s-00h00m46s_0.5x.mp4");
+        assert_eq!(name(range, 75), "Title_00h00m41s-00h00m46s_0.75x.mp4");
     }
 
     #[test]

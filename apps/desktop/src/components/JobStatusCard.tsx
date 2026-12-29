@@ -12,6 +12,7 @@ import {
   type QcCheck,
   type QcCheckId,
   qcMessage,
+  speedLabel,
 } from '@ask2clip/core';
 import { useState } from 'react';
 
@@ -26,6 +27,8 @@ export interface JobStatusCardProps {
   job: JobSummary;
   /** Shown until there is a file name. */
   label?: string;
+  /** Of the saved file, in percent. The range stays that of the source. */
+  speedPct?: number;
   /** The clips of a joined video as text, to be copied once the video is there. */
   clipList?: string;
   locale: Locale;
@@ -212,6 +215,7 @@ export function JobRetryButton({
 export function JobStatusCard({
   job,
   label,
+  speedPct = 100,
   clipList,
   locale,
   progress,
@@ -308,6 +312,7 @@ export function JobStatusCard({
               <p className="muted mono">
                 {t.actualCutRange}: {formatTime(item.actual_in_ms)} –{' '}
                 {formatTime(item.actual_out_ms)}
+                {speedPct !== 100 && ` · ${speedLabel(speedPct)}`}
               </p>
             )}
             {/* A picture has a time and no range. */}

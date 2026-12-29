@@ -38,7 +38,7 @@ use crate::still;
 use crate::storage::cache::{CacheKey, CacheKind, CacheLease, CacheLookup, CacheStore};
 use crate::storage::{StoragePaths, now_utc_secs};
 use crate::target_size;
-use crate::time::{PreciseCut, SourceFrame, TimeBase, precise_cut};
+use crate::time::{PreciseCut, SourceFrame, Speed, TimeBase, precise_cut};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const LOUDNESS_MEASURE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -251,6 +251,8 @@ pub struct QuickExportParams {
     pub target_size: Option<TargetSize>,
     /// Only for precise cuts.
     pub crop: Option<Crop>,
+    /// Only for precise cuts, GIFs and sound.
+    pub speed: Speed,
     pub normalize_loudness: bool,
     pub cookie_file: Option<PathBuf>,
     pub output_dir: PathBuf,
@@ -500,13 +502,24 @@ pub(crate) fn check_params(params: &QuickExportParams) -> Result<(), AppError> {
         });
     }
 
+    let is_copied = params.format == ExportFormat::Video && params.cut == Cut::Fast;
+    if params.speed != Speed::NORMAL && (params.range.is_none() || is_copied) {
+        return Err(AppError {
+            code: ErrorCode::RangeInvalid,
+            retryable: false,
+            detail_redacted: "another speed needs a range that is encoded again".into(),
+        });
+    }
+
     if params.format != ExportFormat::Video {
         return Ok(());
     }
 
     let precise_range = params.range.filter(|_| params.cut == Cut::Precise);
     if let Some(target) = params.target_size
-        && precise_range.is_none_or(|(in_ms, out_ms)| out_ms - in_ms > target.max_length_ms())
+        && precise_range.is_none_or(|(in_ms, out_ms)| {
+            params.speed.output_length(out_ms - in_ms) > target.max_length_ms()
+        })
     {
         return Err(AppError {
             code: ErrorCode::RangeInvalid,
@@ -721,7 +734,8 @@ fn export_fetched(
                     let src = params
                         .crop
                         .and_then(|crop| src.cropped(&info, crop.aspect.ratio(), crop.position))
-                        .unwrap_or(src);
+                        .unwrap_or(src)
+                        .at_speed(&info, params.speed);
                     if src.color == Color::Hdr && !params.tools.hdr_available {
                         return Err(AppError {
                             code: ErrorCode::HdrConversionUnavailable,
@@ -758,7 +772,8 @@ fn export_fetched(
                         detail_redacted: "no displayable video frames in requested range".into(),
                     })?;
 
-                    expected_precise_frames = Some(cut_plan.frames);
+                    let (frames, length_us) = src.output_length(&cut_plan);
+                    expected_precise_frames = Some(frames);
                     let norm_filter = if params.normalize_loudness
                         && src.has_audio
                         && params.tools.loudnorm_available
@@ -791,13 +806,13 @@ fn export_fetched(
                         )?,
                         None => {
                             let (width, height) = video.size;
-                            let pixels = u64::from(width) * u64::from(height) * cut_plan.frames;
+                            let pixels = u64::from(width) * u64::from(height) * frames;
                             let encoders = params.tools.encoders_for(pixels);
                             encode_with_first_working(
                                 ctx,
                                 &params.tools.ffmpeg,
                                 &encoders,
-                                cut_plan.length_us,
+                                length_us,
                                 &staged,
                                 |encoder| {
                                     ffmpeg::precise_cut_with_audio(
@@ -1018,10 +1033,11 @@ fn encode_within(
 ) -> Result<(), AppError> {
     let private = Private::default();
     let mut budget = target_size::budget(target, source, cut);
+    let (_, length_us) = source.output_length(cut);
     let measure = ffmpeg::precise_cut_within(source, cut, &budget, BudgetPass::Measure);
     let clock = EncodeClock::start();
     let first = (0.0, 0.4);
-    let measured = run_encoder(ctx, ffmpeg_path, measure, cut.length_us, first, &clock)?;
+    let measured = run_encoder(ctx, ffmpeg_path, measure, length_us, first, &clock)?;
     if !measured.status.success() {
         return Err(ffmpeg_error(&measured.log, Stage::Write, &private));
     }
@@ -1032,7 +1048,7 @@ fn encode_within(
         };
         let write = ffmpeg::precise_cut_within(source, cut, &budget, pass);
         let rest = (0.4, 1.0);
-        encode_and_check(ctx, ffmpeg_path, write, cut.length_us, rest, &clock, staged)?;
+        encode_and_check(ctx, ffmpeg_path, write, length_us, rest, &clock, staged)?;
         let bytes = fs::metadata(staged).map_or(u64::MAX, |file| file.len());
         if bytes <= target.bytes() {
             return Ok(());
@@ -2440,6 +2456,7 @@ pub(crate) mod tests {
                     format: ExportFormat::Video,
                     target_size: None,
                     crop: None,
+                    speed: Speed::NORMAL,
                     normalize_loudness: false,
                     cookie_file: None,
                     output_dir: output_dir.clone(),
@@ -2453,6 +2470,155 @@ pub(crate) mod tests {
             });
             assert_eq!(state, JobState::Completed);
         }
+    }
+
+    #[test]
+    fn another_speed_needs_an_encoded_range_and_limits_apply_to_the_output() {
+        let mut source = long_source();
+        source.duration_ms = 1_000_000;
+        let root = std::env::temp_dir().join("ask2clip_speed_params");
+        let params = QuickExportParams {
+            source,
+            range: Some((1_000, 2_000)),
+            at_ms: None,
+            cut: Cut::Precise,
+            quality: Quality::Original,
+            format: ExportFormat::Video,
+            target_size: None,
+            crop: None,
+            speed: Speed::new(200).unwrap(),
+            normalize_loudness: false,
+            cookie_file: None,
+            output_dir: root.clone(),
+            output_name: "clip.mp4".into(),
+            tools: offline_tools(),
+            paths: StoragePaths::under_root(&root),
+        };
+        let code = |change: &dyn Fn(&mut QuickExportParams)| {
+            let mut params = params.clone();
+            change(&mut params);
+            check_params(&params).err().map(|error| error.code)
+        };
+        let refused = Some(ErrorCode::RangeInvalid);
+
+        assert_eq!(code(&|_| {}), None);
+        assert_eq!(code(&|p| p.cut = Cut::Fast), refused);
+        assert_eq!(code(&|p| p.range = None), refused);
+        for format in [ExportFormat::M4a, ExportFormat::Mp3, ExportFormat::Gif] {
+            let change = |p: &mut QuickExportParams| (p.format, p.cut) = (format, Cut::Fast);
+            assert_eq!(code(&change), None, "{format:?}");
+        }
+        let picture = |p: &mut QuickExportParams| {
+            (p.format, p.range, p.at_ms) = (ExportFormat::Png, None, Some(1_000));
+        };
+        assert_eq!(code(&picture), refused);
+
+        let target = TargetSize::Mb10;
+        let longest = target.max_length_ms();
+        let sized = |length_ms, pct| {
+            code(&|p| {
+                p.range = Some((0, length_ms));
+                p.speed = Speed::new(pct).unwrap();
+                p.target_size = Some(target);
+            })
+        };
+        assert_eq!(sized(2 * longest, 200), None);
+        assert_eq!(sized(2 * longest + 2, 200), refused);
+        assert_eq!(sized(longest / 2, 50), None);
+        assert_eq!(sized(longest / 2 + 1, 50), refused);
+    }
+
+    #[test]
+    fn a_retried_export_keeps_its_speed() {
+        use crate::dto::JobKind;
+        use crate::jobs::{JobEngine, JobRequest, JobSnapshot, JobSnapshotItem};
+        use crate::storage::log::{LogRing, RedactionConfig};
+
+        let root = std::env::temp_dir().join(format!("ask2clip_retry_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = StoragePaths::under_root(&root);
+        let output_dir = root.join("output");
+        fs::create_dir_all(&output_dir).unwrap();
+        let engine = JobEngine::new(paths.clone(), LogRing::new(RedactionConfig::default()));
+        let cache = CacheStore::new(paths.clone());
+        let params = QuickExportParams {
+            source: long_source(),
+            range: Some((2_000, 4_000)),
+            at_ms: None,
+            cut: Cut::Precise,
+            quality: Quality::Original,
+            format: ExportFormat::Video,
+            target_size: None,
+            crop: None,
+            speed: Speed::new(200).unwrap(),
+            normalize_loudness: false,
+            cookie_file: None,
+            output_dir: output_dir.clone(),
+            output_name: "clip.mp4".into(),
+            tools: offline_tools(),
+            paths: paths.clone(),
+        };
+        let request = JobRequest {
+            idempotency_key: None,
+            parent_job_id: None,
+            snapshot: JobSnapshot {
+                kind: JobKind::QuickExport,
+                edl_rev: None,
+                items: vec![JobSnapshotItem {
+                    index: 0,
+                    clip_id: None,
+                    source_key: None,
+                    output_dir: output_dir.clone(),
+                    output_name: "clip.mp4".into(),
+                    estimated_bytes: None,
+                    payload: r#"{"speed_pct":200}"#.into(),
+                }],
+            },
+            available_space_override: Some(1 << 30),
+        };
+        let run = |job_id: &str| {
+            engine.execute_registered(job_id, None, |ctx, _| {
+                run_quick_export(ctx, &cache, &params)
+            })
+        };
+        // Nothing is in the cache and nothing can be downloaded yet.
+        let (first, _) = engine.register(&request).unwrap();
+        assert_eq!(run(&first).state, JobState::Failed);
+
+        let file = root.join("section.mp4");
+        make_video(&params.tools.ffmpeg, &file, 5);
+        let key = CacheKey {
+            platform: params.source.platform,
+            media_id: params.source.media_id.clone(),
+            format_key: quality_format_key(Pick::Encode(Quality::Original)),
+            range_ms: Some((0, 5_000)),
+        };
+        cache
+            .put(
+                CacheKind::Sources,
+                key,
+                None,
+                Some("mp4".into()),
+                &file,
+                now_utc_secs(),
+            )
+            .unwrap();
+        let retry = engine.build_retry_failed_request(&first, None).unwrap();
+        assert_eq!(retry.snapshot.items[0].payload, r#"{"speed_pct":200}"#);
+        let (second, _) = engine.register(&retry).unwrap();
+        let summary = run(&second);
+        assert_eq!(summary.state, JobState::Completed, "{:?}", summary.error);
+        let name = summary.items[0].output_name.as_ref().unwrap();
+        let info = probe_media_info(
+            &params.tools.ffprobe,
+            &output_dir.join(name),
+            &root,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        let length = info.duration_us.unwrap();
+        assert!((length - 1_000_000).abs() <= 50_000, "{length}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

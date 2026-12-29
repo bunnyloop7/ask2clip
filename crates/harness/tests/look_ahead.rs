@@ -27,6 +27,7 @@ use ask2clip_core::media_pipeline::{
 use ask2clip_core::storage::StoragePaths;
 use ask2clip_core::storage::cache::CacheStore;
 use ask2clip_core::storage::log::{LogRing, RedactionConfig};
+use ask2clip_core::time::Speed;
 
 const HARNESS: &str = env!("CARGO_BIN_EXE_ask2clip-harness");
 const THREE_CLIPS: [(u64, u64); 3] = [(5_000, 6_500), (15_000, 16_500), (25_000, 26_500)];
@@ -146,6 +147,7 @@ impl Board {
                 format: ExportFormat::Video,
                 target_size: None,
                 crop: None,
+                speed: Speed::NORMAL,
                 normalize_loudness: false,
                 cookie_file: None,
                 output_dir: output.clone(),

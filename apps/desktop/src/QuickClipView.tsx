@@ -32,6 +32,7 @@ import {
   nextHeatmapPeak,
   nextPlaybackJump,
   nudgeRangeEdge,
+  outputLengthMs,
   PLAYBACK_RATES,
   type PlaybackRate,
   type PreviewWindow,
@@ -46,17 +47,22 @@ import {
   rememberVideo,
   resolveShortcut,
   resolveTimeInput,
+  SAVED_SPEEDS,
+  type SavedSpeed,
   SHORT_EDGE_PRESETS,
   type ShortcutTargetKind,
   type SourceInfo,
   type StartedExport,
   type StoryboardSprite,
+  savedSpeed,
   savesAsMkv,
   selectionPlaySpan,
   snapRangeToCues,
   snapRangeToSilences,
+  speedLabel,
   stepFrameMs,
   stepPlaybackRate,
+  supportedLinks,
   TARGET_SIZES,
   type TargetSize,
   type ToolReport,
@@ -124,6 +130,7 @@ interface SentRange {
   targetSize: TargetSize | null;
   crop: Crop | null;
   normalizeLoudness: boolean;
+  speedPct: SavedSpeed;
 }
 
 const MAX_SENT_RANGES = 50;
@@ -168,6 +175,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [targetSize, setTargetSize] = useState<TargetSize | null>(null);
   const [crop, setCrop] = useState<Crop | null>(null);
   const [format, setFormat] = useState<ExportFormat>('video');
+  /** Of the saved clip, not of the preview. Not kept with the preferences. */
+  const [speed, setSpeed] = useState<SavedSpeed>(100);
+  /** The supported links that were pasted or dropped together. */
+  const [links, setLinks] = useState<string[]>([]);
   const [playbackRate, setPlaybackRate] = useState<PlaybackRate>(1);
   const [abLoop, setAbLoop] = useState(false);
   const [playing, setPlaying] = useState(false);
@@ -262,10 +273,13 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const isSound = format === 'm4a' || format === 'mp3';
   const activeTargetSize = isVideo && cut === 'precise' ? targetSize : null;
   const activeCrop = isVideo && cut === 'precise' ? crop : null;
+  const activeSpeed = savedSpeed(format, cut, speed);
   const canNormalize = isSound || (isVideo && cut === 'precise');
+  // The limits are those of the saved file.
+  const clipLengthMs = rangeValid ? outputLengthMs(outMs - inMs, activeSpeed) : 0;
   const isTooLongForTarget =
-    rangeValid && activeTargetSize !== null && outMs - inMs > targetSizeMaxMs(activeTargetSize);
-  const isTooLongForGif = rangeValid && format === 'gif' && outMs - inMs > GIF_MAX_MS;
+    activeTargetSize !== null && clipLengthMs > targetSizeMaxMs(activeTargetSize);
+  const isTooLongForGif = format === 'gif' && clipLengthMs > GIF_MAX_MS;
   const canExportClip = rangeValid && !isTooLongForTarget && !isTooLongForGif;
   const isTooLongForWorkbench = rangeValid && outMs - inMs > MAX_BOARD_CLIP_MS;
   const canSendToWorkbench = rangeValid && !isTooLongForWorkbench;
@@ -285,6 +299,27 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       prefs: { cut: nextCut, quality: nextQuality, copy_when_done: copyWhenDoneRef.current },
     });
   }, []);
+
+  const resetSpeed = useCallback(() => {
+    if (speed === 100) return;
+    setSpeed(100);
+    setPlaybackRate(1);
+  }, [speed]);
+  const chooseCut = useCallback(
+    (next: Cut) => {
+      persistPrefs(next, quality);
+      if (next === 'fast') resetSpeed();
+    },
+    [persistPrefs, quality, resetSpeed],
+  );
+
+  const chooseSpeed = (next: SavedSpeed) => {
+    setSpeed(next);
+    // Only an encoded picture can change its speed.
+    if (next !== 100 && isVideo && cut === 'fast') persistPrefs('precise', quality);
+    // Once, so that another playback speed can be chosen afterwards.
+    setPlaybackRate((next / 100) as PlaybackRate);
+  };
 
   const cancelPendingPreview = useCallback(() => {
     const prevJobId = activePreviewJobIdRef.current;
@@ -488,6 +523,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       setTargetSize(sent.targetSize);
       setCrop(sent.crop);
       setNormalizeLoudness(sent.normalizeLoudness);
+      setSpeed(sent.speedPct);
       setStartText(formatTime(sent.inMs));
       setEndText(formatTime(sent.outMs));
     },
@@ -508,6 +544,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       setErrorCode(null);
       setNotice(null);
       setPendingSwitchUrl(null);
+      // The banner about several links belongs to the first of them.
+      setLinks((prev) => (prev[0] === trimmed ? prev : []));
       setPreviewToken(null);
       notStreamableRef.current = null;
       setPreviewPath(null);
@@ -544,6 +582,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               sourceKey: info.source_key,
             });
         if (!isNewest()) return;
+        if (sourceRef.current?.source_key !== info.source_key) setSpeed(100);
         setSource(info);
         setLastExport((prev) => (prev?.sourceKey === info.source_key ? prev : null));
         // A jump in the old video during the lookup may have shown a part of it again.
@@ -701,6 +740,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           targetSize: fullVideo ? null : activeTargetSize,
           crop: fullVideo ? null : activeCrop,
           format: fullVideo ? 'video' : format,
+          speedPct: fullVideo || activeSpeed === 100 ? null : activeSpeed,
         });
         if (!fullVideo && inMs !== null && outMs !== null) {
           const sent: SentRange = {
@@ -714,12 +754,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             targetSize: activeTargetSize,
             crop: activeCrop,
             normalizeLoudness: canNormalize && normalizeLoudness,
+            speedPct: activeSpeed,
           };
           setSentRanges((prev) => keepNewest(prev, jobId, sent, MAX_SENT_RANGES));
         }
+        const speedPart = activeSpeed === 100 ? '' : ` · ${speedLabel(activeSpeed)}`;
         const range = fullVideo
           ? t.exportFull
-          : `${formatTime(inMs ?? 0)}–${formatTime(outMs ?? 0)}`;
+          : `${formatTime(inMs ?? 0)}–${formatTime(outMs ?? 0)}${speedPart}`;
         setJobLabels((prev) => ({ ...prev, [jobId]: `${source.title} · ${range}` }));
         setLastExport({ jobId, sourceKey: source.source_key });
       } catch (err: unknown) {
@@ -728,6 +770,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     },
     [
       activeCrop,
+      activeSpeed,
       activeTargetSize,
       canNormalize,
       cut,
@@ -1045,7 +1088,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           setPlaybackRate((prev) => stepPlaybackRate(prev, action.delta));
           break;
         case 'toggle_cut_mode':
-          if (isVideo) persistPrefs(cut === 'fast' ? 'precise' : 'fast', quality);
+          if (isVideo) chooseCut(cut === 'fast' ? 'precise' : 'fast');
           break;
         case 'set_in':
           setActiveHandle('in');
@@ -1105,8 +1148,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     hideQuick,
     isVideo,
     nudge,
-    persistPrefs,
-    quality,
+    chooseCut,
     playSelection,
     seekTo,
     selectionPlayback,
@@ -1176,7 +1218,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const showMkvWarning = isVideo && isMkv;
   const qualityValue = quality === 'original' ? 'original' : String(quality.max_short_edge);
   const quickCoverage = aiResult?.coverage?.[0];
-  const hasAdvancedActive = activeTargetSize !== null || (canNormalize && normalizeLoudness);
+  const hasAdvancedActive =
+    activeTargetSize !== null || activeSpeed !== 100 || (canNormalize && normalizeLoudness);
   const activePresetId = isVideo ? matchQuickExportPreset(cut, quality, targetSize) : null;
   const presetLabel = (id: QuickExportPresetId): string => {
     switch (id) {
@@ -1192,6 +1235,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   };
   const applyPreset = (preset: QuickExportPreset) => {
     persistPrefs(preset.cut, preset.quality);
+    if (preset.cut === 'fast') resetSpeed();
     setTargetSize(preset.targetSize);
     setFormat('video');
   };
@@ -1220,9 +1264,11 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     setIsDragOver(false);
     const raw =
       event.dataTransfer.getData('text/uri-list') || event.dataTransfer.getData('text/plain');
-    const urls = extractDroppedUrls(raw, 1);
-    const dropped = urls[0];
+    const found = supportedLinks(raw);
+    // Without a supported link the first one is opened, which then says why it cannot be.
+    const dropped = found[0] ?? extractDroppedUrls(raw, 1)[0];
     if (!dropped) return;
+    setLinks(found);
     if (sourceRef.current && sourceRef.current.url !== dropped.replace(/[?&]t=\d+$/i, '')) {
       setPendingSwitchUrl(dropped);
       return;
@@ -1411,6 +1457,29 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         </div>
       )}
 
+      {links.length > 1 && (
+        <div className="banner">
+          <span role="status">{t.severalLinks.replace('{n}', String(links.length))}</span>
+          <div className="row">
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              onClick={() => {
+                setLinks([]);
+                void invoke('window_open_workbench', { route: 'board', urls: links }).catch(
+                  (err: unknown) => setErrorCode(parseAppError(err)),
+                );
+              }}
+            >
+              {t.openAllInWorkbench}
+            </button>
+            <button type="button" className="btn-sm" onClick={() => setLinks([])}>
+              {t.close}
+            </button>
+          </div>
+        </div>
+      )}
+
       {pastedRanges.pasted && (
         <PastedRangesBar
           key={pastedRanges.pasted.id}
@@ -1441,10 +1510,11 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               (input.selectionStart === 0 && input.selectionEnd === input.value.length);
             if (!replacesAll) return;
             const pasted = event.clipboardData.getData('text/plain');
-            const urls = extractDroppedUrls(pasted, 1);
-            const single = urls[0];
+            const found = supportedLinks(pasted);
+            const single = found[0] ?? extractDroppedUrls(pasted, 1)[0];
             if (!single) return;
             event.preventDefault();
+            setLinks(found);
             setUrlInput(single);
             if (probingId) return;
             const cleanSingle = single.replace(/[?&]t=\d+$/i, '');
@@ -1878,14 +1948,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                   <button
                     type="button"
                     className={`segmented-btn ${cut === 'fast' ? 'segmented-active' : ''}`}
-                    onClick={() => persistPrefs('fast', quality)}
+                    onClick={() => chooseCut('fast')}
                   >
                     {t.cutFast}
                   </button>
                   <button
                     type="button"
                     className={`segmented-btn ${cut === 'precise' ? 'segmented-active' : ''}`}
-                    onClick={() => persistPrefs('precise', quality)}
+                    onClick={() => chooseCut('precise')}
                   >
                     {t.cutPrecise}
                   </button>
@@ -1970,6 +2040,19 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                   <span>{t.copyWhenDone}</span>
                 </label>
                 {isVideo && cut === 'fast' && <p className="muted">{t.cutFastHint}</p>}
+                <div className="row wrap row-tight">
+                  <span className="field-label">{t.savedSpeed}</span>
+                  {SAVED_SPEEDS.map((pct) => (
+                    <button
+                      key={pct}
+                      type="button"
+                      className={`pill-btn mono ${activeSpeed === pct ? 'pill-active' : ''}`}
+                      onClick={() => chooseSpeed(pct)}
+                    >
+                      {speedLabel(pct)}
+                    </button>
+                  ))}
+                </div>
                 {canNormalize && (
                   <div className="row wrap">
                     {isVideo && (
@@ -2289,7 +2372,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           os={bootstrap.os}
           locale={bootstrap.locale}
           t={t}
-          range={rangeSummary(inMs, outMs)}
+          range={rangeSummary(inMs, outMs, activeSpeed, t.lengthAtSpeed)}
           reason={bar.block && blockReasons[bar.block]}
           job={bar.job}
           jobLabel={bar.job ? jobLabels[bar.job.job.job_id] : undefined}

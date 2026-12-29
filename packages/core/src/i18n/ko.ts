@@ -51,6 +51,10 @@ export const ko: MessageCatalog = {
   targetSizeHint:
     '두 번에 나눠 인코딩해 파일을 이 크기 아래로 맞춥니다. 긴 구간은 해상도를 낮춥니다.',
   targetSizeTooLong: '이 파일 크기로 만들기에는 구간이 너무 깁니다. 최대 길이:',
+  savedSpeed: '저장할 클립 속도',
+  lengthAtSpeed: '{speed} 적용 {length}',
+  severalLinks: '링크 {n}개 중 첫 번째만 여기서 엽니다.',
+  openAllInWorkbench: '워크벤치에서 모두 열기',
   exportClip: '내보내기',
   exportBarLabel: '선택 구간과 내보내기',
   barInvalidRange: '시작·끝 시간을 확인하세요.',

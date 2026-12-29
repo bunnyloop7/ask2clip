@@ -11,13 +11,15 @@ use ask2clip_core::dto::ErrorCode;
 use ask2clip_core::edl::Fit;
 use ask2clip_core::engine::Args;
 use ask2clip_core::engine::failure::{Private, Stage, ffmpeg_error};
-use ask2clip_core::engine::ffmpeg::{self, Canvas, ClipLength, Color, Encoder, Fades, Source};
+use ask2clip_core::engine::ffmpeg::{
+    self, Canvas, ClipLength, Color, Encoder, Fades, SoundCodec, Source,
+};
 use ask2clip_core::engine::ffprobe::{self, MediaInfo, StreamKind, VideoStream};
 use ask2clip_core::engine::progress::{EncodeProgress, Encoded};
 use ask2clip_core::geometry::display_ratio;
 use ask2clip_core::media_pipeline::extract_preview_waveform;
 use ask2clip_core::process::{CancelToken, Finished, Running};
-use ask2clip_core::time::{FrameRate, PreciseCut, precise_cut};
+use ask2clip_core::time::{FrameRate, PreciseCut, Speed, precise_cut};
 
 const X264: Encoder = Encoder::Libx264;
 const SECOND: i64 = 1_000_000;
@@ -768,6 +770,122 @@ fn a_join_in_the_middle_of_a_wave_does_not_click() {
     for (plain, faded) in plain.iter().zip(&faded) {
         assert_eq!(faded.len(), 48_000);
         assert_eq!(plain[240..47_760], faded[240..47_760]);
+    }
+}
+
+/// The sound of a file as mono samples at 48 kHz.
+fn samples(file: &Path) -> Vec<i16> {
+    let mut decode = Command::new("ffmpeg");
+    decode.args(["-v", "error", "-i"]).arg(file);
+    decode.args([
+        "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
+    ]);
+    let bytes = decode.output().unwrap().stdout;
+    let (samples, _) = bytes.as_chunks::<2>();
+    samples.iter().map(|&two| i16::from_le_bytes(two)).collect()
+}
+
+/// Where the middle of the tone in `sound` is, and how often it swings per second.
+fn tone_middle_and_pitch(sound: &[i16]) -> (i64, f64) {
+    let is_loud = |s: &i16| s.unsigned_abs() > 3000;
+    let start = sound.iter().position(is_loud).unwrap();
+    let end = sound.iter().rposition(is_loud).unwrap();
+    // Away from both ends of the tone.
+    let steady = &sound[start + 2400..end - 2400];
+    let rises: Vec<_> = steady
+        .windows(2)
+        .enumerate()
+        .filter(|(_, two)| two[0] < 0 && two[1] >= 0)
+        .map(|(at, _)| at)
+        .collect();
+    let span = rises[rises.len() - 1] - rises[0];
+    let pitch = (rises.len() - 1) as f64 * 48_000.0 / span as f64;
+    ((start + end) as i64 / 2 * SECOND / 48_000, pitch)
+}
+
+/// Three seconds at 30 frames per second, with a tone of 440 Hz from 1.0 to 1.5 seconds.
+fn marked_source(dir: &Path) -> Media {
+    let file = dir.join("marked.mp4");
+    let picture = "nullsrc=s=320x180:r=30:d=3,format=yuv420p,\
+        geq=lum='16+mod(N*7,211)':cb=128:cr=128,\
+        setparams=colorspace=bt709:color_trc=bt709:color_primaries=bt709:range=tv";
+    let tone = "aevalsrc='between(t,1,1.5)*0.5*sin(2*PI*440*t)':s=48000:d=3";
+    let status = Command::new(find("ffmpeg"))
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", picture])
+        .args(["-f", "lavfi", "-i", tone])
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "12"])
+        .args(["-c:a", "aac", "-b:a", "128k"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    Media::open(file)
+}
+
+#[test]
+fn another_speed_keeps_picture_and_sound_together_and_the_pitch() {
+    let job = job("speed");
+    let source = marked_source(&job);
+    let cut = source.plan((0, 2000)).unwrap();
+    assert_eq!((cut.frames, cut.length_us), (60, 2_000_000));
+    for (pct, frames, length_us) in [(200, 30, 1_000_000), (50, 120, 4_000_000)] {
+        let speed = Speed::new(pct).unwrap();
+        let output = job.join(format!("{pct}.mp4"));
+        let retimed = source.source().at_speed(&source.info, speed);
+        let done = ffmpeg_run(ffmpeg::precise_cut(&retimed, &cut, X264, &output));
+        let out_time = done.out_time_us as i64;
+        assert_near(out_time, length_us as i64, 100_000, "progress");
+
+        let result = check_encoded(output.clone(), true, frames, length_us);
+        assert_eq!(result.video().average_rate, (30, 1), "{pct}");
+        // Every picture tells which frame of the source it is.
+        let shown: Vec<_> = (0..frames as usize)
+            .map(|n| source.levels[n * pct as usize / 100])
+            .collect();
+        assert_same_pictures(&result.levels, &shown);
+        for (n, &time) in result.times.iter().enumerate() {
+            assert_near(time, n as i64 * SECOND / 30, 20, "frame time");
+        }
+
+        let sound_only = job.join(format!("{pct}.m4a"));
+        ffmpeg_run(ffmpeg::sound(
+            &source.file,
+            0,
+            cut.length_us,
+            speed,
+            SoundCodec::Aac,
+            None,
+            &sound_only,
+        ));
+        // The middle of the tone was 1.25 seconds into the source.
+        let expected = SECOND * 125 / i64::from(pct);
+        for file in [&output, &sound_only] {
+            let sound = samples(file);
+            let (middle, pitch) = tone_middle_and_pitch(&sound);
+            assert_near(middle, expected, SECOND / 30, "middle of the tone");
+            assert!((pitch - 440.0).abs() <= 8.8, "{pct}: {pitch} Hz");
+            let length = sound.len() as i64 * SECOND / 48_000;
+            assert_near(length, length_us as i64, SECOND / 20, "length");
+        }
+    }
+}
+
+#[test]
+fn a_picture_that_stays_for_long_can_change_its_speed() {
+    let source = Media::test("slides.mp4");
+    let job = job("speed-held");
+    let cut = source.plan((400, 1400)).unwrap();
+    assert!(cut.held.is_some());
+    for (pct, frames) in [(200, 15), (50, 60)] {
+        let retimed = source
+            .source()
+            .at_speed(&source.info, Speed::new(pct).unwrap());
+        let output = job.join(format!("{pct}.mp4"));
+        ffmpeg_run(ffmpeg::precise_cut(&retimed, &cut, X264, &output));
+        let length_us = frames * 1_000_000 / 30;
+        let result = check_encoded(output, true, frames, length_us);
+        let still = vec![source.levels[0]; frames as usize];
+        assert_same_pictures(&result.levels, &still);
     }
 }
 

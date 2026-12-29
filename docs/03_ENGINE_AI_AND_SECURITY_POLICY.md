@@ -43,7 +43,7 @@
 | --- | --- |
 | 실행 파일 형식 | **Windows**: `.cmd`/`.bat`/`.ps1` 래퍼(npm·Scoop 등의 심 포함)는 거부한다(`cmd.exe` 인자 재해석으로 인자 주입 위험). 심볼릭 링크는 실제 대상까지 따라가 네이티브 `.exe`인지 확인하며, 거부(`TOOL_REJECTED_SHIM`) 시 공식 네이티브 설치 경로 또는 `.exe` 직접 지정을 안내한다. **macOS**: Mach-O 실행 파일 또는 셔뱅 스크립트를 허용한다(`execve`는 인자를 다시 해석하지 않는다). 누구나 쓸 수 있는 파일·폴더에 있는 실행 파일은 변조 위험으로 거부한다 |
 | 버전 | `yt-dlp --version`, `ffmpeg -version`, `ffprobe -version`, `deno --version` |
-| 기능 프로브 | `yt-dlp --help`에 `--js-runtimes`, `--download-sections`, `--downloader-args`, `--format-sort`, `--ignore-config`, `--no-plugin-dirs`, `--no-remote-components`가 모두 있어야 한다. `ffmpeg -filters`로 `scale`·`pad`·`crop`·`boxblur`·`overlay`·`fps`·`split`·`setsar`·`setparams`·`format`·`tpad`·`trim`·`aresample`·`aformat`·`apad`·`atrim`·`anullsrc`·`setpts`·`asetpts` 존재를 확인한다. `zscale`·`tonemap`은 HDR 소스의 정밀 컷·합본에만 필요하므로 없으면 그 기능만 제한한다. `freezedetect`·`blackdetect`·`astats`·`silencedetect`는 경고용 출력 검사에만 쓰므로 없으면 해당 QC 항목을 `skipped(filter_missing)`로 기록한다. `ffmpeg -h protocol=http`에 `-request_size`가 있는지도 확인하며, 없어도 기능은 제한하지 않는다 |
+| 기능 프로브 | `yt-dlp --help`에 `--js-runtimes`, `--download-sections`, `--downloader-args`, `--format-sort`, `--ignore-config`, `--no-plugin-dirs`, `--no-remote-components`가 모두 있어야 한다. `ffmpeg -filters`로 `scale`·`pad`·`crop`·`boxblur`·`overlay`·`fps`·`split`·`setsar`·`setparams`·`format`·`tpad`·`trim`·`aresample`·`aformat`·`apad`·`atrim`·`anullsrc`·`setpts`·`asetpts`·`atempo` 존재를 확인한다. `zscale`·`tonemap`은 HDR 소스의 정밀 컷·합본에만 필요하므로 없으면 그 기능만 제한한다. `freezedetect`·`blackdetect`·`astats`·`silencedetect`는 경고용 출력 검사에만 쓰므로 없으면 해당 QC 항목을 `skipped(filter_missing)`로 기록한다. `ffmpeg -h protocol=http`에 `-request_size`가 있는지도 확인하며, 없어도 기능은 제한하지 않는다 |
 | 인코더 시험 | `ffmpeg -encoders`에 보이는 H.264 인코더마다 0.5초 합성 영상을 실제로 인코딩해 본다. 성공한 것만 사용 가능으로 기록한다. 도구 지문이나 GPU 드라이버가 바뀌면 다시 시험한다 |
 | 지문 | SHA-256 + 크기 + 수정 시각 + 버전. 바뀌면 캐시된 상태를 무효화하고 무료 진단을 다시 한다 |
 
@@ -196,6 +196,10 @@
 - `VF-S` = `setpts=PTS-STARTPTS,fps=<fps>,trim=start=<OFF>,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=5,trim=end_frame=<N>,` + `VF`, `AF-S` = `atrim=start=<OFF>,asetpts=PTS-STARTPTS,` + `AF`
 - `GIF` = `[<HDR 변환>,]fps=<F>:start_time=0,tpad=stop_mode=clone:stop=5,trim=end_frame=<N>,scale=<W:H와 색 변환>,setsar=1,<setparams>,format=bgra,split[all][some];[some]fps=3,palettegen[palette];[all][palette]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle`. 길이는 입력에서 제한한다. 결과에 `-t`를 넣으면 `palettegen`이 구간 뒤의 화면까지 읽어 느려지고 색이 나빠진다(문서 04 §6.15).
 - `PNG` = `[crop=<W>:<H>:<X>:<Y>,][<HDR 변환>,]scale=<W:H와 색 변환>,setsar=1,format=rgb24,setparams=color_primaries=unknown:color_trc=unknown`. 색 태그가 없는 그림은 어느 뷰어에서나 같은 색으로 보인다.
+- 저장 속도가 1배가 아니면(문서 02 §6.1) 다음과 같이 바꾼다. `<길이>`는 결과 길이, `<구간>`은 원본 구간 길이, `<M>`은 결과 프레임 수다.
+  - 정밀 컷: `VF`나 `VF-S`의 `trim=end_frame=<N>` 바로 뒤에 `setpts=(PTS-STARTPTS)*100/<speed_pct>,fps=<fps>,tpad=stop_mode=clone:stop=5,trim=end_frame=<M>,`를 넣는다.
+  - 정밀 컷과 소리의 `AF`: `aresample=async=1:first_pts=0,apad=whole_dur=<구간>,atrim=duration=<구간>,asetpts=PTS-STARTPTS,atempo=<배속>,[<음량 정규화>,aresample=48000,]apad=whole_dur=<길이>,atrim=duration=<길이>,asetpts=PTS-STARTPTS`
+  - `GIF`: `fps` 앞에 `setpts=(PTS-STARTPTS)*100/<speed_pct>,`를 넣고 `N`은 결과 길이로 센다. 입력의 `-t`는 원본 구간 길이 그대로다.
 - `list.txt`에는 클립마다 `file 'clip_NNN.mov'`와 `duration <초, 소수 6자리>` 두 줄을 쓴다.
 - `FIT`·`POST`·`AUD`와 프레임 간격이 넓은 소스의 Stage B 변형은 문서 02 §6.2를 따른다.
 - 소리가 없는 소스의 개별 내보내기에서는 `-af`와 `-c:a` 인자를 뺀다.

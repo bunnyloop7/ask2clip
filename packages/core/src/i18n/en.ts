@@ -49,6 +49,10 @@ export const en = {
   targetSizeHint:
     'Encodes in two passes so that the file stays below this size. Long clips get a smaller picture.',
   targetSizeTooLong: 'The clip is too long for this file size. Longest clip:',
+  savedSpeed: 'Speed of the saved clip',
+  lengthAtSpeed: '{length} at {speed}',
+  severalLinks: '{n} links. Only the first is open here.',
+  openAllInWorkbench: 'Open all in Workbench',
   exportClip: 'Export',
   exportBarLabel: 'Chosen range and export',
   barInvalidRange: 'Check the start and end times.',

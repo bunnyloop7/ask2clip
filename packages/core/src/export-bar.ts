@@ -1,5 +1,6 @@
 import type { JobSummary } from './generated/contracts';
 import { canRetryJob, hasJobOutput, isJobFinished, wasRetried } from './jobs';
+import { outputLengthMs, speedLabel } from './speed';
 import { formatTime } from './time';
 
 /** Why the chosen range cannot be exported, in the order in which the reasons are named. */
@@ -54,8 +55,21 @@ export function exportBarState({
   return { block, job: { kind: 'failed', job: ended, canRetry } };
 }
 
-/** The range as it stands above the export buttons: start, end and length. */
-export function rangeSummary(inMs: number | null, outMs: number | null): string {
+/**
+ * The range as it stands above the export buttons: start, end and length. At another speed the
+ * length is that of the saved file.
+ */
+export function rangeSummary(
+  inMs: number | null,
+  outMs: number | null,
+  speedPct = 100,
+  atSpeed = '{length} at {speed}',
+): string {
   if (inMs === null || outMs === null) return '—';
-  return `${formatTime(inMs)} – ${formatTime(outMs)} · ${formatTime(Math.max(0, outMs - inMs))}`;
+  const length = formatTime(outputLengthMs(Math.max(0, outMs - inMs), speedPct));
+  const result =
+    speedPct === 100
+      ? length
+      : atSpeed.replace('{length}', length).replace('{speed}', speedLabel(speedPct));
+  return `${formatTime(inMs)} – ${formatTime(outMs)} · ${result}`;
 }

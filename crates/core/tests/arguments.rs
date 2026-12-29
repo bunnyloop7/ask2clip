@@ -16,7 +16,7 @@ use ask2clip_core::engine::ffprobe::{self, StreamKind};
 use ask2clip_core::engine::ytdlp::{Fetch, Pick, YtDlp};
 use ask2clip_core::geometry::CropArea;
 use ask2clip_core::source::SourceUrl;
-use ask2clip_core::time::{FrameRate, HeldFrame, PreciseCut};
+use ask2clip_core::time::{FrameRate, HeldFrame, PreciseCut, Retime, Speed};
 
 type Cases = Vec<(String, Args)>;
 
@@ -167,6 +167,7 @@ fn ffmpeg_cases() -> Cases {
         color: Color::Tagged,
         has_audio: true,
         crop: None,
+        retime: None,
     };
     let silent = Source {
         has_audio: false,
@@ -353,6 +354,7 @@ fn ffmpeg_cases() -> Cases {
                 source.file,
                 10_250_000,
                 5_000_000,
+                Speed::NORMAL,
                 SoundCodec::Aac,
                 None,
                 Path::new("<job>/out.m4a"),
@@ -364,6 +366,7 @@ fn ffmpeg_cases() -> Cases {
                 source.file,
                 10_250_000,
                 5_000_000,
+                Speed::NORMAL,
                 SoundCodec::Mp3,
                 Some("<loudness>"),
                 Path::new("<job>/out.mp3"),
@@ -422,6 +425,57 @@ fn ffmpeg_cases() -> Cases {
             ),
         ]);
     }
+
+    let speed = |pct| Speed::new(pct).unwrap();
+    let retimed = |source: Source<'static>, pct| Source {
+        retime: Retime::new(speed(pct), (30_000, 1001)),
+        ..source
+    };
+    let faster = retimed(source, 200);
+    let slower = retimed(source, 50);
+    let sped_sound = |pct, codec, norm| {
+        ffmpeg::sound(
+            Path::new("<job>/source.mp4"),
+            10_250_000,
+            5_000_000,
+            speed(pct),
+            codec,
+            norm,
+            Path::new("<job>/out.mp3"),
+        )
+    };
+    cases.extend([
+        case(
+            "precise cut, 2x",
+            ffmpeg::precise_cut(&faster, &cut, x264, mp4),
+        ),
+        case(
+            "precise cut, 0.5x, held frame",
+            ffmpeg::precise_cut(&slower, &held, x264, mp4),
+        ),
+        case(
+            "precise cut, 1.25x, no audio",
+            ffmpeg::precise_cut(&retimed(silent, 125), &cut, x264, mp4),
+        ),
+        case(
+            "precise cut, 0.75x, target size, loudness",
+            ffmpeg::precise_cut_within(
+                &retimed(source, 75),
+                &cut,
+                &whole,
+                BudgetPass::Write {
+                    audio_norm_filter: Some("<loudness>"),
+                    output: mp4,
+                },
+            ),
+        ),
+        case(
+            "sound, 1.5x, loudness",
+            sped_sound(150, SoundCodec::Mp3, Some("<loudness>")),
+        ),
+        case("GIF, 2x", gif(&faster)),
+        case("GIF, 0.5x, HDR", gif(&retimed(hdr, 50))),
+    ]);
     cases
 }
 

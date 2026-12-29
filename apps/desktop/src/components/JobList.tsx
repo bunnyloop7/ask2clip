@@ -22,8 +22,8 @@ export interface JobListProps {
   onCopy: (jobId: string) => Promise<boolean>;
   onRetryFailed?: (jobId: string) => Promise<void>;
   onAdjustRange?: (jobId: string) => void;
-  /** The jobs whose range can be adjusted again, by id. */
-  ranges?: Readonly<Record<string, unknown>>;
+  /** The jobs whose range can be adjusted again, by id, with the speed they were saved at. */
+  ranges?: Readonly<Record<string, { speedPct: number }>>;
   /** The job whose file the app has put on the clipboard on its own. */
   autoCopiedJobId?: string | null;
 }
@@ -45,6 +45,7 @@ export function JobList({
       key={job.job_id}
       job={job}
       label={labels?.[job.job_id]}
+      speedPct={ranges?.[job.job_id]?.speedPct}
       clipList={clipLists?.[job.job_id]}
       progress={progressById[job.job_id] ?? null}
       onRetryFailed={wasRetried(job.job_id, jobs) ? undefined : onRetryFailed}

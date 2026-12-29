@@ -59,9 +59,10 @@ pub(crate) fn run(
     let (in_ms, out_ms) = params
         .range
         .ok_or_else(|| error(ErrorCode::RangeInvalid, "this format needs a range"))?;
+    let speed = params.speed;
     if format
         .max_length_ms()
-        .is_some_and(|max| out_ms - in_ms > max)
+        .is_some_and(|max| speed.output_length(out_ms - in_ms) > max)
     {
         return Err(error(
             ErrorCode::RangeInvalid,
@@ -131,6 +132,7 @@ pub(crate) fn run(
     let start_us = i128::from(info.start_us.unwrap_or(0));
     let from_us = u64::try_from(i128::from(in_ms) * 1000 - start_us).unwrap_or(0);
     let length_us = (out_ms - in_ms) * 1000;
+    let output_us = speed.output_length(length_us);
     let extension = format.extension();
     let staged = ctx.workspace_dir().join(format!("staged.{extension}"));
     let codec = match format {
@@ -160,11 +162,20 @@ pub(crate) fn run(
                 )
             })
             .flatten();
-        let args = ffmpeg::sound(&file, from_us, length_us, codec, norm.as_deref(), &staged);
+        let args = ffmpeg::sound(
+            &file,
+            from_us,
+            length_us,
+            speed,
+            codec,
+            norm.as_deref(),
+            &staged,
+        );
         let check = ffmpeg::sound_decode_check(&staged);
-        encode(ctx, &tools.ffmpeg, args, check, length_us)?;
+        encode(ctx, &tools.ffmpeg, args, check, output_us)?;
     } else {
         let source = Source::new(&file, &info)
+            .map(|source| source.at_speed(&info, speed))
             .filter(|source| source.color != Color::Hdr || tools.hdr_available)
             .ok_or_else(|| {
                 error(
@@ -176,7 +187,7 @@ pub(crate) fn run(
     }
 
     let output = probe(ctx, &staged)?;
-    checks.extend(output_checks(&output, codec, length_us));
+    checks.extend(output_checks(&output, codec, output_us));
     if checks.iter().any(|check| check.result == QcResult::Fail) {
         return Err(AppError {
             retryable: true,
@@ -191,7 +202,7 @@ pub(crate) fn run(
         media_path: &staged,
         workspace_dir: ctx.workspace_dir(),
         cancel: ctx.cancel_token(),
-        duration_us: length_us,
+        duration_us: output_us,
         has_audio: codec.is_some(),
         source_has_audio: codec.is_some(),
         missing_qc_filters: &tools.missing_qc_filters,
@@ -246,11 +257,14 @@ fn encode_gif(
     length_us: u64,
     staged: &Path,
 ) -> Result<(), AppError> {
+    let output_us = source
+        .retime
+        .map_or(length_us, |retime| retime.speed.output_length(length_us));
     let mut step = 0;
     while let Some(size) = gif_size(source.shape, source.short_edge, step) {
         let args = ffmpeg::gif(source, from_us, length_us, size, staged);
         let check = ffmpeg::decode_check(staged);
-        encode(ctx, program, args, check, length_us)?;
+        encode(ctx, program, args, check, output_us)?;
         let bytes = fs::metadata(staged).map_or(u64::MAX, |file| file.len());
         if bytes <= GIF_MAX_BYTES {
             return Ok(());
@@ -349,6 +363,7 @@ mod tests {
     use crate::media_pipeline::{quality_format_key, run_quick_export};
     use crate::storage::cache::{CacheKey, CacheKind};
     use crate::storage::now_utc_secs;
+    use crate::time::Speed;
 
     #[test]
     fn gif_sizes_shrink_and_never_grow_beyond_the_source() {
@@ -400,6 +415,17 @@ mod tests {
         range: Option<(u64, u64)>,
         check: impl Fn(Result<Exported, AppError>),
     ) {
+        export_at(name, section, format, range, Speed::NORMAL, check);
+    }
+
+    fn export_at(
+        name: &str,
+        section: &Path,
+        format: ExportFormat,
+        range: Option<(u64, u64)>,
+        speed: Speed,
+        check: impl Fn(Result<Exported, AppError>),
+    ) {
         let mut tools = offline_tools();
         tools.loudnorm_available = true;
         let state = run_job(name, |ctx, cache, paths| {
@@ -429,6 +455,7 @@ mod tests {
                 format,
                 target_size: None,
                 crop: None,
+                speed,
                 normalize_loudness: format == ExportFormat::Mp3,
                 cookie_file: None,
                 output_dir,
@@ -509,6 +536,57 @@ mod tests {
                 assert_eq!(result.err().unwrap().code, ErrorCode::RangeInvalid);
             });
         }
+        let _ = fs::remove_file(section);
+    }
+
+    #[test]
+    fn another_speed_changes_the_length_of_sound_and_gifs() {
+        let sound = "sine=frequency=440:sample_rate=48000:duration=10";
+        let section = make_section("speed_sound", &["-f", "lavfi", "-i", sound]);
+        let speed = |pct| Speed::new(pct).unwrap();
+
+        for (name, format, pct, range, length_us) in [
+            ("m4a_2x", ExportFormat::M4a, 200, (2_000, 8_000), 3_000_000),
+            ("mp3_half", ExportFormat::Mp3, 50, (2_000, 4_000), 4_000_000),
+            ("gif_2x", ExportFormat::Gif, 200, (1_000, 3_000), 1_000_000),
+            ("gif_half", ExportFormat::Gif, 50, (1_000, 2_000), 2_000_000),
+        ] {
+            let range = Some(range);
+            export_at(name, &section, format, range, speed(pct), |result| {
+                let Exported { info, outcome, .. } = result.unwrap();
+                let length = info.duration_us.unwrap();
+                assert!((length - length_us).abs() <= 110_000, "{name}: {length}");
+                // The range stays the one in the source.
+                assert_eq!(outcome.actual_in_ms, range.map(|r| r.0), "{name}");
+                assert_eq!(outcome.actual_out_ms, range.map(|r| r.1), "{name}");
+            });
+        }
+
+        // The limit of a GIF is one of the file: 8 s at half speed are too long.
+        let range = Some((1_000, 9_000));
+        export_at(
+            "gif_slow",
+            &section,
+            ExportFormat::Gif,
+            range,
+            speed(50),
+            |result| {
+                assert_eq!(result.err().unwrap().code, ErrorCode::RangeInvalid);
+            },
+        );
+        // 16 s at double speed are short enough. The cache holds too little for them, so the
+        // export goes on to the download.
+        let range = Some((1_000, 17_000));
+        export_at(
+            "gif_fast",
+            &section,
+            ExportFormat::Gif,
+            range,
+            speed(200),
+            |result| {
+                assert_ne!(result.err().unwrap().code, ErrorCode::RangeInvalid);
+            },
+        );
         let _ = fs::remove_file(section);
     }
 
