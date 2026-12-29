@@ -43,7 +43,9 @@ import {
   type SourceInfo,
   type StoryboardSprite,
   savesAsMkv,
+  selectionPlaySpan,
   snapRangeToCues,
+  snapRangeToSilences,
   stepFrameMs,
   stepPlaybackRate,
   TARGET_SIZES,
@@ -74,6 +76,7 @@ import {
   usePauseOnClose,
   useStreamWaveform,
 } from './useNextPreview';
+import { useSelectionPlayback } from './useSelectionPlayback';
 
 interface DetectResult {
   url?: string;
@@ -236,6 +239,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const isTooLongForWorkbench = rangeValid && outMs - inMs > MAX_BOARD_CLIP_MS;
   const canSendToWorkbench = rangeValid && !isTooLongForWorkbench;
 
+  const selectionPlayback = useSelectionPlayback({
+    videoRef,
+    pendingSeekMsRef,
+    mediaOriginMs,
+    resetKey: `${source?.source_key} ${inMs} ${outMs} ${abLoop}`,
+    onStopped: setCurrentMs,
+  });
+
   const persistPrefs = useCallback((nextCut: Cut, nextQuality: Quality) => {
     setCut(nextCut);
     setQuality(nextQuality);
@@ -304,12 +315,13 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   );
 
   const seekTo = useCallback(
-    (targetMs: number, shouldPlay?: boolean) => {
+    (targetMs: number, shouldPlay?: boolean, keepSelectionStop = false) => {
       if (!source) return;
       const video = videoRef.current;
       const isPlaying = shouldPlay ?? (video !== null && !video.paused);
       const clamped = Math.max(0, Math.min(source.duration_ms, Math.round(targetMs)));
       isScrubbingRef.current = false;
+      if (!keepSelectionStop) selectionPlayback.cancel();
       setCurrentMs(clamped);
       if (
         source.preview_tier === 'L' &&
@@ -363,6 +375,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       previewPath,
       previewWindow,
       requestPreview,
+      selectionPlayback,
       showPreview,
       source,
     ],
@@ -379,13 +392,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         !isTargetInPreviewWindow(clamped, previewWindow, info.duration_ms)
       ) {
         isScrubbingRef.current = true;
+        selectionPlayback.cancel();
         videoRef.current?.pause();
         setCurrentMs(clamped);
         return;
       }
       seekTo(clamped);
     },
-    [previewWindow, seekTo, source],
+    [previewWindow, seekTo, selectionPlayback, source],
   );
 
   const stepFrame = useCallback(
@@ -401,6 +415,36 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     },
     [currentMs, mediaOriginMs, seekTo, source],
   );
+
+  const playSelection = useCallback(
+    (edge: 'in' | 'out' | null) => {
+      if (!source || inMs === null || outMs === null) return;
+      const span = selectionPlaySpan(inMs, Math.min(outMs, source.duration_ms), edge);
+      if (!span) return;
+      selectionPlayback.cancel();
+      seekTo(span.fromMs, true, true);
+      // With the A-B loop on, the whole selection repeats instead.
+      if (!abLoop || edge !== null) selectionPlayback.start(span.fromMs, span.toMs);
+    },
+    [abLoop, inMs, outMs, seekTo, selectionPlayback, source],
+  );
+
+  const snapToPauses = useMemo(() => {
+    if (!source || !waveform || inMs === null || outMs === null) return null;
+    const snapped = snapRangeToSilences(
+      waveform.silences,
+      inMs,
+      outMs,
+      source.duration_ms,
+      waveform,
+    );
+    if (!snapped) return null;
+    return () => {
+      setStartText(formatTime(snapped.inMs));
+      setEndText(formatTime(snapped.outMs));
+      seekTo(activeHandle === 'in' ? snapped.inMs : snapped.outMs);
+    };
+  }, [activeHandle, inMs, outMs, seekTo, source, waveform]);
 
   const loadTranscriptForSource = useCallback(async (info: SourceInfo, langOverride?: string) => {
     const targetLang = langOverride ?? info.subtitles[0]?.lang ?? '';
@@ -645,9 +689,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const hideQuick = useCallback(() => {
     saveDraft();
     playWhenLoadedRef.current = false;
+    selectionPlayback.cancel();
     videoRef.current?.pause();
     void invoke('window_hide_quick');
-  }, [saveDraft]);
+  }, [saveDraft, selectionPlayback]);
 
   const adjustRange = (jobId: string) => {
     const sent = sentRanges[jobId];
@@ -741,6 +786,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         start_ms: event.payload.start_ms,
         end_ms: event.payload.end_ms,
         peaks: event.payload.peaks,
+        silences: event.payload.silences,
       });
     });
     const unlistenJob = listen<JobSummary>('job://state', (event) => {
@@ -774,6 +820,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         previewPendingRef.current = false;
         requestedWindowRef.current = null;
         pendingSeekMsRef.current = null;
+        selectionPlayback.cancel();
         setPreviewLoading(false);
         if (event.payload.state !== 'CANCELLED' && event.payload.error) {
           setErrorCode(event.payload.error.code);
@@ -814,7 +861,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       void unlistenDoctor.then((fn) => fn());
       void unlistenAi.then((fn) => fn());
     };
-  }, [restoreQuickJobs, runDetect, showPreview]);
+  }, [restoreQuickJobs, runDetect, selectionPlayback, showPreview]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -886,12 +933,19 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         case 'toggle_play': {
           const el = videoRef.current;
           if (!el) break;
+          selectionPlayback.cancel();
           if (previewPendingRef.current && pendingSeekMsRef.current !== null) {
             playWhenLoadedRef.current = !playWhenLoadedRef.current;
           } else if (el.paused) void el.play();
           else el.pause();
           break;
         }
+        case 'play_selection':
+          playSelection(action.edgeOnly ? activeHandle : null);
+          break;
+        case 'snap_to_pauses':
+          snapToPauses?.();
+          break;
         case 'seek':
           seekTo(currentMs + action.deltaMs);
           break;
@@ -923,8 +977,11 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     outMs,
     persistPrefs,
     quality,
+    playSelection,
     seekTo,
+    selectionPlayback,
     sendToWorkbench,
+    snapToPauses,
     showShortcuts,
     source,
     startExport,
@@ -1016,9 +1073,13 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   /** Keeps the shown time, the loop and the parts of a long video in step with the player. */
   const followPlayback = (video: HTMLVideoElement, hasEnded = false) => {
     if (!source || pendingSeekMsRef.current !== null || isScrubbingRef.current) return;
+    if (selectionPlayback.stopIfReached(video)) return;
     const ms = mediaOriginMs + Math.round(video.currentTime * 1000);
     setCurrentMs(ms);
-    const loop = abLoop && inMs !== null && outMs !== null ? { in_ms: inMs, out_ms: outMs } : null;
+    const loop =
+      abLoop && !selectionPlayback.isActive() && inMs !== null && outMs !== null
+        ? { in_ms: inMs, out_ms: outMs }
+        : null;
     // `onEnded` follows and knows whether the video was playing.
     if (video.ended && !hasEnded) return;
     if (!hasEnded && loop) {
@@ -1031,7 +1092,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     const jump = nextPlaybackJump(ms, previewWindow, source.duration_ms, loop);
     if (!jump) return;
     if (hasEnded || (ms >= jump.atMs && !video.paused)) {
-      seekTo(jump.targetMs, true);
+      seekTo(jump.targetMs, true, true);
     } else if (
       !video.paused &&
       jump.window &&
@@ -1279,7 +1340,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 wasPlayingRef.current = true;
                 setPlaying(true);
               }}
+              onSeeking={(event) => selectionPlayback.handleSeeking(event.currentTarget)}
               onPause={(event) => {
+                selectionPlayback.handlePause(event.currentTarget);
                 if (!event.currentTarget.ended) wasPlayingRef.current = false;
                 setPlaying(false);
               }}
@@ -1297,6 +1360,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                   source.preview_tier !== 'L' ||
                   isTargetInPreviewWindow(target, previewWindow, source.duration_ms)
                 ) {
+                  selectionPlayback.expectSeek(target);
                   event.currentTarget.currentTime = Math.max(0, (target - mediaOriginMs) / 1000);
                   pendingSeekMsRef.current = null;
                   if (playWhenLoadedRef.current) {
@@ -1374,10 +1438,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               setEndText(formatTime(Math.round(currentMs)));
             }}
             onStepFrame={stepFrame}
-            onPlaySelection={() => {
-              if (inMs === null) return;
-              seekTo(inMs, true);
-            }}
+            onPlaySelection={() => playSelection(null)}
+            onSnapToPauses={snapToPauses}
             onMarkerClick={(marker) => {
               setStartText(formatTime(marker.in_ms));
               setEndText(formatTime(marker.out_ms));

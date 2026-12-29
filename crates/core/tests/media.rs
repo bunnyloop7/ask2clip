@@ -438,6 +438,71 @@ fn waveform_extracts_peaks_and_handles_silent_media() {
     );
 }
 
+/// Mono sound from an FFmpeg source expression. `t` is the time in seconds.
+fn make_sound(dir: &Path, name: &str, expression: &str, seconds: u32) -> PathBuf {
+    let file = dir.join(name);
+    let source = format!("aevalsrc='{expression}':s=48000:d={seconds}");
+    let status = Command::new(find("ffmpeg"))
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", &source])
+        .args(["-c:a", "pcm_s16le"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{source}");
+    file
+}
+
+#[test]
+fn pauses_are_found_in_quiet_and_loud_material() {
+    let dir = job("silences");
+    let ffmpeg = find("ffmpeg");
+    let cancel = CancelToken::default();
+    let find_in = |file: &Path, origin_ms: u64| {
+        extract_preview_waveform(&ffmpeg, file, origin_ms, &dir, &cancel)
+            .map(|wf| wf.silences)
+            .unwrap_or_default()
+    };
+    // Bursts over a faint hiss, with gaps at 1.0-1.6 s, 3.0-3.3 s and 4.5-5.0 s.
+    let gaps = [(1_000, 1_600), (3_000, 3_300), (4_500, 5_000)];
+    let speaking = "(1-between(t,1,1.6)-between(t,3,3.3)-between(t,4.5,5))";
+    for (name, level, hiss) in [("quiet.wav", 0.03, 0.0002), ("loud.wav", 0.8, 0.004)] {
+        let expression = format!("{level}*sin(2*PI*300*t)*{speaking}+{hiss}*(random(0)*2-1)");
+        let file = make_sound(&dir, name, &expression, 6);
+        let found = find_in(&file, 10_000);
+        assert_eq!(found.len(), gaps.len(), "{name}: {found:?}");
+        for (span, (start, end)) in found.iter().zip(gaps) {
+            assert!(
+                span.start_ms.abs_diff(10_000 + start) <= 40,
+                "{name}: {found:?}"
+            );
+            assert!(
+                span.end_ms.abs_diff(10_000 + end) <= 40,
+                "{name}: {found:?}"
+            );
+        }
+    }
+
+    // A gap shorter than 250 ms is none.
+    let short = make_sound(
+        &dir,
+        "short.wav",
+        "0.5*sin(2*PI*300*t)*(1-between(t,1,1.15))",
+        3,
+    );
+    assert_eq!(find_in(&short, 0), []);
+    for level in [0.5, 0.001] {
+        let tone = make_sound(&dir, "tone.wav", &format!("{level}*sin(2*PI*300*t)"), 3);
+        assert_eq!(find_in(&tone, 0), []);
+        fs::remove_file(tone).unwrap();
+    }
+    let still = make_sound(&dir, "still.wav", "0", 3);
+    assert_eq!(find_in(&still, 0), []);
+    assert_eq!(find_in(&Media::test("silent.mp4").file, 0), []);
+
+    cancel.cancel();
+    assert_eq!(find_in(&short, 0), []);
+}
+
 /// Joins parts of the files and checks the row "composite" of docs/02 §6.3.
 fn check_composite(name: &str, encoder: Encoder, canvas: Canvas, clips: &[(&str, (u64, u64))]) {
     let job = job(name);

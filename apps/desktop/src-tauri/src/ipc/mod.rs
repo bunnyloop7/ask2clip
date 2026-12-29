@@ -813,6 +813,7 @@ pub fn prepare_preview(
                         "start_ms": wf.start_ms,
                         "end_ms": wf.end_ms,
                         "peaks": wf.peaks,
+                        "silences": wf.silences,
                     });
                     let _ = app.emit_to(&target_window, "preview://waveform", wf_payload);
                 }

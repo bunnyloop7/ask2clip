@@ -282,4 +282,7 @@ export const zh: MessageCatalog = {
   shortcutRecord: '录制按键',
   shortcutRecording: '请按下组合键…（Esc 取消）',
   waveformLabel: '音频波形',
+  snapToPausesBtn: '对齐到停顿',
+  snapToPausesNone: '起点和终点附近没有停顿',
+  shortcutPlayEdge: '只播放当前手柄一侧的 1.5 秒',
 };

@@ -25,6 +25,7 @@ export interface PreviewWaveformEvent {
   start_ms: number;
   end_ms: number;
   peaks: number[];
+  silences: { start_ms: number; end_ms: number }[];
 }
 
 export interface NextPreview {

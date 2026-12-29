@@ -681,6 +681,15 @@ kbd {
   pointer-events: none;
 }
 
+.timeline-silence {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  background: var(--text-muted);
+  opacity: 0.1;
+  pointer-events: none;
+}
+
 .timeline-heatmap {
   position: absolute;
   inset: 2px 0;

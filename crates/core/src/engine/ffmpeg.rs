@@ -600,12 +600,18 @@ pub fn sound_decode_check(file: &Path) -> Args {
         .with(["-map", "0:a:0", "-f", "null", "-"])
 }
 
-/// Extracts low-rate mono 16-bit PCM to stdout for lightweight timeline waveform display.
+/// Mono comes first because filtering at the source rate costs more than decoding. Sampling at
+/// 8 kHz already cuts everything above the voice band.
+const VOICE_BAND: &str = "aformat=channel_layouts=mono,aresample=8000,highpass=f=85";
+
+/// Extracts low-rate mono 16-bit PCM of the voice band to stdout, for the timeline waveform and
+/// the pauses in it.
 pub fn waveform_pcm(source: &Path, sample_rate: u32, max_seconds: u32) -> Args {
     Args::new(["-nostdin", "-hide_banner", "-v", "error"])
         .option("-i", source)
         .option("-t", max_seconds.to_string())
         .with(["-vn", "-sn", "-dn", "-ac", "1"])
+        .with(["-af", VOICE_BAND])
         .option("-ar", sample_rate.to_string())
         .with(["-f", "s16le", "pipe:1"])
 }
@@ -755,7 +761,7 @@ mod tests {
 
     #[test]
     fn waveform_pcm_uses_fixed_argument_array() {
-        let args = waveform_pcm(Path::new("/media/clip & test.mp4"), 1000, 600);
+        let args = waveform_pcm(Path::new("/media/clip & test.mp4"), 8000, 600);
         let list: Vec<String> = args
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -776,8 +782,10 @@ mod tests {
                 "-dn",
                 "-ac",
                 "1",
+                "-af",
+                "aformat=channel_layouts=mono,aresample=8000,highpass=f=85",
                 "-ar",
-                "1000",
+                "8000",
                 "-f",
                 "s16le",
                 "pipe:1",

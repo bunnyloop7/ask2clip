@@ -30,6 +30,7 @@ export interface TimelineWaveform {
   start_ms: number;
   end_ms: number;
   peaks: readonly number[];
+  silences: readonly { start_ms: number; end_ms: number }[];
 }
 
 export interface TrimTimelineProps {
@@ -58,6 +59,8 @@ export interface TrimTimelineProps {
   onSetOut?: () => void;
   onStepFrame?: (delta: -1 | 1) => void;
   onPlaySelection?: () => void;
+  /** `null` if no pause is near either edge. */
+  onSnapToPauses?: (() => void) | null;
 }
 
 export function mediaUrlForToken(os: Os, token: string): string {
@@ -89,6 +92,7 @@ export function TrimTimeline({
   onSetOut,
   onStepFrame,
   onPlaySelection,
+  onSnapToPauses,
 }: TrimTimelineProps) {
   const trackRef = useRef<HTMLElement | null>(null);
   const isDraggingRef = useRef(false);
@@ -131,6 +135,17 @@ export function TrimTimeline({
     if (isDraggingRef.current) return;
     setView((prev) => followTimelinePosition(prev, safeDuration, previousMs, clampedCurrent));
   }, [clampedCurrent, safeDuration]);
+
+  const [trackWidth, setTrackWidth] = useState(0);
+  useEffect(() => {
+    const track = trackRef.current;
+    if (!track) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setTrackWidth(entry.contentRect.width);
+    });
+    observer.observe(track);
+    return () => observer.disconnect();
+  }, []);
 
   // React listens for the wheel passively, so it could not keep the page from scrolling.
   useEffect(() => {
@@ -369,10 +384,21 @@ export function TrimTimeline({
             <button
               type="button"
               className="pill-btn"
-              title={t.playSelectionBtn}
+              title={`${t.playSelectionBtn} (P)`}
               onClick={onPlaySelection}
             >
               {t.playSelectionBtn}
+            </button>
+          )}
+          {onSnapToPauses !== undefined && (
+            <button
+              type="button"
+              className="pill-btn"
+              title={onSnapToPauses ? `${t.snapToPausesBtn} (S)` : t.snapToPausesNone}
+              disabled={!onSnapToPauses}
+              onClick={onSnapToPauses ?? undefined}
+            >
+              {t.snapToPausesBtn}
             </button>
           )}
         </div>
@@ -427,6 +453,21 @@ export function TrimTimeline({
         onPointerMove={onTrackPointerMove}
         onPointerLeave={() => setHoverMs(null)}
       >
+        {waveform?.silences
+          .filter(
+            (span) =>
+              span.end_ms > view.startMs &&
+              span.start_ms < view.endMs &&
+              ((span.end_ms - span.start_ms) / viewSpan) * trackWidth >= 2,
+          )
+          .map((span) => (
+            <div
+              key={span.start_ms}
+              className="timeline-silence"
+              style={{ left: toPct(span.start_ms), width: toWidth(span.start_ms, span.end_ms) }}
+            />
+          ))}
+
         {waveform && waveform.peaks.length > 0 && waveform.end_ms > waveform.start_ms && (
           <svg
             viewBox="0 0 200 36"

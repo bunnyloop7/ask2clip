@@ -22,6 +22,8 @@ export type ShortcutAction =
   | { kind: 'set_out' }
   | { kind: 'nudge_handle'; deltaMs: number }
   | { kind: 'toggle_ab_loop' }
+  | { kind: 'play_selection'; edgeOnly: boolean }
+  | { kind: 'snap_to_pauses' }
   | { kind: 'step_playback_rate'; delta: -1 | 1 }
   | { kind: 'toggle_cut_mode' }
   | { kind: 'send_to_workbench' }
@@ -110,6 +112,8 @@ export function resolveShortcut(
         return { kind: 'step_playback_rate', delta: 1 };
       case 'Slash':
         return { kind: 'toggle_shortcuts_help' };
+      case 'KeyP':
+        return { kind: 'play_selection', edgeOnly: true };
       default:
         return null;
     }
@@ -136,6 +140,10 @@ export function resolveShortcut(
       return { kind: 'nudge_handle', deltaMs: 100 };
     case 'KeyL':
       return { kind: 'toggle_ab_loop' };
+    case 'KeyP':
+      return { kind: 'play_selection', edgeOnly: false };
+    case 'KeyS':
+      return { kind: 'snap_to_pauses' };
     case 'KeyC':
       return scope === 'quick' ? { kind: 'toggle_cut_mode' } : null;
     case 'KeyW':

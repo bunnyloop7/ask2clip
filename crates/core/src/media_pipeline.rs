@@ -41,10 +41,16 @@ use crate::time::{PreciseCut, SourceFrame, TimeBase, precise_cut};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const LOUDNESS_MEASURE_TIMEOUT: Duration = Duration::from_secs(60);
 const WAVEFORM_TIMEOUT: Duration = Duration::from_secs(8);
-const WAVEFORM_SAMPLE_RATE: u32 = 1_000;
+const WAVEFORM_SAMPLE_RATE: u32 = 8_000;
 const WAVEFORM_MAX_SECS: u32 = 600;
 const WAVEFORM_BUCKETS: usize = 200;
 const WAVEFORM_SILENCE_FLOOR: u16 = 64;
+const SILENCE_WINDOW_MS: u64 = 10;
+const MIN_SILENCE_MS: u64 = 250;
+const MAX_SILENCES: usize = 2_000;
+/// How far below the mean level a pause lies, and the range that this may give, in dBFS.
+const SILENCE_BELOW_MEAN_DB: f64 = 12.0;
+const SILENCE_THRESHOLD_DB: (f64, f64) = (-50.0, -28.0);
 /// Also has to cover the start of a file and the last pass over it, which show no progress.
 const FFMPEG_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// About one minute of libx264 on a common desktop processor.
@@ -272,6 +278,13 @@ pub struct WaveformData {
     pub start_ms: u64,
     pub end_ms: u64,
     pub peaks: Vec<u16>,
+    pub silences: Vec<SilentSpan>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SilentSpan {
+    pub start_ms: u64,
+    pub end_ms: u64,
 }
 
 /// Downsamples signed 16-bit little-endian mono PCM into normalized `0..=1000` peaks.
@@ -306,6 +319,51 @@ pub fn bucket_pcm_s16le(pcm: &[u8], buckets: usize) -> Vec<u16> {
     raw.into_iter()
         .map(|peak| ((u32::from(peak) * 1000) / u32::from(max_peak)).min(1000) as u16)
         .collect()
+}
+
+/// Pauses in signed 16-bit little-endian mono PCM, on the clock that starts at `start_ms`. The
+/// threshold follows the mean level, because loudness differs a lot between videos.
+fn find_silences(pcm: &[u8], sample_rate: u32, start_ms: u64) -> Vec<SilentSpan> {
+    let window = (u64::from(sample_rate) * SILENCE_WINDOW_MS / 1_000).max(1) as usize;
+    let energies: Vec<(f64, usize)> = pcm
+        .chunks(window * 2)
+        .map(|chunk| {
+            let squares = chunk.as_chunks::<2>().0.iter().map(|&pair| {
+                let sample = f64::from(i16::from_le_bytes(pair)) / 32_768.0;
+                sample * sample
+            });
+            (squares.sum(), chunk.len() / 2)
+        })
+        .collect();
+    let samples = pcm.len() / 2;
+    let mean = energies.iter().map(|(sum, _)| sum).sum::<f64>() / samples.max(1) as f64;
+    let (low, high) = SILENCE_THRESHOLD_DB;
+    let threshold_db = (10.0 * mean.log10() - SILENCE_BELOW_MEAN_DB).clamp(low, high);
+    let threshold = 10f64.powf(threshold_db / 10.0);
+    let is_quiet = |&(sum, count): &(f64, usize)| sum < threshold * count as f64;
+    // Without any sound above the threshold there is no speech to pause in.
+    if energies.iter().all(is_quiet) {
+        return Vec::new();
+    }
+
+    let audio_ms = (samples as u64 * 1_000).div_ceil(u64::from(sample_rate.max(1)));
+    let mut silences = Vec::new();
+    let mut from = None;
+    for index in 0..=energies.len() {
+        let at = (index as u64 * SILENCE_WINDOW_MS).min(audio_ms);
+        if energies.get(index).is_some_and(is_quiet) {
+            from.get_or_insert(at);
+        } else if let Some(from) = from.take()
+            && at - from >= MIN_SILENCE_MS
+        {
+            silences.push(SilentSpan {
+                start_ms: start_ms.saturating_add(from),
+                end_ms: start_ms.saturating_add(at),
+            });
+        }
+    }
+    silences.truncate(MAX_SILENCES);
+    silences
 }
 
 /// Extracts normalized audio amplitude peaks from a prepared local preview file.
@@ -347,6 +405,7 @@ pub fn extract_preview_waveform(
         start_ms,
         end_ms: start_ms.saturating_add(audio_ms),
         peaks,
+        silences: find_silences(&finished.stdout, WAVEFORM_SAMPLE_RATE, start_ms),
     })
 }
 

@@ -480,6 +480,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `job://progress` | `{ job_id, item_index, stage, pct?, bytes?, eta_s? }` (초당 최대 10회) |
 | `edl://changed` | `{ rev }` |
 | `preview://ready` | `{ source_key, media_token, path: native \| proxy \| stream, window?, media_origin_ms }`. `media_origin_ms`는 미디어 0초에 해당하는 원본 시각이며, UI는 이 값으로만 원본 시각을 계산한다 |
+| `preview://waveform` | `{ job_id, source_key, start_ms, end_ms, peaks, silences }`. 로컬 미리보기 파일이 준비된 뒤 온다. `peaks`는 0~1000, `silences`는 250ms 이상 말이 멈춘 구간 `{ start_ms, end_ms }`(원본 시각, 정렬·비중첩, 최대 2,000개)이다. 85Hz 이상을 8kHz 모노로 한 번 디코드해 10ms RMS로 판정하고, 문턱은 평균 음량 −12dB(−50~−28 dBFS)다. 소리가 없거나 계속 이어지면 비어 있다 |
 | `ai://state` | `{ request_id, state, dropped_count?, outcome_uncertain? }` |
 | `doctor://changed` | 도구 상태 변경 |
 | `shortcut://failed` | 등록 실패 사유 |

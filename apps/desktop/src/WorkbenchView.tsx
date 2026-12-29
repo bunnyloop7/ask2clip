@@ -10,6 +10,7 @@ import {
   type ClipEdl,
   type Cue,
   type Cut,
+  clampClipRange,
   describeCompositeOutput,
   extractDroppedUrls,
   type Fit,
@@ -43,7 +44,9 @@ import {
   type ShortcutTargetKind,
   type SourceInfo,
   type StoryboardSprite,
+  selectionPlaySpan,
   snapRangeToCues,
+  snapRangeToSilences,
   stepFrameMs,
   stepPlaybackRate,
   type ToolReport,
@@ -66,6 +69,7 @@ import {
   usePauseOnClose,
   useStreamWaveform,
 } from './useNextPreview';
+import { useSelectionPlayback } from './useSelectionPlayback';
 
 type WorkbenchTab = 'board' | 'onboarding' | 'settings' | 'doctor' | 'about';
 
@@ -257,6 +261,21 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     return board.edl.clips.find((c) => c.clip_id === selectedClipId) ?? null;
   }, [board, selectedClipId]);
 
+  const activeClipRange =
+    clipDraftRange ??
+    (selectedClip ? { inMs: selectedClip.in_ms, outMs: selectedClip.out_ms } : null);
+  const effectiveInMs = activeClipRange?.inMs ?? 0;
+  const effectiveOutMs =
+    activeClipRange?.outMs ?? (selectedSource ? Math.min(selectedSource.duration_ms, 30_000) : 0);
+
+  const selectionPlayback = useSelectionPlayback({
+    videoRef,
+    pendingSeekMsRef,
+    mediaOriginMs,
+    resetKey: `${selectedSourceKey} ${effectiveInMs} ${effectiveOutMs} ${abLoop}`,
+    onStopped: setCurrentMs,
+  });
+
   const loadBoard = useCallback(async () => {
     try {
       const view = await invoke<BoardView>('edl_get_board');
@@ -379,13 +398,14 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   );
 
   const seekTo = useCallback(
-    (targetMs: number, shouldPlay?: boolean) => {
+    (targetMs: number, shouldPlay?: boolean, keepSelectionStop = false) => {
       const info = selectedSourceRef.current;
       if (!info) return;
       const video = videoRef.current;
       const isPlaying = shouldPlay ?? (video !== null && !video.paused);
       const clamped = Math.max(0, Math.min(info.duration_ms, Math.round(targetMs)));
       isScrubbingRef.current = false;
+      if (!keepSelectionStop) selectionPlayback.cancel();
       setCurrentMs(clamped);
       if (
         info.preview_tier === 'L' &&
@@ -439,6 +459,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       previewPath,
       previewWindow,
       requestPreview,
+      selectionPlayback,
       showPreview,
     ],
   );
@@ -454,13 +475,14 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         !isTargetInPreviewWindow(clamped, previewWindow, info.duration_ms)
       ) {
         isScrubbingRef.current = true;
+        selectionPlayback.cancel();
         videoRef.current?.pause();
         setCurrentMs(clamped);
         return;
       }
       seekTo(clamped);
     },
-    [previewWindow, seekTo],
+    [previewWindow, seekTo, selectionPlayback],
   );
 
   const stepFrame = useCallback(
@@ -738,6 +760,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         start_ms: event.payload.start_ms,
         end_ms: event.payload.end_ms,
         peaks: event.payload.peaks,
+        silences: event.payload.silences,
       });
     });
     const unlistenJob = listen<JobSummary>('job://state', (event) => {
@@ -767,6 +790,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         previewPendingRef.current = false;
         requestedWindowRef.current = null;
         pendingSeekMsRef.current = null;
+        selectionPlayback.cancel();
         setPreviewLoading(false);
       }
     });
@@ -813,13 +837,70 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       void unlistenProg.then((fn) => fn());
       void unlistenAi.then((fn) => fn());
     };
-  }, [loadBoard, loadJobs, loadSettings, runDoctor, showPreview]);
+  }, [loadBoard, loadJobs, loadSettings, runDoctor, selectionPlayback, showPreview]);
 
   useEffect(() => {
     if (videoRef.current) {
       videoRef.current.playbackRate = playbackRate;
     }
   }, [playbackRate]);
+
+  const hasClipRange = activeClipRange !== null;
+  const playSelection = useCallback(
+    (edge: 'in' | 'out' | null) => {
+      if (!selectedSource) return;
+      const endMs = Math.min(effectiveOutMs, selectedSource.duration_ms);
+      const span = selectionPlaySpan(effectiveInMs, endMs, edge);
+      if (!span) return;
+      selectionPlayback.cancel();
+      seekTo(span.fromMs, true, true);
+      // With the A-B loop on, a selected clip repeats instead.
+      if (!abLoop || !hasClipRange || edge !== null) {
+        selectionPlayback.start(span.fromMs, span.toMs);
+      }
+    },
+    [
+      abLoop,
+      effectiveInMs,
+      effectiveOutMs,
+      hasClipRange,
+      seekTo,
+      selectedSource,
+      selectionPlayback,
+    ],
+  );
+
+  const snapToPauses = useMemo(() => {
+    if (!selectedSource || !waveform) return null;
+    const durationMs = selectedSource.duration_ms;
+    const snapped = snapRangeToSilences(
+      waveform.silences,
+      effectiveInMs,
+      effectiveOutMs,
+      durationMs,
+      waveform,
+    );
+    const next =
+      snapped && clampClipRange(snapped.inMs, snapped.outMs, durationMs, MAX_BOARD_CLIP_MS);
+    if (!next) return null;
+    return () => {
+      const range = { inMs: next.inMs, outMs: next.outMs };
+      setClipDraftRange(range);
+      // An unchanged range would only add an empty undo step.
+      const isSame = range.inMs === effectiveInMs && range.outMs === effectiveOutMs;
+      if (selectedClip && !isSame) commitClipRange(selectedClip.clip_id, range.inMs, range.outMs);
+      seekTo(activeHandle === 'in' ? range.inMs : range.outMs);
+    };
+  }, [
+    activeHandle,
+    commitClipRange,
+    effectiveInMs,
+    effectiveOutMs,
+    seekTo,
+    selectedClip,
+    selectedSource,
+    waveform,
+  ]);
 
   useEffect(() => {
     if (tab !== 'board') return;
@@ -864,12 +945,19 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         case 'toggle_play': {
           const el = videoRef.current;
           if (!el) break;
+          selectionPlayback.cancel();
           if (previewPendingRef.current && pendingSeekMsRef.current !== null) {
             playWhenLoadedRef.current = !playWhenLoadedRef.current;
           } else if (el.paused) void el.play();
           else el.pause();
           break;
         }
+        case 'play_selection':
+          playSelection(action.edgeOnly ? activeHandle : null);
+          break;
+        case 'snap_to_pauses':
+          snapToPauses?.();
+          break;
         case 'seek':
           seekTo(currentMs + action.deltaMs);
           break;
@@ -957,7 +1045,10 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     clipDraftRange,
     commitClipRange,
     currentMs,
+    playSelection,
     seekTo,
+    selectionPlayback,
+    snapToPauses,
     selectedClip,
     selectedClipId,
     selectedSource,
@@ -1106,13 +1197,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
   const ytDlpVersion = tools.find((report) => report.tool === 'yt_dlp')?.version;
   const isYtDlpOld = isYtDlpOutdated(ytDlpVersion);
-  const activeClipRange =
-    clipDraftRange ??
-    (selectedClip ? { inMs: selectedClip.in_ms, outMs: selectedClip.out_ms } : null);
-  const effectiveInMs = activeClipRange?.inMs ?? 0;
-  const effectiveOutMs =
-    activeClipRange?.outMs ?? (selectedSource ? Math.min(selectedSource.duration_ms, 30_000) : 0);
-
   useEffect(() => {
     if (!selectedSource) {
       setClipStartText('');
@@ -1180,10 +1264,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   /** Keeps the shown time, the loop and the parts of a long video in step with the player. */
   const followPlayback = (video: HTMLVideoElement, hasEnded = false) => {
     if (!selectedSource || pendingSeekMsRef.current !== null || isScrubbingRef.current) return;
+    if (selectionPlayback.stopIfReached(video)) return;
     const ms = mediaOriginMs + Math.round(video.currentTime * 1000);
     setCurrentMs(ms);
     const loop =
-      abLoop && activeClipRange
+      abLoop && !selectionPlayback.isActive() && activeClipRange
         ? { in_ms: activeClipRange.inMs, out_ms: activeClipRange.outMs }
         : null;
     // `onEnded` follows and knows whether the video was playing.
@@ -1198,7 +1283,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     const jump = nextPlaybackJump(ms, previewWindow, selectedSource.duration_ms, loop);
     if (!jump) return;
     if (hasEnded || (ms >= jump.atMs && !video.paused)) {
-      seekTo(jump.targetMs, true);
+      seekTo(jump.targetMs, true, true);
     } else if (
       !video.paused &&
       jump.window &&
@@ -1630,7 +1715,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                         wasPlayingRef.current = true;
                         setPlaying(true);
                       }}
+                      onSeeking={(event) => selectionPlayback.handleSeeking(event.currentTarget)}
                       onPause={(event) => {
+                        selectionPlayback.handlePause(event.currentTarget);
                         if (!event.currentTarget.ended) wasPlayingRef.current = false;
                         setPlaying(false);
                       }}
@@ -1648,6 +1735,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                           selectedSource.preview_tier !== 'L' ||
                           isTargetInPreviewWindow(target, previewWindow, selectedSource.duration_ms)
                         ) {
+                          selectionPlayback.expectSeek(target);
                           event.currentTarget.currentTime = Math.max(
                             0,
                             (target - mediaOriginMs) / 1000,
@@ -1751,10 +1839,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     }
                   }}
                   onStepFrame={stepFrame}
-                  onPlaySelection={() => {
-                    const start = activeClipRange?.inMs ?? 0;
-                    seekTo(start, true);
-                  }}
+                  onPlaySelection={() => playSelection(null)}
+                  onSnapToPauses={snapToPauses}
                 />
 
                 <div className="row wrap">

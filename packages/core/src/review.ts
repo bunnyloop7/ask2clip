@@ -388,6 +388,81 @@ export function snapRangeToCues(
   return clampClipRange(snappedIn, snappedOut, durationMs, maxClipMs);
 }
 
+const PAUSE_PADDING_MS = 80;
+const PAUSE_REACH_MS = 1_500;
+
+/** The pause that `edgeMs` lies in wins over a nearer one. */
+function pauseBoundary(
+  silences: readonly TimeSpan[],
+  edgeMs: number,
+  boundary: (span: TimeSpan) => number | null,
+): number | null {
+  let best: number | null = null;
+  for (const span of silences) {
+    const at = boundary(span);
+    if (at === null || Math.abs(at - edgeMs) > PAUSE_REACH_MS) continue;
+    if (edgeMs >= span.start_ms && edgeMs <= span.end_ms) return at;
+    if (best === null || Math.abs(at - edgeMs) < Math.abs(best - edgeMs)) best = at;
+  }
+  return best;
+}
+
+/**
+ * Moves the start to just before speech begins and the end to just after it stops. `coverage` is
+ * the analysed part. `null` if no edge has a pause nearby, or the clip would become too short.
+ */
+export function snapRangeToSilences(
+  silences: readonly TimeSpan[],
+  inMs: number,
+  outMs: number,
+  durationMs: number,
+  coverage: TimeSpan,
+): { inMs: number; outMs: number } | null {
+  const isCovered = (ms: number) => ms >= coverage.start_ms && ms <= coverage.end_ms;
+  const middle = (span: TimeSpan) => Math.round((span.start_ms + span.end_ms) / 2);
+  // Where the analysed part cuts a pause off, speech does not begin or end.
+  const start = isCovered(inMs)
+    ? pauseBoundary(silences, inMs, (span) =>
+        span.end_ms >= coverage.end_ms
+          ? null
+          : Math.max(middle(span), span.end_ms - PAUSE_PADDING_MS),
+      )
+    : null;
+  const end = isCovered(outMs)
+    ? pauseBoundary(silences, outMs, (span) =>
+        span.start_ms <= coverage.start_ms
+          ? null
+          : Math.min(middle(span), span.start_ms + PAUSE_PADDING_MS),
+      )
+    : null;
+  if (start === null && end === null) return null;
+  const total = Math.floor(durationMs);
+  const nextIn = Math.max(0, Math.min(total, start ?? inMs));
+  const nextOut = Math.max(0, Math.min(total, end ?? outMs));
+  return nextOut - nextIn >= MIN_CLIP_MS ? { inMs: nextIn, outMs: nextOut } : null;
+}
+
+const EDGE_PLAY_MS = 1_500;
+/** Less than a frame. */
+const STOP_TOLERANCE_MS = 8;
+
+/** What "play selection" plays: all of it, or only what leads up to the end or follows the start. */
+export function selectionPlaySpan(
+  inMs: number,
+  outMs: number,
+  edge: 'in' | 'out' | null,
+): { fromMs: number; toMs: number } | null {
+  if (!Number.isFinite(inMs) || !Number.isFinite(outMs) || inMs < 0 || outMs <= inMs) return null;
+  return {
+    fromMs: edge === 'out' ? Math.max(inMs, outMs - EDGE_PLAY_MS) : inMs,
+    toMs: edge === 'in' ? Math.min(outMs, inMs + EDGE_PLAY_MS) : outMs,
+  };
+}
+
+export function hasReachedStop(currentMs: number, stopMs: number): boolean {
+  return currentMs >= stopMs - STOP_TOLERANCE_MS;
+}
+
 export function nudgeRangeEdge(
   inMs: number,
   outMs: number,

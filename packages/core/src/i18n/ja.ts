@@ -285,4 +285,7 @@ export const ja: MessageCatalog = {
   shortcutRecord: 'キーを記録',
   shortcutRecording: 'キーを押してください…（Escで取消）',
   waveformLabel: '音声波形',
+  snapToPausesBtn: '話の切れ目に合わせる',
+  snapToPausesNone: '開始点と終了点の近くに話の切れ目がありません',
+  shortcutPlayEdge: '選択ハンドル側の1.5秒だけ再生',
 };

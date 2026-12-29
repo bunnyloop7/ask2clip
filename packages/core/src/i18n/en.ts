@@ -282,6 +282,9 @@ export const en = {
   shortcutRecord: 'Record keys',
   shortcutRecording: 'Press keys… (Esc to cancel)',
   waveformLabel: 'Audio waveform',
+  snapToPausesBtn: 'Snap to pauses',
+  snapToPausesNone: 'No pause near the start or end point',
+  shortcutPlayEdge: 'Play the last or first 1.5s of the active handle',
 } as const;
 
 export type MessageKey = keyof typeof en;

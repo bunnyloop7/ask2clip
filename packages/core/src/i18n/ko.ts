@@ -284,4 +284,7 @@ export const ko: MessageCatalog = {
   shortcutRecord: '키 입력 녹음',
   shortcutRecording: '조합 키를 누르세요… (Esc 취소)',
   waveformLabel: '오디오 파형',
+  snapToPausesBtn: '말 멈춤에 맞추기',
+  snapToPausesNone: '시작점이나 끝점 근처에 말이 멈춘 곳이 없습니다',
+  shortcutPlayEdge: '활성 핸들 쪽 1.5초만 재생',
 };
