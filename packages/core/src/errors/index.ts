@@ -201,10 +201,19 @@ const CATALOG: Record<ErrorCode, LocaleEntry> = {
   ),
   SOURCE_GEO_BLOCKED: entry(
     false,
-    ['Content is blocked in your region.', 'Use content available in your region.'],
-    ['此内容在您所在地区不可用。', '请使用当前地区可访问的视频。'],
-    ['お住まいの地域では視聴できないコンテンツです。', '利用可能な地域の動画をご利用ください。'],
-    ['현재 지역에서 제한된 콘텐츠입니다.', '이용 가능한 지역의 영상을 사용하세요.'],
+    [
+      'Content is blocked in your region.',
+      'Use content available in your region. The video may also have been deleted.',
+    ],
+    ['此内容在您所在地区不可用。', '请使用当前地区可访问的视频。该视频也可能已被删除。'],
+    [
+      'お住まいの地域では視聴できないコンテンツです。',
+      '利用可能な地域の動画をご利用ください。動画が削除されている場合もあります。',
+    ],
+    [
+      '현재 지역에서 제한된 콘텐츠입니다.',
+      '이용 가능한 지역의 영상을 사용하세요. 삭제된 영상일 수도 있습니다.',
+    ],
   ),
   EXTRACTOR_FAILED: entry(
     true,

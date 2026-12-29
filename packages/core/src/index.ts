@@ -1,10 +1,13 @@
 export * from './board';
 export * from './errors';
+export * from './errors/qc';
 export type * from './generated/contracts';
 export * from './geometry';
 export * from './i18n';
 export * from './jobs';
 export * from './review';
+export * from './scene';
+export * from './search';
 export * from './shortcuts';
 export * from './time';
 export * from './timeline';

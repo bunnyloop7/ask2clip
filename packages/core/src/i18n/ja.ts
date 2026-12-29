@@ -93,6 +93,8 @@ export const ja: MessageCatalog = {
     'yt-dlp のリリースから 90 日以上経過しています。プラットフォームは頻繁に変わるため、更新で解決することがあります。',
   ytDlpOutdatedBadge: 'yt-dlp の更新が必要',
   previewLoading: 'プレビューを準備中…',
+  sceneLoading: '読み込み中…',
+  viewCount: '{n} 回視聴',
   previewProxyActive: 'プロキシプレビュー',
   doctorPickTool: 'パスを指定',
   doctorResetTool: 'リセット',

@@ -90,6 +90,8 @@ export const zh: MessageCatalog = {
   ytDlpOutdated: '当前 yt-dlp 版本发布已超过 90 天。平台经常变化，更新后可能解决问题。',
   ytDlpOutdatedBadge: '需要更新 yt-dlp',
   previewLoading: '正在准备预览…',
+  sceneLoading: '加载中…',
+  viewCount: '{n} 次观看',
   previewProxyActive: '代理预览',
   doctorPickTool: '选择路径',
   doctorResetTool: '重置',

@@ -220,6 +220,9 @@ pub struct Candidate {
     pub title: String,
     pub channel: Option<String>,
     pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub view_count: Option<u64>,
     pub thumb_token: Option<String>,
     pub detail: CandidateDetail,
     #[serde(skip_serializing_if = "Option::is_none")]

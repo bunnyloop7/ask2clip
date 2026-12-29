@@ -10,6 +10,7 @@ import {
   type MessageCatalog,
   type QcCheck,
   type QcCheckId,
+  qcMessage,
 } from '@ask2clip/core';
 import { useState } from 'react';
 
@@ -285,13 +286,10 @@ export function JobStatusCard({
                       <li
                         key={`${item.index}-${check.id}`}
                         className={check.result === 'fail' ? 'qc-fail' : 'warn'}
+                        // The developer text, for a bug report.
+                        title={[labelQcCheck(check.id, t), check.reason].filter(Boolean).join(': ')}
                       >
-                        <strong>{labelQcCheck(check.id, t)}</strong>
-                        {check.measured != null && check.id === 'start_shift'
-                          ? ` (${check.measured}s)`
-                          : check.reason
-                            ? ` — ${check.reason}`
-                            : ''}
+                        {qcMessage(check, locale)}
                       </li>
                     ))}
                   </ul>

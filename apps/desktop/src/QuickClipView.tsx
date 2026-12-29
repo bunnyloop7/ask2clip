@@ -63,6 +63,7 @@ import { CropFrame } from './components/CropFrame';
 import { ErrorAlert } from './components/ErrorAlert';
 import { JobList } from './components/JobList';
 import type { JobProgressView } from './components/JobStatusCard';
+import { ScenePicture } from './components/ScenePicture';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import {
@@ -1502,6 +1503,19 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             >
               <track kind="captions" />
             </video>
+            <ScenePicture
+              os={bootstrap.os}
+              t={t}
+              videoRef={videoRef}
+              pendingSeekMsRef={pendingSeekMsRef}
+              sourceKey={source.source_key}
+              mediaToken={previewToken}
+              sprites={storyboards}
+              atMs={currentMs}
+              isPreparing={previewLoading}
+              isScrubbingOutside={isScrubbingRef.current}
+              isPlaying={playing}
+            />
             {activeCrop && (
               <CropFrame
                 videoRef={videoRef}

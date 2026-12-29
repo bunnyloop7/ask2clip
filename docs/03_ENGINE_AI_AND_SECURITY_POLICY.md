@@ -217,14 +217,15 @@
 | 1 | `not a bot` | `SOURCE_BOT_CHECK` | 있음(자동 재시도 없음) |
 | 2 | `rate-limited`, `HTTP Error 429` | `SOURCE_RATE_LIMITED` | 있음(자동 재시도 없음) |
 | 3 | `DRM protect` | `SOURCE_DRM_PROTECTED` | 없음 |
-| 4 | `not available from your location`, `geo restriction`, `IP address is blocked` | `SOURCE_GEO_BLOCKED` | 없음 |
-| 5 | `confirm your age`, `age-restricted`, `registered users`, `requires authentication`, `not authorized to view`, `do not have permission to view`, `account is private`, `Private video` | `SOURCE_LOGIN_REQUIRED` | 없음 |
+| 4 | `not available from your location`, `geo restriction`, `IP address is blocked`, `made this video available in your country`, `blocked it in your country` | `SOURCE_GEO_BLOCKED` | 없음 |
+| 5 | `confirm your age`, `age-restricted`, `registered users`, `requires authentication`, `not authorized to view`, `do not have permission to view`, `account is private`, `Private video`, `members-only content`, `available to this channel's members`, `limits who can view their Posts` | `SOURCE_LOGIN_REQUIRED` | 없음 |
 | 6 | `Requested format is not available`, `No video formats found`, `No video could be found`, `is not a video` | `SOURCE_FORMAT_UNAVAILABLE` | 없음 |
 | 7 | `No supported JavaScript runtime` | `JS_RUNTIME_MISSING` | 없음(Tool Doctor 안내) |
 | 8 | `Unsupported URL`, `No suitable extractor` | `URL_UNSUPPORTED` | 없음 |
-| 9 | `no longer available`, `has been removed`, `Video unavailable` | `SOURCE_UNAVAILABLE` | 없음 |
-| 10 | `getaddrinfo`, `timed out`, `Connection refused`, `Connection reset`, `Network is unreachable`, 연결이 끊긴 `ffmpeg exited with code <n>`(아래) | `NETWORK_UNAVAILABLE` | 있음(자동 1회, §3.3) |
-| 11 | `No space left` | `DISK_SPACE_LOW` | 있음 |
+| 9 | `This live event will begin`, `Premieres in` | `SOURCE_LIVE_UNSUPPORTED` | 없음 |
+| 10 | `no longer available`, `has been removed`, `Video unavailable`, `This video is unavailable`, `isn't available anymore`, `live stream recording is not available`, `This video does not exist`, `Video not available, status code`, `Requested tweet is unavailable`, `This Post was deleted`, `This Post is from an account that no longer exists`, `This Post is from a suspended account`, `This live event has ended` | `SOURCE_UNAVAILABLE` | 없음 |
+| 11 | `getaddrinfo`, `timed out`, `Connection refused`, `Connection reset`, `Network is unreachable`, 연결이 끊긴 `ffmpeg exited with code <n>`(아래) | `NETWORK_UNAVAILABLE` | 있음(자동 1회, §3.3) |
+| 12 | `No space left` | `DISK_SPACE_LOW` | 있음 |
 | — | 그 밖 전부 | `EXTRACTOR_FAILED` | 있음 + 도구 업데이트 안내 |
 
 - **받기 주소 거부**: 다운로드·구간 확보에서 마지막 줄에 `HTTP Error 403`이나 `HTTP Error 404`가 있거나, 구간 확보가 `ffmpeg exited with code <n>`으로 끝난 경우다. 표보다 먼저 확인하고 §3.3의 규칙대로 한 번만 다시 시도한다.
@@ -233,6 +234,7 @@
 - **끊긴 연결의 FFmpeg 종료 코드**: Windows `4294967291`(입출력 오류), `4294967158`(시간 초과), `3753488571`(응답이 중간에 끝남)은 실측, `4294957242`(재설정)와 `4294957243`(중단)은 계산값이다. macOS는 차례로 `251`, `196`, `187`, `202`, `203`과 연결 거부 `195`다(모두 계산값, 미확인).
 - 추출기의 언어 인자(`youtube:lang` 등)는 넣지 않는다. 플랫폼 오류 문구가 번역되어 위 표와 맞지 않게 된다.
 - `Private video`, `Video unavailable`, `has been removed`는 `yt-dlp`가 아니라 플랫폼이 돌려주는 문구다. 언어나 문구가 달라질 수 있어 Slice 1 실측에서 다시 확인한다.
+- TikTok은 삭제된 영상에도 `Your IP address is blocked from accessing this post`를 돌려주므로 `SOURCE_GEO_BLOCKED` 안내는 삭제됐을 수 있다고도 알린다.
 - 앱이 스스로 끊은 경우는 표를 쓰지 않는다: 제한 시간 초과 `REQUEST_TIMED_OUT`, 사용자 취소 `REQUEST_CANCELLED`·`JOB_CANCELLED`, 정체 `JOB_STALLED`.
 - 종료 코드가 0이지만 JSON이 깨졌거나 필수 필드(`id`, `title`, `duration`)가 없으면 `TOOL_OUTPUT_INVALID`다. `duration`만 없으면 라이브 여부를 먼저 확인하고, 라이브가 아니면 `SOURCE_FORMAT_UNAVAILABLE`이다(X의 GIF 게시물). 영상 형식이 하나도 없을 때도 같다(TikTok 사진 게시물은 소리만 나온다).
 - FFmpeg는 원문을 해석하지 않고 **단계**로 분류한다: 디스크 부족(`No space left`)은 `DISK_SPACE_LOW`, 구간 확보·컷·정규화 실패는 `OUTPUT_WRITE_FAILED`, 검사 실패는 `OUTPUT_VERIFY_FAILED`. 재시도 버튼은 모두 있다. 원문 마지막 줄은 마스킹해 `detail_redacted`에 넣는다.

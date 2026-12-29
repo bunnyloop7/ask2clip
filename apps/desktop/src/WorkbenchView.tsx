@@ -17,7 +17,9 @@ import {
   type Fit,
   FPS_PRESETS,
   type Fps,
+  formatDurationSeconds,
   formatTime,
+  formatViewCount,
   type Hit,
   isTargetInPreviewWindow,
   isYtDlpOutdated,
@@ -60,6 +62,7 @@ import { ClipPicture } from './components/ClipPicture';
 import { ErrorAlert } from './components/ErrorAlert';
 import { JobList } from './components/JobList';
 import type { JobProgressView } from './components/JobStatusCard';
+import { ScenePicture } from './components/ScenePicture';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import { mediaUrlForToken, type TimelineWaveform, TrimTimeline } from './components/TrimTimeline';
@@ -149,6 +152,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [pasteUrlsText, setPasteUrlsText] = useState('');
   const [candidates, setCandidates] = useState<Candidate[]>([]);
+  /** Apart from the list, because a picture may arrive before the list does. */
+  const [searchThumbs, setSearchThumbs] = useState<Record<string, string>>({});
   const [probingKeys, setProbingKeys] = useState<Record<string, boolean>>({});
   const [probedMap, setProbedMap] = useState<Record<string, SourceInfo>>({});
   const [aiSelectedKeys, setAiSelectedKeys] = useState<string[]>([]);
@@ -907,6 +912,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         setTab(next);
       }
     });
+    const unlistenThumb = listen<{ source_key: string; thumb_token: string }>(
+      'search://thumb',
+      ({ payload }) =>
+        setSearchThumbs((prev) => ({ ...prev, [payload.source_key]: payload.thumb_token })),
+    );
     const unlistenDoctor = listen<ToolReport[]>('doctor://changed', (event) => {
       setTools(event.payload);
     });
@@ -1013,6 +1023,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     });
     return () => {
       void unlistenRoute.then((fn) => fn());
+      void unlistenThumb.then((fn) => fn());
       void unlistenDoctor.then((fn) => fn());
       void unlistenEdl.then((fn) => fn());
       void unlistenPreview.then((fn) => fn());
@@ -1715,6 +1726,29 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                           : isProbing
                             ? 'badge-accent'
                             : '';
+                    const thumbToken = cand.thumb_token ?? searchThumbs[cand.source_key];
+                    const open = () => {
+                      const existing = probedMap[cand.source_key];
+                      if (existing) {
+                        boardPlayback.stop();
+                        setSelectedClipId(null);
+                        setClipDraftRange(null);
+                        void activateSource(existing, 0);
+                      } else {
+                        void probeCandidate(cand, true);
+                      }
+                    };
+                    const byline = [
+                      cand.channel,
+                      cand.view_count === undefined
+                        ? null
+                        : t.viewCount.replace(
+                            '{n}',
+                            formatViewCount(cand.view_count, bootstrap.locale),
+                          ),
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
                     return (
                       <div key={cand.source_key} className="clip-row">
                         {cand.detail === 'ready' && (
@@ -1731,35 +1765,37 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                             }}
                           />
                         )}
-                        {cand.thumb_token && (
-                          <img
-                            className="thumb-sm"
-                            src={mediaUrlForToken(bootstrap.os, cand.thumb_token)}
-                            alt=""
-                          />
-                        )}
-                        <strong className="ellipsis grow" title={cand.title}>
-                          {cand.title}
-                        </strong>
+                        <button
+                          type="button"
+                          className="candidate-open"
+                          disabled={isProbing}
+                          onClick={open}
+                        >
+                          <span className="candidate-picture">
+                            {thumbToken && (
+                              <img
+                                className="thumb-sm"
+                                src={mediaUrlForToken(bootstrap.os, thumbToken)}
+                                alt=""
+                              />
+                            )}
+                          </span>
+                          <span className="candidate-text">
+                            <strong className="ellipsis" title={cand.title}>
+                              {cand.title}
+                            </strong>
+                            {byline && <span className="muted ellipsis">{byline}</span>}
+                          </span>
+                        </button>
                         <span className="muted mono">
-                          {cand.duration_ms ? formatTime(cand.duration_ms) : '-'}
+                          {cand.duration_ms ? formatDurationSeconds(cand.duration_ms) : '-'}
                         </span>
                         <span className={`badge ${statusTone}`}>{statusLabel}</span>
                         <button
                           type="button"
                           className="btn-sm"
                           disabled={isProbing}
-                          onClick={() => {
-                            const existing = probedMap[cand.source_key];
-                            if (existing) {
-                              boardPlayback.stop();
-                              setSelectedClipId(null);
-                              setClipDraftRange(null);
-                              void activateSource(existing, 0);
-                            } else {
-                              void probeCandidate(cand, true);
-                            }
-                          }}
+                          onClick={open}
                         >
                           {t.probeSource}
                         </button>
@@ -1885,7 +1921,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
                 <div className={isCompositePreviewActive ? 'composite-stage' : undefined}>
                   <div
-                    className={isCompositePreviewActive ? 'composite-frame' : undefined}
+                    className={isCompositePreviewActive ? 'composite-frame' : 'crop-stage'}
                     style={
                       isCompositePreviewActive ? { aspectRatio: compositeAspectCss } : undefined
                     }
@@ -1986,6 +2022,20 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     >
                       <track kind="captions" />
                     </video>
+                    <ScenePicture
+                      os={bootstrap.os}
+                      t={t}
+                      videoRef={videoRef}
+                      pendingSeekMsRef={pendingSeekMsRef}
+                      sourceKey={selectedSource.source_key}
+                      mediaToken={previewToken}
+                      sprites={storyboards}
+                      atMs={currentMs}
+                      isPreparing={previewLoading}
+                      isScrubbingOutside={isScrubbingRef.current}
+                      isPlaying={playing}
+                      isCover={isCompositePreviewActive && compositeSettings?.fit === 'crop_center'}
+                    />
                     {isCompositePreviewActive && isPortraitComposite && showSafeZone && (
                       <div className="safe-zone-overlay" aria-hidden="true">
                         <div className="safe-zone-top" />

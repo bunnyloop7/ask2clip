@@ -367,12 +367,55 @@ pub fn parse_search_candidates(raw_bytes: &[u8]) -> Result<Vec<Candidate>, AppEr
             title,
             channel,
             duration_ms,
+            view_count: entry.get("view_count").and_then(Value::as_u64),
             thumb_token: None,
             detail: CandidateDetail::None,
             error: None,
         });
     }
     Ok(out)
+}
+
+/// The picture address of each search result by source key.
+pub fn search_thumbnail_urls(raw_bytes: &[u8]) -> HashMap<String, String> {
+    let Ok(root) = serde_json::from_slice::<Value>(raw_bytes) else {
+        return HashMap::new();
+    };
+    let entries = root.get("entries").and_then(Value::as_array);
+    let https = |value: Option<&Value>| {
+        value
+            .and_then(Value::as_str)
+            .filter(|url| url.starts_with("https://"))
+            .map(str::to_owned)
+    };
+    entries
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry.get("id").and_then(Value::as_str)?;
+            let listed = entry.get("thumbnails").and_then(Value::as_array);
+            let listed = listed.map(Vec::as_slice).unwrap_or(&[]);
+            let width = |t: &Value| t.get("width").and_then(Value::as_u64).unwrap_or(0);
+            // A list row does not need the largest one.
+            let fitting = listed
+                .iter()
+                .filter(|t| width(t) >= 320)
+                .min_by_key(|t| width(t))
+                .or_else(|| listed.iter().max_by_key(|t| width(t)));
+            let url = https(entry.get("thumbnail"))
+                .or_else(|| https(fitting.and_then(|t| t.get("url"))))
+                .unwrap_or_else(|| format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"));
+            Some((format!("youtube:{id}"), url))
+        })
+        .collect()
+}
+
+/// The one sheet of the largest storyboard that shows `at_ms`.
+pub fn parse_storyboard_sheet_at(raw_json: &[u8], at_ms: u64) -> Option<RawStoryboardSheet> {
+    parse_storyboard_sheets(raw_json, usize::MAX)
+        .into_iter()
+        .take_while(|sheet| sheet.start_ms <= at_ms)
+        .last()
 }
 
 /// The largest pictures that cover the whole video with at most `max_sheets` images.
@@ -536,6 +579,53 @@ mod tests {
 
         assert_eq!(parse_storyboard_sheets(&raw, 5)[0].tile_w, 80);
         assert!(parse_storyboard_sheets(&raw, 1).is_empty());
+    }
+
+    #[test]
+    fn a_time_picks_one_sheet_of_the_largest_storyboard() {
+        let level = |width: u64, durations: &[f64]| {
+            let sheets = durations.iter().enumerate().map(
+                |(i, d)| serde_json::json!({ "url": format!("https://i.ytimg.com/{width}/{i}"), "duration": d }),
+            );
+            serde_json::json!({
+                "format_note": "storyboard", "width": width, "height": width / 2,
+                "columns": 3, "rows": 3, "fps": 0.2,
+                "fragments": sheets.collect::<Vec<_>>(),
+            })
+        };
+        let json = serde_json::json!({ "formats": [
+            level(80, &[135.0]),
+            level(320, &[45.0, 45.0, 45.0]),
+        ] });
+        let raw = serde_json::to_vec(&json).unwrap();
+        let url = |at_ms| parse_storyboard_sheet_at(&raw, at_ms).unwrap().url;
+
+        assert_eq!(url(0), "https://i.ytimg.com/320/0");
+        assert_eq!(url(60_000), "https://i.ytimg.com/320/1");
+        assert_eq!(url(u64::MAX), "https://i.ytimg.com/320/2");
+        assert_eq!(parse_storyboard_sheet_at(b"{}", 0), None);
+    }
+
+    #[test]
+    fn search_results_carry_views_and_a_picture_address() {
+        let json = br#"{ "entries": [
+            {"id": "abcdefghijk", "view_count": 1234567, "thumbnails": [
+                {"url": "https://i.ytimg.com/small.jpg", "width": 120},
+                {"url": "https://i.ytimg.com/fit.jpg", "width": 360},
+                {"url": "https://i.ytimg.com/large.jpg", "width": 1280}
+            ]},
+            {"id": "dQw4w9WgXcQ", "thumbnails": [{"url": "http://i.ytimg.com/plain.jpg"}]}
+        ] }"#;
+        let candidates = parse_search_candidates(json).unwrap();
+        assert_eq!(candidates[0].view_count, Some(1_234_567));
+        assert_eq!(candidates[1].view_count, None);
+
+        let urls = search_thumbnail_urls(json);
+        assert_eq!(urls["youtube:abcdefghijk"], "https://i.ytimg.com/fit.jpg");
+        assert_eq!(
+            urls["youtube:dQw4w9WgXcQ"],
+            "https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg"
+        );
     }
 
     #[test]

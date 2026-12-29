@@ -430,7 +430,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `detect_source_url` | quick | → `{ url?, via: clipboard \| accessibility \| none, skipped?: protected \| denied \| busy }` | 단축키 시점 1회 |
 | `codec_probe_report` | 공통 | `{ webview_version, supported[] }` | §5.2 프로브 결과 전달 |
 | `probe_source` | 공통 | `{ request_id, url }` 또는 `{ request_id, source_key }` → `SourceInfo` | 라이브·DRM이면 오류. 제한 시간 30초(초기값). `source_key`는 검색 후보를 자세히 조회할 때 쓴다 |
-| `fetch_storyboard` | 공통 | `{ source_key, known_only? }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색·클립 목록 그림용(가용 시). 이미지 6장 안에서 영상 전체를 덮는 가장 큰 크기를 고른다. `known_only`는 이번 실행에서 조회한 결과만 쓰고(만료 무관) 없으면 조회하지 않고 `SOURCE_NOT_PROBED` |
+| `fetch_storyboard` | 공통 | `{ source_key, known_only?, at_ms? }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색·클립 목록 그림용(가용 시). 이미지 6장 안에서 영상 전체를 덮는 가장 큰 크기를 고른다. `known_only`는 이번 실행에서 조회한 결과만 쓰고(만료 무관) 없으면 조회하지 않고 `SOURCE_NOT_PROBED`. 이미지는 동시에 받고, 디스크에 있으면 다시 받지 않는다. `at_ms`를 주면 가장 큰 크기의 스토리보드에서 그 시각이 든 1장만 돌려주며 `known_only`처럼 새로 조회하지 않는다 |
 | `prepare_preview` | 공통 | `{ source_key, window?, force_proxy?, stream? }` → `job_id` | 완료 시 `preview://ready`. `stream`이 `true`면 L 등급을 받지 않고 바로 재생할 수 있는지 먼저 본다(§5.1) |
 | `quick_draft_save` / `quick_draft_get` | quick | `{ source_key, draft }` / `{ source_key }` → `{ draft? }` | 5분 메모리 초안 보관·복원(디스크 미저장, 비밀값 금지) |
 | `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size?, crop?, format?, at_ms? }` → `job_id` | 연타 중복 제출 방지. `at_ms`는 `format: png`에 반드시 있어야 하고 그때 `range`는 없어야 한다. 다른 형식에 있으면 `RANGE_INVALID`. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2). `crop`(`{ aspect, position }`)도 구간이 있는 정밀 컷에만 쓴다 |
@@ -440,7 +440,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `edl_undo` / `edl_redo` | 공통 | → `{ rev }` | |
 | `edl_export_file` / `edl_import_file` | workbench | 네이티브 파일 대화상자는 Rust가 연다 | WebView에 경로 노출 없음. 불러오기는 보드 교체 |
 | `edl_export_nle` | workbench | `{ format: fcpxml \| srt }` → `boolean` | 보드 클립을 FCPXML 타임라인 또는 0초 재매핑 `.srt` 자막으로 저장(로컬 경로 비노출) |
-| `search_sources` | workbench | `{ request_id, queries[] }` → `Candidate[]` | Mode 0 키워드 또는 AI 검색 계획. 목록 검색이라 자막·챕터 정보가 없다(문서 03 §4.2의 후보 흐름) |
+| `search_sources` | workbench | `{ request_id, queries[] }` → `Candidate[]` | Mode 0 키워드 또는 AI 검색 계획. 목록 검색이라 자막·챕터 정보가 없다(문서 03 §4.2의 후보 흐름). 썸네일은 응답 뒤에 최대 4개씩 받아 `search://thumb`로 알리고, 새 검색이 시작되면 멈춘다 |
 | `request_cancel` | 공통 | `{ request_id }` | 조회·검색 취소. 프로세스 트리까지 종료 |
 | `fetch_transcripts` | 공통 | `{ items: [{ source_key, lang? }] }` → `job_id` | 영상마다 언어가 다르므로 항목별로 지정한다. `lang`이 없으면 문서 03 §3.3 규칙으로 고른다. 일부 실패는 항목별 오류로 남긴다 |
 | `transcript_get` | 공통 | `{ source_key, lang, range? }` → `Cue[]` | 문장 경계 맞춤·근거 표시용 |
@@ -480,6 +480,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `job://state` | `JobSummary` (항목별 상태·`qc`는 `items[]`에 있다. 단일 Job은 항목이 1개) |
 | `job://progress` | `{ job_id, item_index, stage, pct?, bytes?, eta_s? }` (초당 최대 10회. `eta_s`가 사라지는 이벤트는 버리지 않는다). 인코딩의 `eta_s`는 단계의 진행 비율과 걸린 시간으로 계산해 평활하며(3초·2% 전에는 없음), 화면은 `stage`가 Job 상태와 같을 때만 쓴다 |
 | `job://copied` | `{ job_id }`. `copy_when_done`이 켜져 있어 끝난 `quick_export` 파일을 클립보드에 복사했을 때 |
+| `search://thumb` | `{ source_key, thumb_token }`. 검색 결과의 썸네일 하나를 받았을 때(workbench) |
 | `edl://changed` | `{ rev }` |
 | `preview://ready` | `{ source_key, media_token, path: native \| proxy \| stream, window?, media_origin_ms }`. `media_origin_ms`는 미디어 0초에 해당하는 원본 시각이며, UI는 이 값으로만 원본 시각을 계산한다 |
 | `preview://waveform` | `{ job_id, source_key, start_ms, end_ms, peaks, silences }`. 로컬 미리보기 파일이 준비된 뒤 온다. `peaks`는 0~1000, `silences`는 250ms 이상 말이 멈춘 구간 `{ start_ms, end_ms }`(원본 시각, 정렬·비중첩, 최대 2,000개)이다. 85Hz 이상을 8kHz 모노로 한 번 디코드해 10ms RMS로 판정하고, 문턱은 평균 음량 −12dB(−50~−28 dBFS)다. 소리가 없거나 계속 이어지면 비어 있다 |
@@ -539,7 +540,7 @@ interface SourceInfo {
 }
 interface HeatmapPoint { start_ms: number; end_ms: number; value_milli: number; } // value_milli: 0..1000
 interface Candidate {
-  source_key: string; title: string; channel: string | null; duration_ms: number | null;
+  source_key: string; title: string; channel: string | null; duration_ms: number | null; view_count?: number;
   thumb_token: string | null; detail: "none" | "ready" | "failed"; error?: AppError;
 }
 interface Cue {

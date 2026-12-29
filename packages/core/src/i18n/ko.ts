@@ -92,6 +92,8 @@ export const ko: MessageCatalog = {
     '설치된 yt-dlp가 나온 지 90일이 넘었습니다. 플랫폼은 자주 바뀌므로 업데이트하면 해결될 수 있습니다.',
   ytDlpOutdatedBadge: 'yt-dlp 업데이트 필요',
   previewLoading: '미리보기 준비 중…',
+  sceneLoading: '불러오는 중…',
+  viewCount: '조회수 {n}회',
   previewProxyActive: '프록시 미리보기',
   doctorPickTool: '경로 지정',
   doctorResetTool: '초기화',

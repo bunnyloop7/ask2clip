@@ -1,7 +1,9 @@
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ask2clip_core::ai_runtime::{BackendGateStatus, execute_mode1_blocking};
@@ -31,11 +33,12 @@ use ask2clip_core::process::{CancelToken, Running};
 use ask2clip_core::source::{
     NormalizedUrl, ProbedSource, SourceUrl, UrlInputOrigin, normalize_url, parse_probe_json,
 };
+use ask2clip_core::storage::atomic::write_atomic;
 use ask2clip_core::storage::cache::CacheKind;
 use ask2clip_core::storage::{now_utc_secs, sha256_hex};
 use ask2clip_core::transcript::{
-    parse_search_candidates, parse_storyboard_sheets, parse_vtt, pick_subtitle_lang,
-    search_local_transcript,
+    parse_search_candidates, parse_storyboard_sheet_at, parse_storyboard_sheets, parse_vtt,
+    pick_subtitle_lang, search_local_transcript, search_thumbnail_urls,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -510,27 +513,47 @@ fn probe_source_blocking(
     let mut probed = looked_up?;
 
     if let Some(ref thumb_url) = probed.thumbnail_url
-        && let Ok(img) = fetch_pinned_image_blocking(thumb_url)
+        && let Some((path, mime)) = fetch_image(
+            &thumbs_dir(state),
+            &sha256_hex(thumb_url.as_bytes()),
+            thumb_url,
+        )
+        && let Ok(token) = state.register_media_file(MediaFile::Local(path), mime)
     {
-        let thumbs_dir = state.storage_paths().cache_root().join("thumbs");
-        if fs::create_dir_all(&thumbs_dir).is_ok() {
-            let ext = match img.mime {
-                "image/png" => "png",
-                "image/webp" => "webp",
-                _ => "jpg",
-            };
-            let file_path = thumbs_dir.join(format!("{}.{ext}", sha256_hex(thumb_url.as_bytes())));
-            if fs::write(&file_path, &img.bytes).is_ok()
-                && let Ok(token) = state.register_media_file(MediaFile::Local(file_path), img.mime)
-            {
-                probed.info.thumb_token = Some(token);
-            }
-        }
+        probed.info.thumb_token = Some(token);
     }
 
     let info = probed.info.clone();
     state.cache_probed_source(probed);
     Ok(info)
+}
+
+const IMAGE_TYPES: [(&str, &str); 3] = [
+    ("jpg", "image/jpeg"),
+    ("png", "image/png"),
+    ("webp", "image/webp"),
+];
+
+fn thumbs_dir(state: &AppState) -> PathBuf {
+    state.storage_paths().cache_root().join("thumbs")
+}
+
+/// Fetches the picture at `url` into `dir` as `stem` with the ending of its type.
+fn fetch_image(dir: &Path, stem: &str, url: &str) -> Option<(PathBuf, &'static str)> {
+    let img = fetch_pinned_image_blocking(url).ok()?;
+    let (ext, _) = IMAGE_TYPES.iter().find(|(_, mime)| *mime == img.mime)?;
+    let path = dir.join(format!("{stem}.{ext}"));
+    write_atomic(&path, &img.bytes).ok()?;
+    Some((path, img.mime))
+}
+
+/// Like [`fetch_image`], but a picture that is there already is not fetched again.
+fn cached_image(dir: &Path, stem: &str, url: &str) -> Option<(PathBuf, &'static str)> {
+    let known = IMAGE_TYPES.iter().find_map(|(ext, mime)| {
+        let path = dir.join(format!("{stem}.{ext}"));
+        path.is_file().then_some((path, *mime))
+    });
+    known.or_else(|| fetch_image(dir, stem, url))
 }
 
 fn known_address(state: &AppState, source_key: &str) -> Result<NormalizedUrl, AppError> {
@@ -1420,13 +1443,14 @@ pub async fn fetch_storyboard(
     window: WebviewWindow,
     source_key: String,
     known_only: Option<bool>,
+    at_ms: Option<u64>,
 ) -> Result<Vec<StoryboardSprite>, AppError> {
     check_window_allowed(window.label(), WindowScope::Common)?;
     run_blocking(move || {
         let state = app.state::<AppState>();
         state.require_onboarding()?;
-        let raw = if known_only == Some(true) {
-            // Pictures in a list are not worth a lookup. An old one will do.
+        let raw = if known_only == Some(true) || at_ms.is_some() {
+            // Pictures in a list or one over the player are not worth a lookup. An old one will do.
             let known = state.get_probed_source(&source_key);
             known
                 .ok_or_else(|| AppError {
@@ -1438,36 +1462,40 @@ pub async fn fetch_storyboard(
         } else {
             recent_raw_lookup(&state, &source_key, &CancelToken::default())?
         };
-        let sheets = parse_storyboard_sheets(&raw, 6);
-        let paths = state.storage_paths();
-        let dir = paths.cache_root().join("thumbs");
-        let _ = fs::create_dir_all(&dir);
-        let mut sprites = Vec::new();
-        for sheet in sheets {
-            if let Ok(img) = fetch_pinned_image_blocking(&sheet.url) {
-                let ext = match img.mime {
-                    "image/png" => "png",
-                    "image/webp" => "webp",
-                    _ => "jpg",
-                };
-                let file_path = dir.join(format!("sb_{}.{ext}", sha256_hex(sheet.url.as_bytes())));
-                if fs::write(&file_path, &img.bytes).is_ok()
-                    && let Ok(token) =
-                        state.register_media_file(MediaFile::Local(file_path), img.mime)
-                {
-                    sprites.push(StoryboardSprite {
-                        media_token: token,
-                        cols: sheet.cols,
-                        rows: sheet.rows,
-                        tile_w: sheet.tile_w,
-                        tile_h: sheet.tile_h,
-                        start_ms: sheet.start_ms,
-                        interval_ms: sheet.interval_ms,
-                        count: sheet.count,
-                    });
-                }
-            }
-        }
+        let sheets = match at_ms {
+            Some(at_ms) => parse_storyboard_sheet_at(&raw, at_ms).into_iter().collect(),
+            None => parse_storyboard_sheets(&raw, 6),
+        };
+        let dir = thumbs_dir(&state);
+        let state: &AppState = &state;
+        let sprites: Vec<StoryboardSprite> = std::thread::scope(|scope| {
+            let fetches: Vec<_> = sheets
+                .iter()
+                .map(|sheet| {
+                    let dir = &dir;
+                    scope.spawn(move || {
+                        let stem = format!("sb_{}", sha256_hex(sheet.url.as_bytes()));
+                        let (path, mime) = cached_image(dir, &stem, &sheet.url)?;
+                        let file = MediaFile::Local(path);
+                        Some(StoryboardSprite {
+                            media_token: state.register_media_file(file, mime).ok()?,
+                            cols: sheet.cols,
+                            rows: sheet.rows,
+                            tile_w: sheet.tile_w,
+                            tile_h: sheet.tile_h,
+                            start_ms: sheet.start_ms,
+                            interval_ms: sheet.interval_ms,
+                            count: sheet.count,
+                        })
+                    })
+                })
+                .collect();
+            // Joined in the order of the sheets.
+            fetches
+                .into_iter()
+                .filter_map(|fetch| fetch.join().ok().flatten())
+                .collect()
+        });
         Ok(sprites)
     })
     .await
@@ -1484,6 +1512,7 @@ pub async fn search_sources(
     run_blocking(move || {
         let state = app.state::<AppState>();
         state.require_onboarding()?;
+        let turn = SEARCH_TURN.fetch_add(1, Ordering::SeqCst) + 1;
         let tools = state.resolve_tool_runtime()?;
         let paths = state.storage_paths();
         let ws = JobWorkspace::create_unique(&paths, "search")?;
@@ -1501,6 +1530,7 @@ pub async fn search_sources(
         let cancel = state.register_request(request_id.clone());
         let mut seen = std::collections::HashSet::new();
         let mut all = Vec::new();
+        let mut pictures = HashMap::new();
         for query in queries.into_iter().take(5) {
             let Some(args) = ytdlp.search(&query) else {
                 continue;
@@ -1509,6 +1539,7 @@ pub async fn search_sources(
                 .and_then(|r| r.wait_for_output(&cancel, Some(Duration::from_secs(30))));
             match res {
                 Ok(fin) if fin.status.success() => {
+                    pictures.extend(search_thumbnail_urls(&fin.stdout));
                     if let Ok(items) = parse_search_candidates(&fin.stdout) {
                         for c in items {
                             if seen.insert(c.source_key.clone()) && all.len() < 10 {
@@ -1538,9 +1569,55 @@ pub async fn search_sources(
         state.finish_request(&request_id);
         let _ = ws.cleanup();
         state.remember_candidates(&all);
+        send_search_thumbnails(&app, turn, &all, pictures);
         Ok(all)
     })
     .await
+}
+
+/// Counts the searches, so that the pictures of an older one are not loaded any more.
+static SEARCH_TURN: AtomicU64 = AtomicU64::new(0);
+const THUMBNAILS_AT_ONCE: usize = 4;
+
+/// Loads the pictures of the results after the list is there.
+fn send_search_thumbnails(
+    app: &AppHandle,
+    turn: u64,
+    results: &[Candidate],
+    mut pictures: HashMap<String, String>,
+) {
+    let waiting: VecDeque<(String, String)> = results
+        .iter()
+        .filter_map(|c| Some((c.source_key.clone(), pictures.remove(&c.source_key)?)))
+        .collect();
+    let waiting = Arc::new(Mutex::new(waiting));
+    for _ in 0..THUMBNAILS_AT_ONCE {
+        let (app, waiting) = (app.clone(), Arc::clone(&waiting));
+        std::thread::spawn(move || {
+            let is_newest = || SEARCH_TURN.load(Ordering::SeqCst) == turn;
+            let next = || waiting.lock().ok().and_then(|mut list| list.pop_front());
+            while let Some((source_key, url)) = next() {
+                if !is_newest() {
+                    break;
+                }
+                let state = app.state::<AppState>();
+                let stem = sha256_hex(url.as_bytes());
+                let token =
+                    cached_image(&thumbs_dir(&state), &stem, &url).and_then(|(path, mime)| {
+                        state.register_media_file(MediaFile::Local(path), mime).ok()
+                    });
+                if let Some(thumb_token) = token
+                    && is_newest()
+                {
+                    let payload = serde_json::json!({
+                        "source_key": source_key,
+                        "thumb_token": thumb_token,
+                    });
+                    let _ = app.emit_to("workbench", "search://thumb", payload);
+                }
+            }
+        });
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

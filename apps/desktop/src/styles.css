@@ -628,7 +628,41 @@ kbd {
   position: relative;
 }
 
+/* Over the video and under the crop frame. */
+.scene-picture {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: #000;
+  pointer-events: none;
+  container-type: size;
+}
+
+.scene-tile {
+  position: relative;
+  flex: none;
+}
+
+.scene-tile > span {
+  position: absolute;
+  inset: 0;
+  background-repeat: no-repeat;
+}
+
+.scene-label {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  background: var(--surface);
+}
+
 .crop-picture {
+  z-index: 1;
   position: absolute;
   overflow: hidden;
   pointer-events: none;
@@ -1055,6 +1089,39 @@ kbd {
 .clip-row-selected {
   border-color: var(--accent);
   background: var(--accent-soft);
+}
+
+.candidate-open {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+}
+
+.candidate-picture {
+  display: block;
+  flex-shrink: 0;
+  width: 56px;
+  height: 32px;
+  border-radius: 4px;
+  background: var(--border);
+}
+
+.candidate-picture > img {
+  display: block;
+}
+
+.candidate-text {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1;
+  min-width: 0;
 }
 
 .thumb-sm {

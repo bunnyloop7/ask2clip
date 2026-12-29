@@ -90,6 +90,8 @@ export const en = {
     'This yt-dlp version is more than 90 days old. Platforms change often, so an update may fix failures.',
   ytDlpOutdatedBadge: 'Update yt-dlp',
   previewLoading: 'Preparing preview…',
+  sceneLoading: 'Loading…',
+  viewCount: '{n} views',
   previewProxyActive: 'Proxy preview',
   doctorPickTool: 'Pick path',
   doctorResetTool: 'Reset',

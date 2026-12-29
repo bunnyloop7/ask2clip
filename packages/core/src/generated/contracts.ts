@@ -86,7 +86,7 @@ export type OriginalContainer = "mp4" | "mkv";
 
 export type PreviewTier = "S" | "L";
 
-export type Candidate = { source_key: string, title: string, channel: string | null, duration_ms: number | null, thumb_token: string | null, detail: CandidateDetail, error?: AppError, };
+export type Candidate = { source_key: string, title: string, channel: string | null, duration_ms: number | null, view_count?: number, thumb_token: string | null, detail: CandidateDetail, error?: AppError, };
 
 export type CandidateDetail = "none" | "ready" | "failed";
 
