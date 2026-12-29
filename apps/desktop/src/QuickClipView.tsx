@@ -102,6 +102,7 @@ import {
 } from './useNextPreview';
 import { useRememberedVolume } from './useRememberedVolume';
 import { useSelectionPlayback } from './useSelectionPlayback';
+import { useSentenceJump } from './useSentenceJump';
 import { useTranscript } from './useTranscript';
 
 interface DetectResult {
@@ -517,6 +518,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       seekTo(activeHandle === 'in' ? snapped.inMs : snapped.outMs);
     };
   }, [activeHandle, inMs, outMs, seekTo, source, waveform]);
+
+  const sentences = useSentenceJump(cues, waveform, seekTo, source?.source_key);
 
   const applySentOptions = useCallback(
     (sent: SentRange) => {
@@ -1119,6 +1122,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         case 'snap_to_pauses':
           snapToPauses?.();
           break;
+        case 'jump_sentence':
+          sentences.jump(shownMs(), action.direction);
+          break;
         case 'seek':
           seekTo(currentMs + action.deltaMs);
           break;
@@ -1155,6 +1161,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     seekTo,
     selectionPlayback,
     sendToWorkbench,
+    sentences.jump,
+    shownMs,
     savePicture,
     snapToPauses,
     showShortcuts,
@@ -1791,6 +1799,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             onStepFrame={stepFrame}
             onPlaySelection={() => playSelection(null)}
             onSnapToPauses={snapToPauses}
+            keyNotice={sentences.isMissed ? t.sentenceNone : null}
             onMarkerClick={(marker) => {
               setStartText(formatTime(marker.in_ms));
               setEndText(formatTime(marker.out_ms));

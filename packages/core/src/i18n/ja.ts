@@ -310,6 +310,8 @@ export const ja: MessageCatalog = {
   waveformLabel: '音声波形',
   snapToPausesBtn: '話の切れ目に合わせる',
   snapToPausesNone: '開始点と終了点の近くに話の切れ目がありません',
+  sentenceNone: 'この先に移動できる文が見つかりません',
+  shortcutSentence: '次の文 / 前の文',
   shortcutPlayEdge: '選択ハンドル側の1.5秒だけ再生',
   playBoardBtn: 'ボードを通しで再生',
   stopBoardBtn: '停止',

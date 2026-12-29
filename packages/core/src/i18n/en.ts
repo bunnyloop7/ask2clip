@@ -307,6 +307,8 @@ export const en = {
   waveformLabel: 'Audio waveform',
   snapToPausesBtn: 'Snap to pauses',
   snapToPausesNone: 'No pause near the start or end point',
+  sentenceNone: 'No further sentence found here',
+  shortcutSentence: 'Next / previous sentence',
   shortcutPlayEdge: 'Play the last or first 1.5s of the active handle',
   playBoardBtn: 'Play board',
   stopBoardBtn: 'Stop',

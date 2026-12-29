@@ -68,6 +68,8 @@ export interface TrimTimelineProps {
   onPlaySelection?: () => void;
   /** `null` if no pause is near either edge. */
   onSnapToPauses?: (() => void) | null;
+  /** What a key could not do, shown beside the snap button. */
+  keyNotice?: string | null;
 }
 
 export function mediaUrlForToken(os: Os, token: string): string {
@@ -142,6 +144,7 @@ export function TrimTimeline({
   onStepFrame,
   onPlaySelection,
   onSnapToPauses,
+  keyNotice,
 }: TrimTimelineProps) {
   const trackRef = useRef<HTMLElement | null>(null);
   const isDraggingRef = useRef(false);
@@ -456,6 +459,10 @@ export function TrimTimeline({
               {t.snapToPausesBtn}
             </button>
           )}
+          {/* Always there, so that a screen reader announces what appears in it. */}
+          <span className="muted" role="status">
+            {keyNotice}
+          </span>
         </div>
 
         <div className="row row-tight" title={t.timelineZoomHint}>

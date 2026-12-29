@@ -72,6 +72,7 @@ export function ShortcutsModal({
     { keys: '← / →', label: t.shortcutSeek },
     { keys: ', / .', label: t.shortcutStepFrame },
     { keys: 'Shift+, / .', label: t.shortcutSpeed },
+    { keys: 'N / Shift+N', label: t.shortcutSentence },
     { keys: 'L', label: t.abLoop },
     { keys: 'P', label: t.playSelectionBtn },
     { keys: 'Shift+P', label: t.shortcutPlayEdge },

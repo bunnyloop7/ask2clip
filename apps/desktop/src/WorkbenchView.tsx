@@ -103,6 +103,7 @@ import {
 } from './useNextPreview';
 import { useRememberedVolume } from './useRememberedVolume';
 import { useSelectionPlayback } from './useSelectionPlayback';
+import { useSentenceJump } from './useSentenceJump';
 import { useToolScan } from './useToolScan';
 import { useTranscript } from './useTranscript';
 import { useWorkbenchRoute } from './useWorkbenchRoute';
@@ -529,18 +530,22 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     [previewWindow, seekTo, selectionPlayback],
   );
 
+  /** The time of the picture on screen. `currentMs` lags behind a video that plays. */
+  const shownMs = useCallback(() => {
+    const video = videoRef.current;
+    const isPlaying = video !== null && !video.paused;
+    return isPlaying ? mediaOriginMs + video.currentTime * 1000 : currentMs;
+  }, [currentMs, mediaOriginMs]);
+
   const stepFrame = useCallback(
     (delta: -1 | 1) => {
       const info = selectedSourceRef.current;
       if (!info) return;
-      const video = videoRef.current;
-      // `currentMs` lags behind a video that plays.
-      const isPlaying = video !== null && !video.paused;
-      const fromMs = isPlaying ? mediaOriginMs + video.currentTime * 1000 : currentMs;
-      video?.pause();
+      const fromMs = shownMs();
+      videoRef.current?.pause();
       seekTo(stepFrameMs(fromMs, info.fps_milli, delta, info.duration_ms), false);
     },
-    [currentMs, mediaOriginMs, seekTo],
+    [seekTo, shownMs],
   );
 
   const activateSource = useCallback(
@@ -1104,6 +1109,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     waveform,
   ]);
 
+  const sentences = useSentenceJump(cues, waveform, seekTo, selectedSourceKey);
+
   const nudge = useCallback(
     (edge: 'in' | 'out', deltaMs: number) => {
       if (!selectedSource) return;
@@ -1215,6 +1222,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         case 'snap_to_pauses':
           snapToPauses?.();
           break;
+        case 'jump_sentence':
+          sentences.jump(shownMs(), action.direction);
+          break;
         case 'seek':
           seekTo(currentMs + action.deltaMs);
           break;
@@ -1259,6 +1269,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     playSelection,
     seekTo,
     selectionPlayback,
+    sentences.jump,
+    shownMs,
     snapToPauses,
     selectedClip,
     selectedSource,
@@ -2479,6 +2491,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   onStepFrame={stepFrame}
                   onPlaySelection={() => playSelection(null)}
                   onSnapToPauses={snapToPauses}
+                  keyNotice={sentences.isMissed ? t.sentenceNone : null}
                 />
 
                 <div className="row wrap">

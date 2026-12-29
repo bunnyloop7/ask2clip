@@ -478,6 +478,40 @@ function pauseBoundary(
   return best;
 }
 
+/** Just before speech begins again. Where the analysed part cuts a pause off, it does not. */
+function speechStartAfter(span: TimeSpan, coverage: TimeSpan): number | null {
+  if (span.end_ms >= coverage.end_ms) return null;
+  const middle = Math.round((span.start_ms + span.end_ms) / 2);
+  return Math.max(middle, span.end_ms - PAUSE_PADDING_MS);
+}
+
+/** The points after the pauses where snapping would put the start of a range. */
+export function pauseSpeechStarts(silences: readonly TimeSpan[], coverage: TimeSpan): number[] {
+  return silences.flatMap((span) => speechStartAfter(span, coverage) ?? []);
+}
+
+const SAME_START_MS = 50;
+const RESTART_MS = 1_500;
+
+/**
+ * The next sentence start, or going back: the start of the current sentence, and within its first
+ * 1.5 s the one before. `null` if there is none.
+ */
+export function sentenceStartFrom(
+  starts: readonly number[],
+  positionMs: number,
+  direction: -1 | 1,
+): number | null {
+  const sorted = [...starts].sort((a, b) => a - b);
+  // A player does not land exactly on the time it was sent to.
+  const reached = positionMs + SAME_START_MS;
+  if (direction === 1) return sorted.find((start) => start > reached) ?? null;
+  const current = sorted.findLast((start) => start <= reached);
+  if (current === undefined) return null;
+  if (positionMs - current > RESTART_MS) return current;
+  return sorted.findLast((start) => start < current - SAME_START_MS) ?? null;
+}
+
 /**
  * Moves the start to just before speech begins and the end to just after it stops. `coverage` is
  * the analysed part. `null` if no edge has a pause nearby, or the clip would become too short.
@@ -493,11 +527,7 @@ export function snapRangeToSilences(
   const middle = (span: TimeSpan) => Math.round((span.start_ms + span.end_ms) / 2);
   // Where the analysed part cuts a pause off, speech does not begin or end.
   const start = isCovered(inMs)
-    ? pauseBoundary(silences, inMs, (span) =>
-        span.end_ms >= coverage.end_ms
-          ? null
-          : Math.max(middle(span), span.end_ms - PAUSE_PADDING_MS),
-      )
+    ? pauseBoundary(silences, inMs, (span) => speechStartAfter(span, coverage))
     : null;
   const end = isCovered(outMs)
     ? pauseBoundary(silences, outMs, (span) =>

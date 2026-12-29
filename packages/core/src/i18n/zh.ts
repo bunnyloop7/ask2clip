@@ -307,6 +307,8 @@ export const zh: MessageCatalog = {
   waveformLabel: '音频波形',
   snapToPausesBtn: '对齐到停顿',
   snapToPausesNone: '起点和终点附近没有停顿',
+  sentenceNone: '这里找不到可跳转的句子了',
+  shortcutSentence: '下一句 / 上一句',
   shortcutPlayEdge: '只播放当前手柄一侧的 1.5 秒',
   playBoardBtn: '连续播放剪辑板',
   stopBoardBtn: '停止',
