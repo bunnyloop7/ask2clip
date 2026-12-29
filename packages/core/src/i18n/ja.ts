@@ -297,4 +297,7 @@ export const ja: MessageCatalog = {
   snapToPausesBtn: '話の切れ目に合わせる',
   snapToPausesNone: '開始点と終了点の近くに話の切れ目がありません',
   shortcutPlayEdge: '選択ハンドル側の1.5秒だけ再生',
+  playBoardBtn: 'ボードを通しで再生',
+  stopBoardBtn: '停止',
+  outputSourceEdge: '元',
 };

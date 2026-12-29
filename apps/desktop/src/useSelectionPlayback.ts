@@ -12,6 +12,8 @@ export interface SelectionPlaybackContext {
   /** Names the range, the loop and the video. Playing ends when one of them changes. */
   resetKey: string;
   onStopped: (atMs: number) => void;
+  /** The user paused or sought before the end point was reached. */
+  onInterrupted?: () => void;
 }
 
 /**
@@ -83,12 +85,17 @@ export function useSelectionPlayback(context: SelectionPlaybackContext) {
         const { pendingSeekMsRef } = contextRef.current;
         // Without a stop, our own seek to the end point must not forget where it left the player.
         if (stopRef.current === null || pendingSeekMsRef.current !== null) return;
-        if (Math.abs(positionMs(video) - expectedMsRef.current) > SEEK_SLACK_MS) cancel();
+        if (Math.abs(positionMs(video) - expectedMsRef.current) <= SEEK_SLACK_MS) return;
+        cancel();
+        contextRef.current.onInterrupted?.();
       },
       handlePause(video: HTMLVideoElement) {
         // The end of a loaded part also pauses, and so does the change to the next part.
         if (video.ended || contextRef.current.pendingSeekMsRef.current !== null) return;
-        if (stopRef.current !== null) cancel();
+        // The event of an earlier pause can arrive after playing has started again.
+        if (!video.paused || stopRef.current === null) return;
+        cancel();
+        contextRef.current.onInterrupted?.();
       },
     };
   }, []);

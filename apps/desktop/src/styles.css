@@ -1181,6 +1181,17 @@ kbd {
   flex-shrink: 0;
 }
 
+.clip-picture {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 44px;
+  height: 26px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--border);
+}
+
 .clip-info-col {
   display: grid;
   gap: 2px;
@@ -1188,12 +1199,27 @@ kbd {
   flex: 1 1 auto;
 }
 
+.clip-info-col .row {
+  flex-wrap: wrap;
+  row-gap: 1px;
+}
+
+.clip-info-col .badge {
+  min-height: 0;
+  padding-block: 0;
+}
+
+.clip-info-col .row > span {
+  white-space: nowrap;
+}
+
 .clip-title-btn {
+  /* An ellipsis needs a block. */
+  display: block;
   min-height: 0;
   padding: 0;
   border: 0;
   background: transparent;
-  justify-content: flex-start;
   text-align: left;
   font-weight: 550;
   width: 100%;

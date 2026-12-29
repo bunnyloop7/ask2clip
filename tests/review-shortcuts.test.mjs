@@ -17,6 +17,7 @@ import {
   L_PREVIEW_WINDOW_MS,
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
+  MESSAGES,
   MIN_CLIP_MS,
   matchQuickExportPreset,
   nextHeatmapPeak,
@@ -580,15 +581,49 @@ describe('transcript sync, snap, handle nudging, storyboards, and composite pres
     const frame = buildFixedFrame('4:5', 1080);
     expect(frame).toEqual({ kind: 'fixed', aspect: '4:5', width: 1080, height: 1350 });
     expect(
-      describeCompositeOutput({
-        frame,
-        fps: { kind: 'fixed', num: 30000, den: 1001 },
-        fit: 'blur_pad',
-        video_codec: 'h264',
-        audio_codec: 'aac',
-        container: 'mp4',
-      }),
-    ).toBe('1080×1350 (4:5) · 29.97fps · blur_pad');
+      describeCompositeOutput(
+        {
+          frame,
+          fps: { kind: 'fixed', num: 30000, den: 1001 },
+          fit: 'blur_pad',
+          video_codec: 'h264',
+          audio_codec: 'aac',
+          container: 'mp4',
+        },
+        MESSAGES.en,
+      ),
+    ).toBe('1080×1350 (4:5) · 29.97fps · Blur pad');
+  });
+
+  test.each(Object.keys(MESSAGES))('writes the output summary in %s', (locale) => {
+    const t = MESSAGES[locale];
+    const fits = {
+      blur_pad: t.fitBlurPad,
+      letterbox: t.fitLetterbox,
+      crop_center: t.fitCropCenter,
+    };
+    for (const [fit, fitText] of Object.entries(fits)) {
+      const line = describeCompositeOutput(
+        {
+          frame: { kind: 'match_first_clip', short_edge: 1080 },
+          fps: { kind: 'match_first_clip' },
+          fit,
+          video_codec: 'h264',
+          audio_codec: 'aac',
+          container: 'mp4',
+        },
+        t,
+        720,
+      );
+      expect(line).toBe(
+        `${t.fpsMatchFirst} (1080p, ${t.outputSourceEdge} 720p) · ${t.frameRateLabel}: ${t.aspectMatchShort} · ${fitText}`,
+      );
+      expect(line).not.toMatch(/match_first|blur_pad|crop_center/);
+      if (locale !== 'en') {
+        // Only the units stay.
+        expect(line.replace(/\d+(p|fps)/g, '')).not.toMatch(/[A-Za-z]/);
+      }
+    }
   });
 });
 
@@ -840,5 +875,18 @@ describe('formatQuote', () => {
     expect(kept.length).toBeLessThanOrEqual(5000);
     expect(kept.length).toBeGreaterThan(4990);
     expect(kept.endsWith('\u2026')).toBe(true);
+  });
+});
+
+describe('playing the board', () => {
+  test('Shift+Space plays or stops the board in the workbench only', () => {
+    const key = { ...baseKey, code: 'Space', shiftKey: true, keyCode: 32 };
+    for (const os of ['windows', 'macos']) {
+      expect(resolveShortcut(key, 'workbench', os)).toEqual({ kind: 'play_board' });
+      expect(resolveShortcut(key, 'quick', os)).toBeNull();
+      expect(resolveShortcut({ ...key, targetKind: 'text_input' }, 'workbench', os)).toBeNull();
+      expect(resolveShortcut({ ...key, targetKind: 'interactive' }, 'workbench', os)).toBeNull();
+      expect(resolveShortcut({ ...key, isComposing: true }, 'workbench', os)).toBeNull();
+    }
   });
 });

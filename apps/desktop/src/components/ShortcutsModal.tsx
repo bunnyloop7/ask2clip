@@ -75,6 +75,7 @@ export function ShortcutsModal({
     { keys: 'L', label: t.abLoop },
     { keys: 'P', label: t.playSelectionBtn },
     { keys: 'Shift+P', label: t.shortcutPlayEdge },
+    ...(scope === 'workbench' ? [{ keys: 'Shift+Space', label: t.playBoardBtn }] : []),
   ];
 
   const trimRows: ShortcutRow[] = [

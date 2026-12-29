@@ -813,6 +813,7 @@ pub fn parse_probe_json(
         .unwrap_or_default();
 
     let mut subtitles = Vec::new();
+    let mut originals = Vec::new();
     for (field, kind) in [
         ("subtitles", SubtitleKind::Manual),
         ("automatic_captions", SubtitleKind::Auto),
@@ -820,6 +821,11 @@ pub fn parse_probe_json(
         if let Some(map) = obj.get(field).and_then(Value::as_object) {
             let mut langs: Vec<&String> = map.keys().collect();
             if kind == SubtitleKind::Auto {
+                // Read before the filter below, which drops the marks.
+                originals = langs
+                    .iter()
+                    .filter_map(|lang| lang.strip_suffix("-orig"))
+                    .collect();
                 keep_spoken_languages(&mut langs);
             }
             langs.sort();
@@ -835,6 +841,18 @@ pub fn parse_probe_json(
                 }
             }
         }
+    }
+
+    let spoken = obj
+        .get("language")
+        .and_then(Value::as_str)
+        .filter(|language| !language.is_empty())
+        .or(match originals[..] {
+            [only] => Some(only),
+            _ => None,
+        });
+    if let Some(spoken) = spoken {
+        put_spoken_first(&mut subtitles, spoken);
     }
 
     let heatmap = obj
@@ -906,6 +924,21 @@ pub fn parse_probe_json(
         thumbnail_url,
         raw_json: raw_bytes.to_vec(),
     })
+}
+
+/// Quotes, sentence snapping and the search must work on what is said, not on a translation of it.
+/// All callers take the first track.
+fn put_spoken_first(tracks: &mut [SubtitleTrack], spoken: &str) {
+    let primary = |lang: &str| lang.split('-').next().unwrap_or(lang).to_ascii_lowercase();
+    tracks.sort_by_key(|track| {
+        let lang = track.lang.strip_suffix("-orig").unwrap_or(&track.lang);
+        if primary(lang) != primary(spoken) {
+            // The sort is stable: the other tracks stay as they are.
+            return (true, false, false);
+        }
+        let is_auto = track.kind == SubtitleKind::Auto;
+        (false, is_auto, !lang.eq_ignore_ascii_case(spoken))
+    });
 }
 
 /// YouTube lists its automatic captions translated into every language it knows. `yt-dlp` marks the
@@ -1509,6 +1542,82 @@ mod tests {
     }
 
     #[test]
+    fn the_tracks_of_the_spoken_language_come_first() {
+        let tracks = |language: Option<&str>, manual: &[&str], auto: &[&str]| {
+            let map = |langs: &[&str]| {
+                langs
+                    .iter()
+                    .map(|lang| ((*lang).to_owned(), json!([])))
+                    .collect::<serde_json::Map<_, _>>()
+            };
+            let sample = json!({
+                "extractor_key": "Youtube", "id": "EXAMPLE0001", "title": "Talk", "duration": 120.0,
+                "formats": [{ "vcodec": "vp9", "width": 1920, "height": 1080 }],
+                "language": language,
+                "subtitles": map(manual),
+                "automatic_captions": map(auto),
+            });
+            let raw = serde_json::to_vec(&sample).unwrap();
+            let probed = parse_probe_json(&raw, Platform::Youtube, None, None, false).unwrap();
+            probed.info.subtitles
+        };
+        let named = |tracks: Vec<SubtitleTrack>| {
+            tracks
+                .into_iter()
+                .map(|t| match t.kind {
+                    SubtitleKind::Manual => t.lang,
+                    SubtitleKind::Auto => format!("{} (auto)", t.lang),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            named(tracks(Some("en-US"), &["ar", "en", "zh-CN"], &[])),
+            ["en", "ar", "zh-CN"]
+        );
+        assert_eq!(
+            named(tracks(
+                Some("en"),
+                &["ar", "en-GB", "en"],
+                &["en", "en-orig"]
+            )),
+            ["en", "en-GB", "en (auto)", "ar"]
+        );
+        assert_eq!(
+            named(tracks(Some("zh"), &["ja", "zh-Hans"], &[])),
+            ["zh-Hans", "ja"]
+        );
+        assert_eq!(
+            named(tracks(
+                Some("es"),
+                &["ar"],
+                &["en", "en-orig", "es", "es-orig", "fr"]
+            )),
+            ["es (auto)", "ar", "en (auto)"]
+        );
+        assert_eq!(
+            named(tracks(None, &["ar", "de"], &["fr", "ja", "ja-orig"])),
+            ["ja (auto)", "ar", "de"]
+        );
+        // Nothing says what is spoken.
+        assert_eq!(
+            named(tracks(None, &["en", "ar"], &["fr", "de"])),
+            ["ar", "en", "de (auto)", "fr (auto)"]
+        );
+        assert_eq!(
+            named(tracks(None, &["ar"], &["en", "en-orig", "es", "es-orig"])),
+            ["ar", "en (auto)", "es (auto)"]
+        );
+
+        // A translation by hand must not win over what is said.
+        let spoken_only_by_machine = tracks(Some("en"), &["ar"], &["en", "en-orig"]);
+        assert_eq!(
+            crate::transcript::pick_subtitle_lang(&spoken_only_by_machine, None).as_deref(),
+            Some("en")
+        );
+    }
+
+    #[test]
     fn a_youtube_id_with_an_underscore_is_the_requested_video() {
         let sample = json!({
             "extractor_key": "Youtube", "id": "EXAMPLE_001", "title": "Talk", "duration": 120.0,
@@ -1566,7 +1675,7 @@ mod tests {
             tracks
                 .map(|t| (t.lang.as_str(), t.kind))
                 .collect::<Vec<_>>(),
-            [("en", SubtitleKind::Manual), ("ko", SubtitleKind::Auto)]
+            [("ko", SubtitleKind::Auto), ("en", SubtitleKind::Manual)]
         );
         assert_eq!(probed.info.heatmap.as_ref().map(Vec::len), Some(2));
         assert_eq!(probed.info.short_edges, vec![1080]);

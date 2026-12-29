@@ -34,6 +34,7 @@ export type ShortcutAction =
   | { kind: 'move_clip'; direction: -1 | 1 }
   | { kind: 'undo' }
   | { kind: 'redo' }
+  | { kind: 'play_board' }
   | { kind: 'toggle_shortcuts_help' };
 
 export function resolveShortcut(
@@ -115,6 +116,8 @@ export function resolveShortcut(
         return { kind: 'toggle_shortcuts_help' };
       case 'KeyP':
         return { kind: 'play_selection', edgeOnly: true };
+      case 'Space':
+        return scope === 'workbench' ? { kind: 'play_board' } : null;
       default:
         return null;
     }

@@ -30,7 +30,8 @@ export interface PreviewWaveformEvent {
 
 export interface NextPreview {
   sourceKey: string;
-  window: PreviewWindow;
+  /** `null` for all of a short video. */
+  window: PreviewWindow | null;
   /** `null` until the command has answered. */
   jobId: string | null;
   ready: PreviewReadyEvent | null;
@@ -38,7 +39,7 @@ export interface NextPreview {
   hasFailed: boolean;
 }
 
-/** Holds the part of a long video that plays next, while the current part still plays. */
+/** Holds what plays next, while something else still plays. */
 export function useNextPreview() {
   const nextRef = useRef<NextPreview | null>(null);
 
@@ -52,12 +53,12 @@ export function useNextPreview() {
 
   /** Does nothing if the same part is there or on its way, or if it failed before. */
   const prepare = useCallback(
-    (sourceKey: string, window: PreviewWindow, forceProxy: boolean) => {
+    (sourceKey: string, window: PreviewWindow | null, forceProxy: boolean) => {
       const current = nextRef.current;
       if (
         current?.sourceKey === sourceKey &&
-        current.window.in_ms === window.in_ms &&
-        current.window.out_ms === window.out_ms
+        current.window?.in_ms === window?.in_ms &&
+        current.window?.out_ms === window?.out_ms
       ) {
         return;
       }
@@ -90,7 +91,7 @@ export function useNextPreview() {
       if (!next || next.sourceKey !== sourceKey || next.hasFailed) return null;
       if (!next.ready && !next.jobId) return null;
       const window = next.ready?.window ?? next.window;
-      if (!isTargetInPreviewWindow(targetMs, window, durationMs)) return null;
+      if (window && !isTargetInPreviewWindow(targetMs, window, durationMs)) return null;
       nextRef.current = null;
       return next;
     },
@@ -103,7 +104,8 @@ export function useNextPreview() {
     const unlistenReady = listen<PreviewReadyEvent>('preview://ready', ({ payload }) => {
       const next = nextRef.current;
       if (!next || next.ready || !isFor(next, payload)) return;
-      if (!payload.window || !isTargetInPreviewWindow(next.window.in_ms, payload.window)) return;
+      const { window } = next;
+      if (window && !isTargetInPreviewWindow(window.in_ms, payload.window ?? null)) return;
       next.ready = payload;
     });
     const unlistenWaveform = listen<PreviewWaveformEvent>('preview://waveform', ({ payload }) => {

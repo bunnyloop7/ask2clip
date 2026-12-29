@@ -294,6 +294,9 @@ export const en = {
   snapToPausesBtn: 'Snap to pauses',
   snapToPausesNone: 'No pause near the start or end point',
   shortcutPlayEdge: 'Play the last or first 1.5s of the active handle',
+  playBoardBtn: 'Play board',
+  stopBoardBtn: 'Stop',
+  outputSourceEdge: 'source',
 } as const;
 
 export type MessageKey = keyof typeof en;

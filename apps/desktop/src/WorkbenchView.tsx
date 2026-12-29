@@ -5,6 +5,7 @@ import {
   type Aspect,
   adjustRangeBoundary,
   type Bootstrap,
+  boardClipsInOrder,
   buildFixedFrame,
   type Candidate,
   type ClipEdl,
@@ -55,6 +56,7 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ClipPicture } from './components/ClipPicture';
 import { ErrorAlert } from './components/ErrorAlert';
 import { JobList } from './components/JobList';
 import type { JobProgressView } from './components/JobStatusCard';
@@ -62,7 +64,10 @@ import { ShortcutsModal } from './components/ShortcutsModal';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import { mediaUrlForToken, type TimelineWaveform, TrimTimeline } from './components/TrimTimeline';
 import { THIRD_PARTY_NOTICES } from './notices.generated';
+import { useBoardPlayback } from './useBoardPlayback';
+import { useClipPictures } from './useClipPictures';
 import {
+  type NextPreview,
   type PreviewReadyEvent,
   type PreviewWaveformEvent,
   useNextPreview,
@@ -225,6 +230,10 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   /** The long video that has to be downloaded in parts, because streaming it failed. */
   const notStreamableRef = useRef<string | null>(null);
   const nextPreview = useNextPreview();
+  /** The next clip of the board, while the board plays. */
+  const boardNext = useNextPreview();
+  const boardPlaybackRef = useRef<ReturnType<typeof useBoardPlayback> | null>(null);
+  const clipProbesRef = useRef(new Map<string, Promise<SourceInfo>>());
   usePauseOnClose(videoRef, playWhenLoadedRef);
   const nudgeCommitTimerRef = useRef<number | null>(null);
   /** Counts the choices of what to open, so that a late lookup does not replace a newer one. */
@@ -272,9 +281,19 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     videoRef,
     pendingSeekMsRef,
     mediaOriginMs,
-    resetKey: `${selectedSourceKey} ${effectiveInMs} ${effectiveOutMs} ${abLoop}`,
-    onStopped: setCurrentMs,
+    resetKey: `${selectedSourceKey} ${effectiveInMs} ${effectiveOutMs}`,
+    onStopped: (atMs) => {
+      setCurrentMs(atMs);
+      boardPlaybackRef.current?.dispatch({ type: 'ended' });
+    },
+    onInterrupted: () => boardPlaybackRef.current?.stop(),
   });
+
+  const toggleAbLoop = useCallback(() => {
+    // The board ignores the loop, so its end point stays.
+    if (!boardPlaybackRef.current?.isRunning()) selectionPlayback.cancel();
+    setAbLoop((prev) => !prev);
+  }, [selectionPlayback]);
 
   const loadBoard = useCallback(async () => {
     try {
@@ -392,9 +411,25 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         pendingSeekMsRef.current = null;
         setPreviewLoading(false);
         setErrorCode(parseErrorCode(err));
+        boardPlaybackRef.current?.fail();
       }
     },
     [cancelPendingPreview],
+  );
+
+  /** Shows a part that was prepared in advance, or waits for it. */
+  const adoptPreview = useCallback(
+    (next: NextPreview) => {
+      if (next.ready) {
+        showPreview(next.ready, next.waveform);
+      } else {
+        activePreviewJobIdRef.current = next.jobId;
+        previewPendingRef.current = true;
+        requestedWindowRef.current = next.window;
+        setPreviewLoading(true);
+      }
+    },
+    [showPreview],
   );
 
   const seekTo = useCallback(
@@ -405,7 +440,10 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       const isPlaying = shouldPlay ?? (video !== null && !video.paused);
       const clamped = Math.max(0, Math.min(info.duration_ms, Math.round(targetMs)));
       isScrubbingRef.current = false;
-      if (!keepSelectionStop) selectionPlayback.cancel();
+      if (!keepSelectionStop) {
+        selectionPlayback.cancel();
+        boardPlaybackRef.current?.stop();
+      }
       setCurrentMs(clamped);
       if (
         info.preview_tier === 'L' &&
@@ -420,14 +458,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         const next = nextPreview.take(info.source_key, clamped, info.duration_ms);
         if (next) {
           cancelPendingPreview();
-          if (next.ready) {
-            showPreview(next.ready, next.waveform);
-          } else {
-            activePreviewJobIdRef.current = next.jobId;
-            previewPendingRef.current = true;
-            requestedWindowRef.current = next.window;
-            setPreviewLoading(true);
-          }
+          adoptPreview(next);
           return;
         }
         if (
@@ -453,6 +484,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       }
     },
     [
+      adoptPreview,
       cancelPendingPreview,
       mediaOriginMs,
       nextPreview,
@@ -460,7 +492,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       previewWindow,
       requestPreview,
       selectionPlayback,
-      showPreview,
     ],
   );
 
@@ -476,6 +507,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       ) {
         isScrubbingRef.current = true;
         selectionPlayback.cancel();
+        boardPlaybackRef.current?.stop();
         videoRef.current?.pause();
         setCurrentMs(clamped);
         return;
@@ -521,7 +553,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   }, []);
 
   const activateSource = useCallback(
-    async (info: SourceInfo, startAtMs = 0) => {
+    async (info: SourceInfo, startAtMs = 0, prepared: NextPreview | null = null) => {
       openTurnRef.current += 1;
       setSelectedSourceKey(info.source_key);
       setPreviewToken(null);
@@ -540,7 +572,12 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
       const lWindow =
         info.preview_tier === 'L' ? previewWindowForTarget(startAtMs, info.duration_ms) : null;
-      void requestPreview(info, lWindow, false);
+      if (prepared) {
+        cancelPendingPreview();
+        adoptPreview(prepared);
+      } else {
+        void requestPreview(info, lWindow, false);
+      }
       void loadTranscript(info);
       if (info.preview_tier === 'L' && info.has_storyboard) {
         void invoke<StoryboardSprite[]>('fetch_storyboard', { sourceKey: info.source_key })
@@ -550,7 +587,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           .catch(() => {});
       }
     },
-    [loadTranscript, requestPreview],
+    [adoptPreview, cancelPendingPreview, loadTranscript, requestPreview],
   );
 
   const probeCandidate = useCallback(
@@ -558,7 +595,10 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       cand: Candidate,
       openAfter: boolean,
     ): Promise<{ info: SourceInfo | null; errorCode: string | null }> => {
-      if (openAfter) openTurnRef.current += 1;
+      if (openAfter) {
+        openTurnRef.current += 1;
+        boardPlaybackRef.current?.stop();
+      }
       const turn = openTurnRef.current;
       setProbingKeys((prev) => ({ ...prev, [cand.source_key]: true }));
       try {
@@ -635,48 +675,188 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     [board, cancelPendingNudge, loadBoard],
   );
 
-  const selectClipForEdit = useCallback(
-    async (clipId: string) => {
-      if (!board) return;
-      const clip = board.edl.clips.find((c) => c.clip_id === clipId);
-      if (!clip) return;
-      const src = board.edl.sources.find((s) => s.source_id === clip.source_id);
-      if (!src) return;
-      cancelPendingNudge();
-      openTurnRef.current += 1;
-      const turn = openTurnRef.current;
-      const sourceKey = `${src.platform}:${src.media_id}`;
-      setSelectedClipId(clip.clip_id);
-      setClipDraftRange({ inMs: clip.in_ms, outMs: clip.out_ms });
-      setClipLabelDraft(clip.label);
-
-      let info: SourceInfo | undefined = probedMap[sourceKey];
-      if (!info) {
-        try {
-          const probed = await invoke<SourceInfo>('probe_source', {
-            requestId: `clip_${Date.now()}`,
-            url: src.url,
-            sourceKey: null,
-          });
-          info = probed;
+  /** One lookup per video, also when playing the board asks for it twice. */
+  const probeClipSource = useCallback((url: string) => {
+    const probes = clipProbesRef.current;
+    let probe = probes.get(url);
+    if (!probe) {
+      probe = invoke<SourceInfo>('probe_source', {
+        requestId: `clip_${Date.now()}`,
+        url,
+        sourceKey: null,
+      })
+        .then((probed) => {
           setProbedMap((prev) => ({ ...prev, [probed.source_key]: probed }));
-        } catch (err: unknown) {
-          if (turn === openTurnRef.current) setErrorCode(parseErrorCode(err));
-          return;
-        }
+          return probed;
+        })
+        .finally(() => probes.delete(url));
+      probes.set(url, probe);
+    }
+    return probe;
+  }, []);
+
+  /** Plays a clip of the board from its start, loading no more than it has to. */
+  const playLoadedClip = (info: SourceInfo, inMs: number) => {
+    selectionPlayback.cancel();
+    const isSameSource = info.source_key === selectedSourceKey;
+    const isLong = info.preview_tier === 'L';
+    const isHere =
+      isSameSource && (!isLong || isTargetInPreviewWindow(inMs, previewWindow, info.duration_ms));
+    const prepared = isHere ? null : boardNext.take(info.source_key, inMs, info.duration_ms);
+    boardNext.drop();
+    if (isSameSource && !prepared) {
+      if (previewToken) {
+        seekTo(inMs, true, true);
+        return;
       }
-      if (turn !== openTurnRef.current) return;
-      if (selectedSourceKey !== info.source_key) {
-        void activateSource(info, clip.in_ms);
-      } else {
-        seekTo(clip.in_ms);
+      const isOnItsWay =
+        previewPendingRef.current &&
+        (!isLong || isTargetInPreviewWindow(inMs, requestedWindowRef.current, info.duration_ms));
+      if (isOnItsWay) {
+        pendingSeekMsRef.current = inMs;
+        playWhenLoadedRef.current = true;
+        return;
       }
+    }
+    // Removing the address of a video does not stop it.
+    videoRef.current?.pause();
+    if (isSameSource && prepared) {
+      cancelPendingPreview();
+      adoptPreview(prepared);
+    } else {
+      void activateSource(info, inMs, prepared);
+    }
+    // Also at 0, so that it starts once it is there.
+    pendingSeekMsRef.current = inMs;
+    playWhenLoadedRef.current = true;
+  };
+
+  /** `run` is set when playing the board loads the clip, and says whether it still wants it. */
+  const selectClipForEdit = async (
+    clipId: string,
+    run?: { isCurrent: () => boolean },
+  ): Promise<boolean> => {
+    const clip = board?.edl.clips.find((c) => c.clip_id === clipId);
+    const src = board?.edl.sources.find((s) => s.source_id === clip?.source_id);
+    if (!clip || !src) return false;
+    if (!run) boardPlaybackRef.current?.stop();
+    cancelPendingNudge();
+    openTurnRef.current += 1;
+    const turn = openTurnRef.current;
+    const sourceKey = `${src.platform}:${src.media_id}`;
+    setSelectedClipId(clip.clip_id);
+    setClipDraftRange({ inMs: clip.in_ms, outMs: clip.out_ms });
+    setClipLabelDraft(clip.label);
+
+    let info: SourceInfo | undefined = probedMap[sourceKey];
+    if (!info) {
+      try {
+        info = await probeClipSource(src.url);
+      } catch (err: unknown) {
+        if (turn === openTurnRef.current) setErrorCode(parseErrorCode(err));
+        return false;
+      }
+    }
+    if (turn !== openTurnRef.current) return true;
+    if (run?.isCurrent()) {
+      playLoadedClip(info, clip.in_ms);
+      return true;
+    }
+    // A run that was stopped meanwhile leaves the clip selected, so the player has to show it.
+    if (run && selectedClipIdRef.current !== clip.clip_id) return true;
+    if (selectedSourceKey !== info.source_key) {
+      void activateSource(info, clip.in_ms);
+    } else {
+      seekTo(clip.in_ms);
+    }
+    return true;
+  };
+
+  /** Loads what the next clip of the board will need. A failure shows when its turn comes. */
+  const prepareClip = async (clipId: string, isCurrent: () => boolean) => {
+    const clip = board?.edl.clips.find((c) => c.clip_id === clipId);
+    const src = board?.edl.sources.find((s) => s.source_id === clip?.source_id);
+    if (!clip || !src) return;
+    let info: SourceInfo | undefined = probedMap[`${src.platform}:${src.media_id}`];
+    if (!info) {
+      try {
+        info = await probeClipSource(src.url);
+      } catch {
+        return;
+      }
+    }
+    if (!isCurrent()) return;
+    const isLong = info.preview_tier === 'L';
+    if (info.source_key === selectedSourceKey) {
+      if (!isLong || isTargetInPreviewWindow(clip.in_ms, previewWindow, info.duration_ms)) return;
+    } else if (isLong && info.platform === 'youtube' && !info.login_required) {
+      // Such a video is streamed, and a stream opened now would push out the one that plays.
+      // The lookup above is the slow part of it.
+      return;
+    }
+    boardNext.prepare(
+      info.source_key,
+      isLong ? previewWindowForTarget(clip.in_ms, info.duration_ms) : null,
+      false,
+    );
+  };
+
+  const boardClips = useMemo(() => (board ? boardClipsInOrder(board.edl) : []), [board]);
+  const boardPlayback = useBoardPlayback({
+    clips: boardClips,
+    isVisible: tab === 'board',
+    selectedClipId,
+    draftRange: clipDraftRange,
+    isPlaying: playing,
+    hasWaveform: waveform !== null,
+    selectionPlayback,
+    isPlayerOf: (clipId) => {
+      const clip = board?.edl.clips.find((c) => c.clip_id === clipId);
+      const src = board?.edl.sources.find((s) => s.source_id === clip?.source_id);
+      return (
+        src !== undefined &&
+        selectedClipId === clipId &&
+        selectedSourceKey === `${src.platform}:${src.media_id}` &&
+        previewToken !== null
+      );
     },
-    [activateSource, board, cancelPendingNudge, probedMap, seekTo, selectedSourceKey],
-  );
+    load: (clipId, isCurrent) => selectClipForEdit(clipId, { isCurrent }),
+    abandonLoad: () => {
+      selectionPlayback.cancel();
+      cancelPendingPreview();
+      setPreviewLoading(false);
+      pendingSeekMsRef.current = null;
+      playWhenLoadedRef.current = false;
+      videoRef.current?.pause();
+    },
+    prepare: (clipId, isCurrent) => void prepareClip(clipId, isCurrent),
+    onEnd: () => {
+      playWhenLoadedRef.current = false;
+      boardNext.drop();
+    },
+    onTimeout: () => setErrorCode('REQUEST_TIMED_OUT'),
+  });
+  boardPlaybackRef.current = boardPlayback;
+  const boardRun = boardPlayback.run;
+
+  const toggleBoardPlayback = useCallback(() => {
+    const playback = boardPlaybackRef.current;
+    if (!playback) return;
+    if (playback.isRunning()) {
+      playback.stop();
+      videoRef.current?.pause();
+      return;
+    }
+    if (boardClips.length === 0) return;
+    setErrorCode(null);
+    playback.dispatch({ type: 'start', clips: boardClips, fromId: selectedClipId });
+  }, [boardClips, selectedClipId]);
+
+  const clipPictures = useClipPictures(board?.edl, probedMap);
 
   const jumpToSourceAt = useCallback(
     async (sourceKey: string, atMs: number) => {
+      boardPlaybackRef.current?.stop();
       openTurnRef.current += 1;
       const turn = openTurnRef.current;
       if (selectedSourceRef.current?.source_key === sourceKey) {
@@ -792,6 +972,10 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         pendingSeekMsRef.current = null;
         selectionPlayback.cancel();
         setPreviewLoading(false);
+        if (boardPlaybackRef.current?.isRunning()) {
+          if (summary.error) setErrorCode(summary.error.code);
+          boardPlaybackRef.current.fail();
+        }
       }
     });
     const unlistenProg = listen<JobProgressEvent>('job://progress', (event) => {
@@ -852,6 +1036,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       const endMs = Math.min(effectiveOutMs, selectedSource.duration_ms);
       const span = selectionPlaySpan(effectiveInMs, endMs, edge);
       if (!span) return;
+      boardPlaybackRef.current?.stop();
       selectionPlayback.cancel();
       seekTo(span.fromMs, true, true);
       // With the A-B loop on, a selected clip repeats instead.
@@ -937,7 +1122,10 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           setShowShortcuts((prev) => !prev);
           break;
         case 'toggle_ab_loop':
-          setAbLoop((prev) => !prev);
+          toggleAbLoop();
+          break;
+        case 'play_board':
+          toggleBoardPlayback();
           break;
         case 'step_playback_rate':
           setPlaybackRate((prev) => stepPlaybackRate(prev, action.delta));
@@ -945,6 +1133,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         case 'toggle_play': {
           const el = videoRef.current;
           if (!el) break;
+          // While the board plays, this is a pause, also between two clips.
+          if (boardPlaybackRef.current?.isRunning()) {
+            toggleBoardPlayback();
+            break;
+          }
           selectionPlayback.cancel();
           if (previewPendingRef.current && pendingSeekMsRef.current !== null) {
             playWhenLoadedRef.current = !playWhenLoadedRef.current;
@@ -1055,6 +1248,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     showShortcuts,
     stepFrame,
     tab,
+    toggleAbLoop,
+    toggleBoardPlayback,
   ]);
 
   const updateSettings = async (patch: Record<string, unknown>) => {
@@ -1101,6 +1296,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const loadUrlList = async (lines: string[]) => {
     if (lines.length === 0) return;
     let firstOpened = false;
+    boardPlayback.stop();
     openTurnRef.current += 1;
     const turn = openTurnRef.current;
     for (const rawUrl of lines.slice(0, 10)) {
@@ -1268,7 +1464,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     const ms = mediaOriginMs + Math.round(video.currentTime * 1000);
     setCurrentMs(ms);
     const loop =
-      abLoop && !selectionPlayback.isActive() && activeClipRange
+      abLoop && !selectionPlayback.isActive() && !boardPlayback.isRunning() && activeClipRange
         ? { in_ms: activeClipRange.inMs, out_ms: activeClipRange.outMs }
         : null;
     // `onEnded` follows and knows whether the video was playing.
@@ -1281,7 +1477,14 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       }
     }
     const jump = nextPlaybackJump(ms, previewWindow, selectedSource.duration_ms, loop);
-    if (!jump) return;
+    if (!jump) {
+      // A file can end a little before the end point of the clip.
+      if (hasEnded && video.ended && boardPlayback.isRunning() && selectionPlayback.isActive()) {
+        selectionPlayback.cancel();
+        boardPlayback.dispatch({ type: 'ended' });
+      }
+      return;
+    }
     if (hasEnded || (ms >= jump.atMs && !video.paused)) {
       seekTo(jump.targetMs, true, true);
     } else if (
@@ -1549,6 +1752,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                           onClick={() => {
                             const existing = probedMap[cand.source_key];
                             if (existing) {
+                              boardPlayback.stop();
                               setSelectedClipId(null);
                               setClipDraftRange(null);
                               void activateSource(existing, 0);
@@ -1772,7 +1976,13 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                           );
                         }
                       }}
-                      onTimeUpdate={(event) => followPlayback(event.currentTarget)}
+                      onTimeUpdate={(event) => {
+                        const video = event.currentTarget;
+                        if (!video.paused && pendingSeekMsRef.current === null) {
+                          boardPlayback.progress();
+                        }
+                        followPlayback(video);
+                      }}
                     >
                       <track kind="captions" />
                     </video>
@@ -1899,7 +2109,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     type="button"
                     className={`pill-btn ${abLoop ? 'pill-active' : ''}`}
                     title={`${t.abLoop} (L)`}
-                    onClick={() => setAbLoop((prev) => !prev)}
+                    onClick={toggleAbLoop}
                   >
                     {abLoop ? t.abLoopOn : t.abLoopOff}
                   </button>
@@ -2256,6 +2466,20 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   </span>
                 </div>
                 <div className="row row-tight">
+                  {boardRun && (
+                    <span className="badge mono">
+                      {boardRun.index + 1}/{boardRun.clips.length}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    className="btn-sm"
+                    title={`${boardRun ? t.stopBoardBtn : t.playBoardBtn} (Shift+Space)`}
+                    disabled={boardClips.length === 0}
+                    onClick={toggleBoardPlayback}
+                  >
+                    {boardRun ? t.stopBoardBtn : t.playBoardBtn}
+                  </button>
                   <button
                     type="button"
                     className="btn-sm"
@@ -2370,13 +2594,12 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                           ⋮⋮
                         </button>
                         <strong className="mono muted">#{index + 1}</strong>
-                        {thumbToken && (
-                          <img
-                            className="thumb-xs"
-                            src={mediaUrlForToken(bootstrap.os, thumbToken)}
-                            alt=""
-                          />
-                        )}
+                        <ClipPicture
+                          os={bootstrap.os}
+                          sprites={clipPictures[sourceKey] ?? []}
+                          atMs={clip.in_ms}
+                          thumbToken={thumbToken}
+                        />
                         <div className="clip-info-col">
                           <button
                             type="button"
@@ -2821,7 +3044,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 {board.edl.export.mode === 'composite' && board.edl.export.composite && (
                   <p className="muted mono">
                     {t.outputSpecPreview}:{' '}
-                    {describeCompositeOutput(board.edl.export.composite, firstClipSourceEdge)}
+                    {describeCompositeOutput(board.edl.export.composite, t, firstClipSourceEdge)}
                   </p>
                 )}
 

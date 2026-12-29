@@ -14,6 +14,7 @@ import type {
   TargetSize,
 } from './generated/contracts';
 import { outputSize } from './geometry';
+import type { MessageCatalog } from './i18n';
 
 export const MIN_CLIP_MS = 500;
 export const MAX_BOARD_CLIP_MS = 30 * 60 * 1000;
@@ -595,15 +596,24 @@ export function formatFpsLabel(fps: Fps): string {
 
 export function describeCompositeOutput(
   composite: Composite,
+  t: MessageCatalog,
   firstSourceShortEdge?: number | null,
 ): string {
+  const source = firstSourceShortEdge ? `, ${t.outputSourceEdge} ${firstSourceShortEdge}p` : '';
   const frameText =
     composite.frame.kind === 'fixed'
       ? `${composite.frame.width}×${composite.frame.height} (${composite.frame.aspect})`
-      : firstSourceShortEdge
-        ? `Match first (${composite.frame.short_edge}p, src ${firstSourceShortEdge}p)`
-        : `Match first (${composite.frame.short_edge}p)`;
-  return `${frameText} · ${formatFpsLabel(composite.fps)} · ${composite.fit}`;
+      : `${t.fpsMatchFirst} (${composite.frame.short_edge}p${source})`;
+  const fpsText =
+    composite.fps.kind === 'match_first_clip'
+      ? `${t.frameRateLabel}: ${t.aspectMatchShort}`
+      : formatFpsLabel(composite.fps);
+  const fitText = {
+    blur_pad: t.fitBlurPad,
+    letterbox: t.fitLetterbox,
+    crop_center: t.fitCropCenter,
+  }[composite.fit];
+  return `${frameText} · ${fpsText} · ${fitText}`;
 }
 
 export type QuickExportPresetId = 'fast_original' | 'precise_1080' | 'share_10mb' | 'share_25mb';

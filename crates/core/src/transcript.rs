@@ -36,9 +36,7 @@ pub fn pick_subtitle_lang(tracks: &[SubtitleTrack], preferred: Option<&str>) -> 
             return Some(pref.to_owned());
         }
     }
-    if let Some(manual) = tracks.iter().find(|t| t.kind == SubtitleKind::Manual) {
-        return Some(manual.lang.clone());
-    }
+    // The lookup has put the best track first.
     tracks.first().map(|t| t.lang.clone())
 }
 

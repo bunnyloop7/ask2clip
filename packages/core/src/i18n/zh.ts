@@ -294,4 +294,7 @@ export const zh: MessageCatalog = {
   snapToPausesBtn: '对齐到停顿',
   snapToPausesNone: '起点和终点附近没有停顿',
   shortcutPlayEdge: '只播放当前手柄一侧的 1.5 秒',
+  playBoardBtn: '连续播放剪辑板',
+  stopBoardBtn: '停止',
+  outputSourceEdge: '源',
 };

@@ -1419,12 +1419,25 @@ pub async fn fetch_storyboard(
     app: AppHandle,
     window: WebviewWindow,
     source_key: String,
+    known_only: Option<bool>,
 ) -> Result<Vec<StoryboardSprite>, AppError> {
     check_window_allowed(window.label(), WindowScope::Common)?;
     run_blocking(move || {
         let state = app.state::<AppState>();
         state.require_onboarding()?;
-        let raw = recent_raw_lookup(&state, &source_key, &CancelToken::default())?;
+        let raw = if known_only == Some(true) {
+            // Pictures in a list are not worth a lookup. An old one will do.
+            let known = state.get_probed_source(&source_key);
+            known
+                .ok_or_else(|| AppError {
+                    code: ErrorCode::SourceNotProbed,
+                    retryable: true,
+                    detail_redacted: "source was not looked up in this session".into(),
+                })?
+                .raw_json
+        } else {
+            recent_raw_lookup(&state, &source_key, &CancelToken::default())?
+        };
         let sheets = parse_storyboard_sheets(&raw, 6);
         let paths = state.storage_paths();
         let dir = paths.cache_root().join("thumbs");
