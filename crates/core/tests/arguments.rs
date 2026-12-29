@@ -12,7 +12,7 @@ use ask2clip_core::engine::ffmpeg::{
     self, Budget, BudgetPass, Canvas, ClipLength, Color, Encoder, Fades, GifSize, SoundCodec,
     Source,
 };
-use ask2clip_core::engine::ffprobe::{self, StreamKind};
+use ask2clip_core::engine::ffprobe::{self, AudioStream, MediaInfo, StreamKind};
 use ask2clip_core::engine::ytdlp::{Fetch, Pick, YtDlp};
 use ask2clip_core::geometry::CropArea;
 use ask2clip_core::source::SourceUrl;
@@ -22,6 +22,23 @@ type Cases = Vec<(String, Args)>;
 
 fn case(name: impl Into<String>, args: Args) -> (String, Args) {
     (name.into(), args)
+}
+
+fn with_sound(sample_rate: u32) -> MediaInfo {
+    MediaInfo {
+        is_mpeg_ts: false,
+        is_matroska: false,
+        start_us: None,
+        duration_us: None,
+        video: Vec::new(),
+        audio: vec![AudioStream {
+            codec: "aac".into(),
+            sample_rate: Some(sample_rate),
+            channels: Some(2),
+            start_us: None,
+            duration_us: None,
+        }],
+    }
 }
 
 fn ytdlp_cases() -> Cases {
@@ -361,7 +378,7 @@ fn ffmpeg_cases() -> Cases {
             "sound, M4A",
             ffmpeg::sound(
                 source.file,
-                false,
+                &with_sound(48_000),
                 10_250_000,
                 5_000_000,
                 Speed::NORMAL,
@@ -374,12 +391,25 @@ fn ffmpeg_cases() -> Cases {
             "sound, MP3, loudness",
             ffmpeg::sound(
                 source.file,
-                false,
+                &with_sound(48_000),
                 10_250_000,
                 5_000_000,
                 Speed::NORMAL,
                 SoundCodec::Mp3,
                 Some("<loudness>"),
+                Path::new("<job>/out.mp3"),
+            ),
+        ),
+        case(
+            "sound, MP3, low sample rate",
+            ffmpeg::sound(
+                source.file,
+                &with_sound(22_050),
+                10_250_000,
+                5_000_000,
+                Speed::NORMAL,
+                SoundCodec::Mp3,
+                None,
                 Path::new("<job>/out.mp3"),
             ),
         ),
@@ -447,7 +477,7 @@ fn ffmpeg_cases() -> Cases {
     let sped_sound = |pct, codec, norm| {
         ffmpeg::sound(
             Path::new("<job>/source.mp4"),
-            false,
+            &with_sound(48_000),
             10_250_000,
             5_000_000,
             speed(pct),

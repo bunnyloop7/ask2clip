@@ -85,7 +85,7 @@ pub struct Source<'a> {
 }
 
 /// Whether the sound that a cut takes has a single channel.
-pub fn is_mono(info: &MediaInfo) -> bool {
+fn is_mono(info: &MediaInfo) -> bool {
     info.audio.first().and_then(|audio| audio.channels) == Some(1)
 }
 
@@ -444,7 +444,7 @@ impl SoundCodec {
 #[allow(clippy::too_many_arguments)]
 pub fn sound(
     source: &Path,
-    is_mono: bool,
+    info: &MediaInfo,
     from_us: u64,
     length_us: u64,
     speed: Speed,
@@ -456,14 +456,19 @@ pub fn sound(
         SoundCodec::Aac => "aac",
         SoundCodec::Mp3 => "libmp3lame",
     };
-    common()
+    let mut args = common()
         .option("-ss", seconds(from_us))
         .option("-i", source)
         .with(["-map", "0:a:0"])
         .without_tags()
         .option("-af", exact_audio(length_us, speed, norm_filter))
-        .with(["-c:a", encoder, "-b:a", audio_rate(is_mono)])
-        .output(output)
+        .with(["-c:a", encoder, "-b:a", audio_rate(is_mono(info))]);
+    let sample_rate = info.audio.first().and_then(|audio| audio.sample_rate);
+    if codec == SoundCodec::Mp3 && sample_rate.is_some_and(|rate| rate < 32_000) {
+        // With these rates FFmpeg 9.1 writes a wrong encoder delay, and the sound is late.
+        args = args.with(["-ar", "48000"]);
+    }
+    args.output(output)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

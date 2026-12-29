@@ -854,7 +854,7 @@ fn another_speed_keeps_picture_and_sound_together_and_the_pitch() {
         let sound_only = job.join(format!("{pct}.m4a"));
         ffmpeg_run(ffmpeg::sound(
             &source.file,
-            ffmpeg::is_mono(&source.info),
+            &source.info,
             0,
             cut.length_us,
             speed,
@@ -872,6 +872,36 @@ fn another_speed_keeps_picture_and_sound_together_and_the_pitch() {
             let length = sound.len() as i64 * SECOND / 48_000;
             assert_near(length, length_us as i64, SECOND / 20, "length");
         }
+    }
+}
+
+#[test]
+fn sound_with_a_low_sample_rate_stays_in_its_place() {
+    let job = job("low-rate");
+    let source = job.join("source.wav");
+    let tone = "aevalsrc='between(t,1,1.5)*0.5*sin(2*PI*440*t)':s=22050:d=3";
+    let status = Command::new(find("ffmpeg"))
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", tone])
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let info = ffprobe::read_info(&run("ffprobe", ffprobe::info(&source))).unwrap();
+    for (name, codec) in [("mp3", SoundCodec::Mp3), ("m4a", SoundCodec::Aac)] {
+        let output = job.join(format!("sound.{name}"));
+        let length_us = 3_000_000;
+        ffmpeg_run(ffmpeg::sound(
+            &source,
+            &info,
+            0,
+            length_us,
+            Speed::NORMAL,
+            codec,
+            None,
+            &output,
+        ));
+        let (middle, _) = tone_middle_and_pitch(&samples(&output));
+        assert_near(middle, SECOND * 5 / 4, 5_000, name);
     }
 }
 

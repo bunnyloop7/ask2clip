@@ -194,6 +194,7 @@
 | MPEG-TS → MP4 다시 담기 (정밀 컷·합본 전, 문서 02 §6.1) | `-i <소스.ts> MAP -c copy -movflags +faststart <소스.mp4>` |
 
 - **소리가 한 채널이면** 정밀 컷과 소리 저장의 `-b:a`는 `128k`다. FFmpeg 9.1의 AAC 인코더는 한 채널에 `192k`를 주면 조용하다가 소리가 시작되는 곳에서 끝나지 않는다(문서 04 §6.18).
+- 소스의 표본율이 32kHz보다 낮으면 MP3 저장에 `-ar 48000`을 넣는다. FFmpeg 9.1은 이런 MP3에 인코더 지연을 잘못 적어 소리가 약 24ms 늦게 재생된다(문서 04 §6.18).
 - `VF` = `[crop=<W>:<H>:<X>:<Y>,][<HDR 변환>,]<색 변환·짝수 맞춤>,format=yuv420p,<setparams>`. 색 변환·`setparams`·HDR 변환 문자열은 문서 02 §6.2가 정본이다.
 - `AF` = `aresample=async=1:first_pts=0,apad=whole_dur=<길이>,atrim=duration=<길이>,asetpts=PTS-STARTPTS`
 - `VF-S` = `setpts=PTS-STARTPTS,fps=<fps>,trim=start=<OFF>,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=5,trim=end_frame=<N>,` + `VF`, `AF-S` = `atrim=start=<OFF>,asetpts=PTS-STARTPTS,` + `AF`

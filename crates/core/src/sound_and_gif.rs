@@ -164,7 +164,7 @@ pub(crate) fn run(
             .flatten();
         let args = ffmpeg::sound(
             &file,
-            ffmpeg::is_mono(&info),
+            &info,
             from_us,
             length_us,
             speed,

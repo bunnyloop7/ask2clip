@@ -1008,6 +1008,34 @@ libmp3lame
 192k
 <job>/out.mp3
 
+# sound, MP3, low sample rate
+-nostdin
+-hide_banner
+-v
+error
+-y
+-progress
+pipe:1
+-ss
+10.250000
+-i
+<job>/source.mp4
+-map
+0:a:0
+-map_metadata
+-1
+-map_chapters
+-1
+-af
+aresample=async=1:first_pts=0,apad=whole_dur=5.000000,atrim=duration=5.000000,asetpts=PTS-STARTPTS
+-c:a
+libmp3lame
+-b:a
+192k
+-ar
+48000
+<job>/out.mp3
+
 # decode check, sound
 -nostdin
 -hide_banner
