@@ -264,6 +264,14 @@ fn extract_youtube_time(parsed: &Url) -> Option<u64> {
         .flatten()
 }
 
+/// The picture that YouTube keeps at an address made from the video id, so that it can be shown
+/// while the video is still being looked up.
+pub fn youtube_picture_url(address: &NormalizedUrl) -> Option<String> {
+    let id = address.media_id.as_deref()?;
+    (address.platform == Platform::Youtube && is_youtube_id(id))
+        .then(|| format!("https://i.ytimg.com/vi/{id}/mqdefault.jpg"))
+}
+
 fn is_youtube_id(text: &str) -> bool {
     text.len() == 11 && text.bytes().all(|b| is_word(b) || b == b'-')
 }
@@ -1115,6 +1123,24 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn only_youtube_has_a_picture_before_the_lookup() {
+        let picture = |raw: &str| {
+            youtube_picture_url(&normalize_url(raw, UrlInputOrigin::Manual).expect("supported URL"))
+        };
+        let expected = Some("https://i.ytimg.com/vi/abcDEF12_-3/mqdefault.jpg".to_owned());
+        assert_eq!(picture("https://youtu.be/abcDEF12_-3?t=5"), expected);
+        assert_eq!(
+            picture("https://www.youtube.com/shorts/abcDEF12_-3"),
+            expected
+        );
+        assert_eq!(picture("https://x.com/user/status/1234567890"), None);
+        assert_eq!(
+            picture("https://www.tiktok.com/@user/video/1234567890"),
+            None
+        );
+    }
 
     #[test]
     fn parse_heatmap_validates_bounds_and_clamps_approx_eof() {

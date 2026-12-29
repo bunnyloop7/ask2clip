@@ -430,6 +430,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `detect_source_url` | quick | → `{ url?, via: clipboard \| accessibility \| none, skipped?: protected \| denied \| busy }` | 단축키 시점 1회 |
 | `codec_probe_report` | 공통 | `{ webview_version, supported[] }` | §5.2 프로브 결과 전달 |
 | `probe_source` | 공통 | `{ request_id, url }` 또는 `{ request_id, source_key }` → `SourceInfo` | 라이브·DRM이면 오류. 제한 시간 30초(초기값). `source_key`는 검색 후보를 자세히 조회할 때 쓴다 |
+| `lookup_picture` | quick | `{ url }` → 미디어 토큰 또는 `null` | 조회하는 동안 보여 줄 그림. YouTube만 주소의 ID로 `i.ytimg.com/vi/<id>/mqdefault.jpg`를 받아 `thumbs`에 보관한다. 다른 플랫폼·받기 실패·404는 `null`. URL 규칙은 `probe_source`와 같고 조회를 시작하거나 늦추지 않는다. 너비 120px 이하의 대체 그림은 화면에서 감춘다 |
 | `fetch_storyboard` | 공통 | `{ source_key, known_only?, at_ms? }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색·클립 목록 그림용(가용 시). 이미지 6장 안에서 영상 전체를 덮는 가장 큰 크기를 고른다. `known_only`는 이번 실행에서 조회한 결과만 쓰고(만료 무관) 없으면 조회하지 않고 `SOURCE_NOT_PROBED`. 이미지는 동시에 받고, 디스크에 있으면 다시 받지 않는다. `at_ms`를 주면 가장 큰 크기의 스토리보드에서 그 시각이 든 1장만 돌려주며 `known_only`처럼 새로 조회하지 않는다 |
 | `prepare_preview` | 공통 | `{ source_key, window?, force_proxy?, stream? }` → `job_id` | 완료 시 `preview://ready`. `stream`이 `true`면 L 등급을 받지 않고 바로 재생할 수 있는지 먼저 본다(§5.1) |
 | `quick_draft_save` / `quick_draft_get` | quick | `{ source_key, draft }` / `{ source_key }` → `{ draft? }` | 5분 메모리 초안 보관·복원(디스크 미저장, 비밀값 금지) |

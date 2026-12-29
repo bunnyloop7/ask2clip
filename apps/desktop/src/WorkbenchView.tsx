@@ -9,7 +9,6 @@ import {
   buildFixedFrame,
   type Candidate,
   type ClipEdl,
-  type Cue,
   type Cut,
   chapterClips,
   clampClipRange,
@@ -62,12 +61,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AddClipsButton, type BoardAddHandlers } from './components/AddClipsButton';
 import { ClipPicture } from './components/ClipPicture';
 import { ErrorAlert } from './components/ErrorAlert';
+import { JobAnnouncer } from './components/JobAnnouncer';
 import { JobList } from './components/JobList';
 import type { JobProgressView } from './components/JobStatusCard';
+import { PastedRangesBar, pasteIntoTimeField, usePastedRanges } from './components/PastedRanges';
 import { ScenePicture } from './components/ScenePicture';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { TranscriptPanel } from './components/TranscriptPanel';
-import { mediaUrlForToken, type TimelineWaveform, TrimTimeline } from './components/TrimTimeline';
+import {
+  mediaUrlForToken,
+  type TimelineWaveform,
+  TrimTimeline,
+  timeFieldProps,
+} from './components/TrimTimeline';
 import { THIRD_PARTY_NOTICES } from './notices.generated';
 import { useBoardPlayback } from './useBoardPlayback';
 import { useClipPictures } from './useClipPictures';
@@ -80,6 +86,7 @@ import {
   useStreamWaveform,
 } from './useNextPreview';
 import { useSelectionPlayback } from './useSelectionPlayback';
+import { useTranscript } from './useTranscript';
 
 type WorkbenchTab = 'board' | 'onboarding' | 'settings' | 'doctor' | 'about';
 
@@ -180,8 +187,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [playing, setPlaying] = useState(false);
   const [currentMs, setCurrentMs] = useState(0);
 
-  const [cues, setCues] = useState<Cue[]>([]);
-  const [transcriptLang, setTranscriptLang] = useState('');
+  const transcript = useTranscript();
+  const { cues, lang: transcriptLang, load: loadTranscript } = transcript;
   const [localTerm, setLocalTerm] = useState('');
   const [hits, setHits] = useState<Hit[]>([]);
 
@@ -223,7 +230,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const selectedSourceRef = useRef<SourceInfo | null>(null);
   const selectedClipIdRef = useRef<string | null>(null);
-  const transcriptLangRef = useRef('');
   const pendingSeekMsRef = useRef<number | null>(null);
   const isScrubbingRef = useRef(false);
   const requestedWindowRef = useRef<PreviewWindow | null>(null);
@@ -247,6 +253,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const openTurnRef = useRef(0);
 
   const selectedSource = selectedSourceKey ? (probedMap[selectedSourceKey] ?? null) : null;
+  const pastedRanges = usePastedRanges(tab === 'board' ? selectedSource : null);
   useStreamWaveform(
     selectedSource,
     previewPath === 'stream' && !playing,
@@ -259,9 +266,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   useEffect(() => {
     selectedClipIdRef.current = selectedClipId;
   }, [selectedClipId]);
-  useEffect(() => {
-    transcriptLangRef.current = transcriptLang;
-  }, [transcriptLang]);
 
   const cancelPendingNudge = useCallback(() => {
     if (nudgeCommitTimerRef.current !== null) {
@@ -538,27 +542,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     [currentMs, mediaOriginMs, seekTo],
   );
 
-  const loadTranscript = useCallback(async (info: SourceInfo, langOverride?: string) => {
-    const lang = langOverride ?? info.subtitles[0]?.lang ?? '';
-    setTranscriptLang(lang);
-    try {
-      const existing = await invoke<Cue[]>('transcript_get', {
-        sourceKey: info.source_key,
-        lang,
-        range: null,
-      });
-      setCues(existing);
-      return;
-    } catch {
-      // Fetch if not loaded yet.
-    }
-    if (info.subtitles.length > 0) {
-      await invoke('fetch_transcripts', {
-        items: [{ source_key: info.source_key, lang: lang || null }],
-      }).catch(() => {});
-    }
-  }, []);
-
   const activateSource = useCallback(
     async (info: SourceInfo, startAtMs = 0, prepared: NextPreview | null = null) => {
       openTurnRef.current += 1;
@@ -571,7 +554,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       activeWaveformJobIdRef.current = null;
       setWaveform(null);
       setStoryboards([]);
-      setCues([]);
       setHits([]);
       setCurrentMs(startAtMs);
       pendingSeekMsRef.current = startAtMs > 0 ? startAtMs : null;
@@ -972,17 +954,6 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         if (summary.error) {
           setErrorCode(summary.error.code);
         }
-      } else if (summary.kind === 'transcripts' && summary.state === 'COMPLETED') {
-        const current = selectedSourceRef.current;
-        if (current && summary.items.some((item) => item.source_key === current.source_key)) {
-          void invoke<Cue[]>('transcript_get', {
-            sourceKey: current.source_key,
-            lang: transcriptLangRef.current,
-            range: null,
-          })
-            .then((loaded) => setCues(loaded))
-            .catch(() => {});
-        }
       } else if (
         summary.kind === 'preview' &&
         summary.job_id === activePreviewJobIdRef.current &&
@@ -1110,6 +1081,39 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     waveform,
   ]);
 
+  const nudge = useCallback(
+    (edge: 'in' | 'out', deltaMs: number) => {
+      if (!selectedSource) return;
+      const next = nudgeRangeEdge(
+        effectiveInMs,
+        effectiveOutMs,
+        edge,
+        deltaMs,
+        selectedSource.duration_ms,
+        MAX_BOARD_CLIP_MS,
+      );
+      setClipDraftRange(next);
+      seekTo(edge === 'in' ? next.inMs : next.outMs);
+      cancelPendingNudge();
+      if (!selectedClip) return;
+      const clipId = selectedClip.clip_id;
+      nudgeCommitTimerRef.current = window.setTimeout(() => {
+        nudgeCommitTimerRef.current = null;
+        if (selectedClipIdRef.current !== clipId) return;
+        commitClipRange(clipId, next.inMs, next.outMs);
+      }, 300);
+    },
+    [
+      cancelPendingNudge,
+      commitClipRange,
+      effectiveInMs,
+      effectiveOutMs,
+      seekTo,
+      selectedClip,
+      selectedSource,
+    ],
+  );
+
   useEffect(() => {
     if (tab !== 'board') return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1224,28 +1228,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           }
           break;
         }
-        case 'nudge_handle': {
-          if (!selectedClip || !selectedSource) break;
-          const cur = clipDraftRange ?? { inMs: selectedClip.in_ms, outMs: selectedClip.out_ms };
-          const next = nudgeRangeEdge(
-            cur.inMs,
-            cur.outMs,
-            activeHandle,
-            action.deltaMs,
-            selectedSource.duration_ms,
-            MAX_BOARD_CLIP_MS,
-          );
-          setClipDraftRange(next);
-          seekTo(activeHandle === 'in' ? next.inMs : next.outMs);
-          cancelPendingNudge();
-          const clipId = selectedClip.clip_id;
-          nudgeCommitTimerRef.current = window.setTimeout(() => {
-            nudgeCommitTimerRef.current = null;
-            if (selectedClipIdRef.current !== clipId) return;
-            commitClipRange(clipId, next.inMs, next.outMs);
-          }, 300);
+        case 'nudge_handle':
+          if (selectedClip) nudge(activeHandle, action.deltaMs);
           break;
-        }
         default:
           break;
       }
@@ -1257,6 +1242,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     applyBoardOps,
     board,
     bootstrap.os,
+    nudge,
     cancelPendingNudge,
     clipDraftRange,
     commitClipRange,
@@ -1519,6 +1505,24 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     }
   };
 
+  const pasteTimes = (event: React.ClipboardEvent) =>
+    pasteIntoTimeField(event, (nextIn, nextOut) => {
+      setClipStartText(formatTime(nextIn));
+      setClipEndText(formatTime(nextOut));
+    });
+
+  const timeField = (edge: 'in' | 'out', textValue: string) =>
+    timeFieldProps(
+      edge,
+      parseTime(textValue),
+      selectedSource?.duration_ms ?? 0,
+      bootstrap.locale,
+      setActiveHandle,
+      nudge,
+    );
+  const startField = timeField('in', clipStartText);
+  const endField = timeField('out', clipEndText);
+
   return (
     <main
       className="shell drop-shell"
@@ -1591,6 +1595,16 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           isYtDlpOld={isYtDlpOld}
           t={t}
           onOpenDoctor={() => setTab('doctor')}
+        />
+      )}
+
+      {pastedRanges.pasted && (
+        <PastedRangesBar
+          key={pastedRanges.pasted.id}
+          pasted={pastedRanges.pasted}
+          t={t}
+          onDismiss={pastedRanges.dismiss}
+          {...boardAdd}
         />
       )}
 
@@ -2067,6 +2081,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   outMs={activeClipRange?.outMs ?? Math.min(selectedSource.duration_ms, 30_000)}
                   activeHandle={activeHandle}
                   maxClipMs={MAX_BOARD_CLIP_MS}
+                  locale={bootstrap.locale}
+                  onNudge={nudge}
                   heatmap={selectedSource.heatmap}
                   waveform={waveform}
                   chapters={selectedSource.chapters}
@@ -2120,15 +2136,17 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     <label className="row row-tight">
                       <span className="field-label">{t.startTime}</span>
                       <input
-                        className="mono time-input"
+                        {...startField}
                         value={clipStartText}
-                        onFocus={() => setActiveHandle('in')}
                         onChange={(e) => setClipStartText(e.target.value)}
+                        onPaste={pasteTimes}
                         onBlur={applyTypedClipRange}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                             e.preventDefault();
                             applyTypedClipRange();
+                          } else {
+                            startField.onKeyDown(e);
                           }
                         }}
                       />
@@ -2137,15 +2155,17 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                     <label className="row row-tight">
                       <span className="field-label">{t.endTime}</span>
                       <input
-                        className="mono time-input"
+                        {...endField}
                         value={clipEndText}
-                        onFocus={() => setActiveHandle('out')}
                         onChange={(e) => setClipEndText(e.target.value)}
+                        onPaste={pasteTimes}
                         onBlur={applyTypedClipRange}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                             e.preventDefault();
                             applyTypedClipRange();
+                          } else {
+                            endField.onKeyDown(e);
                           }
                         }}
                       />
@@ -2237,7 +2257,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                       className={`segmented-btn ${stageSubTab === 'transcript' ? 'segmented-active' : ''}`}
                       onClick={() => setStageSubTab('transcript')}
                     >
-                      {t.stageTabTranscript} ({cues.length})
+                      {t.stageTabTranscript}
+                      {cues.length > 0 && ` (${cues.length})`}
                     </button>
                     <button
                       type="button"
@@ -2405,6 +2426,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   (bootstrap.ai_destination === null && aiResult?.kind !== 'segment_proposal')) && (
                   <TranscriptPanel
                     cues={cues}
+                    state={transcript.state}
+                    locale={bootstrap.locale}
+                    onRetry={() => void loadTranscript(selectedSource, transcriptLang)}
                     subtitles={selectedSource.subtitles}
                     selectedLang={transcriptLang}
                     currentMs={currentMs}
@@ -2429,7 +2453,10 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                       });
                       setHits(foundHits);
                     }}
-                    onSelectTrack={(lang) => void loadTranscript(selectedSource, lang)}
+                    onSelectTrack={(lang) => {
+                      setHits([]);
+                      void loadTranscript(selectedSource, lang);
+                    }}
                     onSeek={seekTo}
                     onSelectRange={(nextIn, nextOut) => {
                       if (selectedClip) {
@@ -3758,6 +3785,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           </div>
         </section>
       )}
+
+      <JobAnnouncer jobs={boardJobs} locale={bootstrap.locale} t={t} />
 
       <ShortcutsModal
         open={showShortcuts}

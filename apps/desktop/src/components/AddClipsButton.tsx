@@ -20,6 +20,30 @@ export interface BoardAddHandlers {
   enqueue?: (add: () => Promise<void>) => void;
 }
 
+/**
+ * Adds the clips as one undo step and says what has happened. With `isHeld`, nothing is added and
+ * the result is `null`.
+ */
+export async function addClipsToBoard(
+  source: SourceInfo,
+  clips: readonly NewBoardClip[],
+  t: MessageCatalog,
+  isHeld?: (count: number) => boolean,
+): Promise<string | null> {
+  const board = await invoke<{ rev: number; edl: ClipEdl }>('edl_get_board');
+  const { ops, leftOut } = planBoardAdd(board.edl, source, clips);
+  if (isHeld?.(ops.length)) return null;
+  if (ops.length > 0) await invoke('edl_apply_ops', { baseRev: board.rev, ops });
+  return (
+    [
+      ops.length > 0 ? t.clipsAdded.replace('{n}', String(ops.length)) : '',
+      leftOut > 0 ? t.clipsLeftOut.replace('{n}', String(leftOut)) : '',
+    ]
+      .filter(Boolean)
+      .join(' · ') || t.clipsAlreadyOnBoard
+  );
+}
+
 interface AddClipsButtonProps extends BoardAddHandlers {
   source: SourceInfo;
   clips: readonly NewBoardClip[];
@@ -50,21 +74,12 @@ export function AddClipsButton({
 
   const add = async () => {
     try {
-      const board = await invoke<{ rev: number; edl: ClipEdl }>('edl_get_board');
-      const { ops, leftOut } = planBoardAdd(board.edl, source, clips);
-      if (ops.length > CONFIRM_ABOVE && asked?.key !== key) {
-        setAsked({ key, count: ops.length });
-        return;
-      }
-      setAsked(null);
-      if (ops.length > 0) await invoke('edl_apply_ops', { baseRev: board.rev, ops });
-      const message =
-        [
-          ops.length > 0 ? t.clipsAdded.replace('{n}', String(ops.length)) : '',
-          leftOut > 0 ? t.clipsLeftOut.replace('{n}', String(leftOut)) : '',
-        ]
-          .filter(Boolean)
-          .join(' · ') || t.clipsAlreadyOnBoard;
+      const message = await addClipsToBoard(source, clips, t, (count) => {
+        const isHeld = count > CONFIRM_ABOVE && asked?.key !== key;
+        setAsked(isHeld ? { key, count } : null);
+        return isHeld;
+      });
+      if (message === null) return;
       if (onAdded) onAdded(message);
       else setResult({ key, message });
     } catch (err: unknown) {

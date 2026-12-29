@@ -1,4 +1,5 @@
-import type { JobKind, JobState, JobSummary } from './generated/contracts';
+import { errorGuidance } from './errors';
+import type { JobKind, JobState, JobSummary, Locale } from './generated/contracts';
 import type { MessageCatalog } from './i18n';
 
 const TERMINAL_STATES: ReadonlySet<JobState> = new Set<JobState>([
@@ -60,6 +61,39 @@ export function splitJobs(
     (!isJobFinished(job.state) || finished <= limit ? recent : older).push(job);
   }
   return { recent, older };
+}
+
+export function jobKindLabel(kind: JobKind, t: MessageCatalog): string {
+  switch (kind) {
+    case 'quick_export':
+      return t.jobKindQuickExport;
+    case 'board_individual':
+      return t.jobKindBoardIndividual;
+    case 'board_composite':
+      return t.jobKindBoardComposite;
+    default:
+      return kind;
+  }
+}
+
+/** What a screen reader says about a job that has ended, and nothing while it runs. */
+export function jobAnnouncement(
+  job: JobSummary,
+  label: string | undefined,
+  locale: Locale,
+  t: MessageCatalog,
+): string | null {
+  if (!isJobFinished(job.state)) return null;
+  const file = job.items.length === 1 ? job.items[0]?.output_name : null;
+  const error = job.error ?? job.items.find((item) => item.error)?.error;
+  const outcome: Partial<Record<JobState, string>> = {
+    COMPLETED: t.jobAnnounceDone,
+    PARTIALLY_COMPLETED: t.jobPartiallyCompleted,
+    CANCELLED: t.jobStateCancelled,
+    ROLLBACK_INCOMPLETE: t.jobStateRollbackIncomplete,
+    FAILED: error ? errorGuidance(error.code, locale).cause : t.jobStateFailed,
+  };
+  return `${file ?? label ?? jobKindLabel(job.kind, t)}: ${outcome[job.state]}`;
 }
 
 /** Coarse on purpose: the estimate behind it is no better. */

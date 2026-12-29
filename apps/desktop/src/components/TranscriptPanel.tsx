@@ -1,11 +1,13 @@
 import {
   type Cue,
+  errorGuidance,
   findActiveCueIndex,
   findOccurrences,
   formatQuote,
   formatTime,
   type Hit,
   isSearchablePhrase,
+  type Locale,
   MAX_BOARD_CLIP_MS,
   type MessageCatalog,
   occurrenceClips,
@@ -16,10 +18,14 @@ import {
   type TimeSpan,
 } from '@ask2clip/core';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { TranscriptState } from '../useTranscript';
 import { AddClipsButton, type BoardAddHandlers } from './AddClipsButton';
 
 export interface TranscriptPanelProps {
   cues: readonly Cue[];
+  state: TranscriptState;
+  locale: Locale;
+  onRetry: () => void;
   subtitles: readonly SubtitleTrack[];
   selectedLang: string;
   currentMs: number;
@@ -96,6 +102,9 @@ const CueText = memo(function CueText({ cue, query, anchorWord, inMs, outMs }: C
 
 export function TranscriptPanel({
   cues,
+  state,
+  locale,
+  onRetry,
   subtitles,
   selectedLang,
   currentMs,
@@ -172,7 +181,10 @@ export function TranscriptPanel({
     if (elTop < viewTop || elBottom > viewBottom) {
       scroller.scrollTo({
         top: Math.max(0, elTop - scroller.clientHeight / 3),
-        behavior: playing ? 'smooth' : 'auto',
+        behavior:
+          playing && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+            ? 'smooth'
+            : 'auto',
       });
     }
   }, [activeIdx, followPlayhead, playing]);
@@ -231,15 +243,17 @@ export function TranscriptPanel({
     else setCopiedQuote(text);
   };
   const hitActionText = rangeActionLabel ?? t.transcriptSelectRange;
+  const isLoading = state.status === 'idle' || state.status === 'loading';
 
   return (
-    <div className="transcript-panel">
+    <div className="transcript-panel" aria-busy={isLoading}>
       <div className="header-row wrap">
         <div className="row row-tight">
           <strong>
-            {t.transcriptSection} ({cues.length})
+            {t.transcriptSection}
+            {cues.length > 0 && ` (${cues.length})`}
           </strong>
-          {filterTerms.length > 0 && (
+          {filterTerms.length > 0 && cues.length > 0 && (
             <span className="badge badge-accent mono">
               {visibleEntries.length} {t.transcriptMatchesCount}
             </span>
@@ -393,8 +407,19 @@ export function TranscriptPanel({
         </div>
       )}
 
-      {cues.length === 0 ? (
-        <p className="muted">{t.transcriptEmpty}</p>
+      {state.status === 'failed' ? (
+        <div className="row wrap">
+          <p className="warn" role="alert">
+            {errorGuidance(state.code, locale).cause}
+          </p>
+          <button type="button" className="btn-sm" onClick={onRetry}>
+            {t.jobRetry}
+          </button>
+        </div>
+      ) : cues.length === 0 ? (
+        <p className="muted" role="status">
+          {isLoading ? t.transcriptLoading : t.transcriptEmpty}
+        </p>
       ) : (
         <>
           <p className="muted">{hasWords ? t.transcriptWordHint : t.transcriptRangeHint}</p>

@@ -9,7 +9,6 @@ import {
   type ClipEdl,
   CROP_ASPECTS,
   type Crop,
-  type Cue,
   type Cut,
   chapterClips,
   chapterToRange,
@@ -65,8 +64,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AddClipsButton, type BoardAddHandlers } from './components/AddClipsButton';
 import { CropFrame } from './components/CropFrame';
 import { ErrorAlert } from './components/ErrorAlert';
+import { JobAnnouncer } from './components/JobAnnouncer';
 import { JobList } from './components/JobList';
 import type { JobProgressView } from './components/JobStatusCard';
+import { PastedRangesBar, pasteIntoTimeField, usePastedRanges } from './components/PastedRanges';
 import { type RecentVideo, RecentVideoList } from './components/RecentVideoList';
 import { ScenePicture } from './components/ScenePicture';
 import { ShortcutsModal } from './components/ShortcutsModal';
@@ -76,6 +77,7 @@ import {
   type TimelineProposalMarker,
   type TimelineWaveform,
   TrimTimeline,
+  timeFieldProps,
 } from './components/TrimTimeline';
 import {
   type PreviewReadyEvent,
@@ -85,6 +87,7 @@ import {
   useStreamWaveform,
 } from './useNextPreview';
 import { useSelectionPlayback } from './useSelectionPlayback';
+import { useTranscript } from './useTranscript';
 
 interface DetectResult {
   url?: string;
@@ -162,6 +165,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [playing, setPlaying] = useState(false);
   const [currentMs, setCurrentMs] = useState(0);
   const [probingId, setProbingId] = useState<string | null>(null);
+  /** The picture of the video of the lookup `id`. An answer for an older one is not shown. */
+  const [lookupPicture, setLookupPicture] = useState<{ id: string; src: string } | null>(null);
   const [previewToken, setPreviewToken] = useState<string | null>(null);
   const [previewPath, setPreviewPath] = useState<PreviewReadyEvent['path'] | null>(null);
   const [previewWindow, setPreviewWindow] = useState<PreviewWindow | null>(null);
@@ -177,8 +182,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [sentRanges, setSentRanges] = useState<Record<string, SentRange>>({});
   const [isYtDlpOld, setIsYtDlpOld] = useState(false);
   const [showTranscript, setShowTranscript] = useState(false);
-  const [transcriptLang, setTranscriptLang] = useState('');
-  const [cues, setCues] = useState<Cue[]>([]);
+  const transcript = useTranscript();
+  const { cues, lang: transcriptLang, load: loadTranscriptForSource } = transcript;
+  const resetTranscript = transcript.reset;
   const [transcriptQuery, setTranscriptQuery] = useState('');
   const [transcriptHits, setTranscriptHits] = useState<Hit[]>([]);
   const [aiIntent, setAiIntent] = useState('');
@@ -203,10 +209,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [isDragOver, setIsDragOver] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
 
+  const pastedRanges = usePastedRanges(source);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const sourceRef = useRef<SourceInfo | null>(null);
-  const transcriptLangRef = useRef('');
   const pendingSeekMsRef = useRef<number | null>(null);
   const isScrubbingRef = useRef(false);
   const requestedWindowRef = useRef<PreviewWindow | null>(null);
@@ -227,14 +233,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     currentMs,
     activeWaveformJobIdRef,
   );
-  const pendingTranscriptJobIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     sourceRef.current = source;
   }, [source]);
-  useEffect(() => {
-    transcriptLangRef.current = transcriptLang;
-  }, [transcriptLang]);
 
   const inMs = parseTime(startText);
   const outMs = parseTime(endText);
@@ -469,31 +471,6 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     };
   }, [activeHandle, inMs, outMs, seekTo, source, waveform]);
 
-  const loadTranscriptForSource = useCallback(async (info: SourceInfo, langOverride?: string) => {
-    const targetLang = langOverride ?? info.subtitles[0]?.lang ?? '';
-    setTranscriptLang(targetLang);
-    try {
-      const existing = await invoke<Cue[]>('transcript_get', {
-        sourceKey: info.source_key,
-        lang: targetLang,
-        range: null,
-      });
-      setCues(existing);
-      return;
-    } catch {
-      // Fetch when not cached yet.
-    }
-    if (info.subtitles.length === 0) return;
-    try {
-      const jobId = await invoke<string>('fetch_transcripts', {
-        items: [{ source_key: info.source_key, lang: targetLang || null }],
-      });
-      pendingTranscriptJobIdRef.current = jobId;
-    } catch (err: unknown) {
-      setErrorCode(parseAppError(err));
-    }
-  }, []);
-
   const applySentOptions = useCallback(
     (sent: SentRange) => {
       persistPrefs(sent.cut, sent.quality);
@@ -529,13 +506,21 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       activeWaveformJobIdRef.current = null;
       setWaveform(null);
       setStoryboards([]);
-      setCues([]);
+      resetTranscript();
       setTranscriptHits([]);
       setAiPreview(null);
       setAiResult(null);
       pendingSeekMsRef.current = null;
       playWhenLoadedRef.current = false;
       cancelPendingPreview();
+      // Not awaited: the lookup must not wait for the picture.
+      void invoke<string | null>('lookup_picture', { url: trimmed })
+        .then((token) => {
+          if (token && isNewest()) {
+            setLookupPicture({ id: requestId, src: mediaUrlForToken(bootstrap.os, token) });
+          }
+        })
+        .catch(() => {});
       try {
         const info = await invoke<SourceInfo>('probe_source', {
           requestId,
@@ -557,7 +542,6 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         setMediaOriginMs(0);
         setWaveform(null);
         setCrop((prev) => prev && { ...prev, position: 500 });
-        setTranscriptLang(info.subtitles[0]?.lang ?? '');
         const initialStart = restore?.inMs ?? draft?.in_ms ?? info.start_hint_ms ?? 0;
         const initialEnd = restore?.outMs ?? draft?.out_ms ?? info.duration_ms;
         // A recent video brings back its range only, not the options.
@@ -594,8 +578,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         if (isNewest()) setProbingId(null);
       }
     },
-    [applySentOptions, cancelPendingPreview, requestPreview],
+    [applySentOptions, bootstrap.os, cancelPendingPreview, requestPreview, resetTranscript],
   );
+
+  // An open panel follows the video. A running lookup still shows the video before it.
+  useEffect(() => {
+    if (showTranscript && source && !probingId && transcript.state.status === 'idle') {
+      void loadTranscriptForSource(source);
+    }
+  }, [loadTranscriptForSource, probingId, showTranscript, source, transcript.state.status]);
 
   const restoreQuickJobs = useCallback(async () => {
     try {
@@ -911,22 +902,6 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           setErrorCode(event.payload.error.code);
         }
       } else if (
-        event.payload.kind === 'transcripts' &&
-        event.payload.job_id === pendingTranscriptJobIdRef.current &&
-        event.payload.state === 'COMPLETED'
-      ) {
-        pendingTranscriptJobIdRef.current = null;
-        const current = sourceRef.current;
-        if (current) {
-          void invoke<Cue[]>('transcript_get', {
-            sourceKey: current.source_key,
-            lang: transcriptLangRef.current,
-            range: null,
-          })
-            .then((loaded) => setCues(loaded))
-            .catch(() => {});
-        }
-      } else if (
         event.payload.kind === 'preview' &&
         event.payload.job_id === activePreviewJobIdRef.current &&
         ['FAILED', 'CANCELLED', 'ROLLBACK_INCOMPLETE'].includes(event.payload.state)
@@ -988,6 +963,17 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     }
   }, [playbackRate]);
 
+  const nudge = useCallback(
+    (edge: 'in' | 'out', deltaMs: number) => {
+      if (!source || inMs === null || outMs === null) return;
+      const next = nudgeRangeEdge(inMs, outMs, edge, deltaMs, source.duration_ms);
+      setStartText(formatTime(next.inMs));
+      setEndText(formatTime(next.outMs));
+      seekTo(edge === 'in' ? next.inMs : next.outMs);
+    },
+    [inMs, outMs, seekTo, source],
+  );
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (showShortcuts) return;
@@ -1044,20 +1030,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           setActiveHandle('out');
           setEndText(formatTime(Math.round(currentMs)));
           break;
-        case 'nudge_handle': {
-          if (!source || inMs === null || outMs === null) break;
-          const next = nudgeRangeEdge(
-            inMs,
-            outMs,
-            activeHandle,
-            action.deltaMs,
-            source.duration_ms,
-          );
-          setStartText(formatTime(next.inMs));
-          setEndText(formatTime(next.outMs));
-          seekTo(activeHandle === 'in' ? next.inMs : next.outMs);
+        case 'nudge_handle':
+          nudge(activeHandle, action.deltaMs);
           break;
-        }
         case 'toggle_play': {
           const el = videoRef.current;
           if (!el) break;
@@ -1103,9 +1078,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     currentMs,
     cut,
     hideQuick,
-    inMs,
     isVideo,
-    outMs,
+    nudge,
     persistPrefs,
     quality,
     playSelection,
@@ -1115,7 +1089,6 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     savePicture,
     snapToPauses,
     showShortcuts,
-    source,
     startExport,
     stepFrame,
   ]);
@@ -1205,6 +1178,17 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         : detectVia === 'none'
           ? t.detectViaManual
           : null;
+
+  const pasteTimes = (event: React.ClipboardEvent) =>
+    pasteIntoTimeField(
+      event,
+      (nextIn, nextOut) => {
+        if (!source) return;
+        setStartText(formatTime(nextIn));
+        setEndText(formatTime(Math.min(nextOut, source.duration_ms)));
+      },
+      pastedRanges.offer,
+    );
 
   const handleDropUrl = (event: React.DragEvent<HTMLElement>) => {
     event.preventDefault();
@@ -1350,6 +1334,16 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         </div>
       )}
 
+      {pastedRanges.pasted && (
+        <PastedRangesBar
+          key={pastedRanges.pasted.id}
+          pasted={pastedRanges.pasted}
+          t={t}
+          onDismiss={pastedRanges.dismiss}
+          {...boardAdd}
+        />
+      )}
+
       <form
         className="row"
         onSubmit={(event) => {
@@ -1466,7 +1460,23 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       {probingId && (
         <section className="loading-card" aria-busy="true">
           <div className="header-row">
-            <span className="muted">{t.probingSource}</span>
+            <div className="row">
+              <span className="muted">{t.probingSource}</span>
+              {/* Keeps its size without a picture, so that nothing moves when one arrives. */}
+              <div className="loading-picture">
+                {lookupPicture?.id === probingId && (
+                  <img
+                    src={lookupPicture.src}
+                    alt=""
+                    hidden
+                    // An unknown id has a grey placeholder that is 120 pixels wide.
+                    onLoad={(event) => {
+                      event.currentTarget.hidden = event.currentTarget.naturalWidth <= 120;
+                    }}
+                  />
+                )}
+              </div>
+            </div>
             <button
               type="button"
               className="btn-sm btn-danger"
@@ -1625,6 +1635,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             inMs={inMs ?? 0}
             outMs={outMs ?? source.duration_ms}
             activeHandle={activeHandle}
+            locale={bootstrap.locale}
+            onNudge={nudge}
             heatmap={source.heatmap}
             waveform={waveform}
             chapters={source.chapters}
@@ -1712,13 +1724,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               <button
                 type="button"
                 className={`pill-btn ${showTranscript ? 'pill-active' : ''}`}
-                onClick={() => {
-                  const nextOpen = !showTranscript;
-                  setShowTranscript(nextOpen);
-                  if (nextOpen && cues.length === 0) {
-                    void loadTranscriptForSource(source);
-                  }
-                }}
+                onClick={() => setShowTranscript((prev) => !prev)}
               >
                 {t.transcriptSection}
               </button>
@@ -1747,20 +1753,34 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 <label className="row row-tight">
                   <span className="field-label">{t.startTime}</span>
                   <input
-                    className="mono time-input"
+                    {...timeFieldProps(
+                      'in',
+                      inMs,
+                      source.duration_ms,
+                      bootstrap.locale,
+                      setActiveHandle,
+                      nudge,
+                    )}
                     value={startText}
-                    onFocus={() => setActiveHandle('in')}
                     onChange={(e) => setStartText(e.target.value)}
+                    onPaste={pasteTimes}
                   />
                 </label>
                 <span className="muted">–</span>
                 <label className="row row-tight">
                   <span className="field-label">{t.endTime}</span>
                   <input
-                    className="mono time-input"
+                    {...timeFieldProps(
+                      'out',
+                      outMs,
+                      source.duration_ms,
+                      bootstrap.locale,
+                      setActiveHandle,
+                      nudge,
+                    )}
                     value={endText}
-                    onFocus={() => setActiveHandle('out')}
                     onChange={(e) => setEndText(e.target.value)}
+                    onPaste={pasteTimes}
                   />
                 </label>
               </div>
@@ -1999,6 +2019,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           {showTranscript && (
             <TranscriptPanel
               cues={cues}
+              state={transcript.state}
+              locale={bootstrap.locale}
+              onRetry={() => void loadTranscriptForSource(source, transcriptLang)}
               subtitles={source.subtitles}
               selectedLang={transcriptLang}
               currentMs={currentMs}
@@ -2026,7 +2049,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                   .then((h) => setTranscriptHits(h))
                   .catch(() => {});
               }}
-              onSelectTrack={(lang) => void loadTranscriptForSource(source, lang)}
+              onSelectTrack={(lang) => {
+                setTranscriptHits([]);
+                void loadTranscriptForSource(source, lang);
+              }}
               onSeek={seekTo}
               onSelectRange={(nextIn, nextOut) => {
                 setStartText(formatTime(nextIn));
@@ -2207,6 +2233,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         </section>
       )}
 
+      <JobAnnouncer jobs={jobs} labels={jobLabels} locale={bootstrap.locale} t={t} />
       <JobList
         jobs={jobs}
         progressById={jobProgressById}

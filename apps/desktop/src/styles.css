@@ -15,14 +15,16 @@
   --border: rgba(15, 23, 42, 0.1);
   --border-strong: rgba(15, 23, 42, 0.2);
   --accent: #2563eb;
-  --accent-hover: #1d4ed8;
+  --accent-fill: #2563eb;
+  --accent-fill-hover: #1d4ed8;
   --accent-text: #ffffff;
   --accent-soft: rgba(37, 99, 235, 0.11);
-  --success: #059669;
+  --accent-on-soft: #1d4ed8;
+  --success: #065f46;
   --success-soft: rgba(16, 185, 129, 0.13);
-  --warn: #b45309;
+  --warn: #92400e;
   --warn-soft: rgba(245, 158, 11, 0.14);
-  --danger: #dc2626;
+  --danger: #b91c1c;
   --danger-soft: rgba(239, 68, 68, 0.12);
   --radius-lg: 12px;
   --radius-md: 8px;
@@ -43,9 +45,11 @@
     --border: rgba(255, 255, 255, 0.1);
     --border-strong: rgba(255, 255, 255, 0.2);
     --accent: #3b82f6;
-    --accent-hover: #60a5fa;
+    --accent-fill: #2563eb;
+    --accent-fill-hover: #1d4ed8;
     --accent-text: #ffffff;
     --accent-soft: rgba(59, 130, 246, 0.2);
+    --accent-on-soft: #93c5fd;
     --success: #34d399;
     --success-soft: rgba(16, 185, 129, 0.18);
     --warn: #fbbf24;
@@ -138,7 +142,7 @@ button:disabled {
 button[aria-current="page"] {
   background: var(--accent-soft);
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-on-soft);
   font-weight: 600;
 }
 
@@ -160,7 +164,7 @@ button:active:not(:disabled) {
 }
 
 .btn-primary {
-  background: var(--accent);
+  background: var(--accent-fill);
   border-color: transparent;
   color: var(--accent-text);
   font-weight: 600;
@@ -168,7 +172,7 @@ button:active:not(:disabled) {
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--accent-fill-hover);
   border-color: transparent;
 }
 
@@ -281,6 +285,16 @@ kbd {
   position: relative;
 }
 
+/* For screen readers only. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .drop-overlay {
   position: fixed;
   inset: 10px;
@@ -305,6 +319,21 @@ kbd {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--surface);
+}
+
+.loading-picture {
+  flex-shrink: 0;
+  width: 112px;
+  height: 63px;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.loading-picture > img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  vertical-align: top;
 }
 
 .shell,
@@ -452,7 +481,7 @@ kbd {
 .badge-accent {
   border-color: transparent;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-on-soft);
 }
 
 .badge-success {
@@ -505,7 +534,7 @@ kbd {
 .pill-active {
   border-color: var(--accent);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-on-soft);
   font-weight: 600;
 }
 
@@ -1302,7 +1331,7 @@ kbd {
 
 .clip-title-btn:hover:not(:disabled) {
   background: transparent;
-  color: var(--accent);
+  color: var(--accent-on-soft);
 }
 
 .composite-stage {
@@ -1466,4 +1495,84 @@ kbd {
 
 .shortcut-row:last-child {
   border-bottom: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    /* biome-ignore lint/complexity/noImportantStyles: wins over every transition */
+    transition: none !important;
+    /* biome-ignore lint/complexity/noImportantStyles: wins over every smooth scroll */
+    scroll-behavior: auto !important;
+  }
+
+  /* A still bar over the whole track, so that it does not read as a share that is done. */
+  .progress-indeterminate {
+    width: 100%;
+    opacity: 0.45;
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline-color: Highlight;
+  }
+
+  .timeline-handle {
+    border: 2px solid ButtonText;
+    background: ButtonFace;
+  }
+
+  .timeline-handle.handle-active {
+    border-color: Highlight;
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+
+  .timeline-playhead {
+    background: CanvasText;
+  }
+
+  .timeline-selection {
+    border: 2px solid Highlight;
+  }
+
+  .progress-bar-track {
+    border: 1px solid CanvasText;
+  }
+
+  .progress-bar-fill {
+    background: Highlight;
+  }
+
+  .pill-active,
+  .pill-active:hover:not(:disabled),
+  .segmented-active,
+  .segmented-active[aria-current="page"],
+  .segmented-active:hover:not(:disabled),
+  .segmented-active[aria-current="page"]:hover:not(:disabled),
+  button[aria-current="page"] {
+    border-color: Highlight;
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+
+  .clip-row-selected,
+  .cue-active {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .cue-in-range {
+    border-left-color: Highlight;
+  }
+
+  .cue-word-in-range {
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
 }

@@ -165,7 +165,7 @@ export const en = {
   transcriptFollow: 'Follow playhead',
   transcriptFollowing: 'Following',
   transcriptExportSrt: 'Export SRT',
-  transcriptEmpty: 'No transcript loaded.',
+  transcriptEmpty: 'This video has no captions.',
   boardClipLabel: 'Clip label',
   boardSelectClipHint: 'Select a clip to preview and fine-tune its range.',
   boardPasteUrlsPlaceholder: 'Paste one or more video URLs (one per line)',
@@ -311,6 +311,13 @@ export const en = {
   clipsAlreadyOnBoard: 'Already on the board',
   recentVideos: 'Recent videos',
   clearRecentVideos: 'Clear list',
+  transcriptLoading: 'Loading captions…',
+  jobAnnounceDone: 'done',
+  addRangesPrompt: 'Add {n} ranges to the board?',
+  addRangePrompt: 'Add 1 range to the board?',
+  addRangesBtn: 'Add',
+  shortcutPasteRanges: 'Add pasted times to the board',
+  playheadLabel: 'Playback position',
 } as const;
 
 export type MessageKey = keyof typeof en;

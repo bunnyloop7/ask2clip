@@ -9,6 +9,7 @@ const COMMANDS: &[&str] = &[
     "detect_source_url",
     "codec_probe_report",
     "probe_source",
+    "lookup_picture",
     "fetch_storyboard",
     "prepare_preview",
     "quick_draft_save",

@@ -32,6 +32,7 @@ use ask2clip_core::preview::MediaFile;
 use ask2clip_core::process::{CancelToken, Running};
 use ask2clip_core::source::{
     NormalizedUrl, ProbedSource, SourceUrl, UrlInputOrigin, normalize_url, parse_probe_json,
+    youtube_picture_url,
 };
 use ask2clip_core::storage::atomic::write_atomic;
 use ask2clip_core::storage::cache::CacheKind;
@@ -71,6 +72,7 @@ pub const COMMAND_SCOPES: &[(&str, WindowScope)] = &[
     ("detect_source_url", WindowScope::QuickOnly),
     ("codec_probe_report", WindowScope::Common),
     ("probe_source", WindowScope::Common),
+    ("lookup_picture", WindowScope::QuickOnly),
     ("fetch_storyboard", WindowScope::Common),
     ("prepare_preview", WindowScope::Common),
     ("quick_draft_save", WindowScope::QuickOnly),
@@ -526,6 +528,27 @@ fn probe_source_blocking(
     let info = probed.info.clone();
     state.cache_probed_source(probed);
     Ok(info)
+}
+
+/// The media token of a picture to show while the video at `url` is looked up. Starts no lookup.
+#[tauri::command]
+pub async fn lookup_picture(
+    app: AppHandle,
+    window: WebviewWindow,
+    url: String,
+) -> Result<Option<String>, AppError> {
+    check_window_allowed(window.label(), WindowScope::QuickOnly)?;
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        state.require_onboarding()?;
+        let address = normalize_url(&url, UrlInputOrigin::Manual)?;
+        Ok(youtube_picture_url(&address).and_then(|picture| {
+            let stem = sha256_hex(picture.as_bytes());
+            let (path, mime) = cached_image(&thumbs_dir(&state), &stem, &picture)?;
+            state.register_media_file(MediaFile::Local(path), mime).ok()
+        }))
+    })
+    .await
 }
 
 const IMAGE_TYPES: [(&str, &str); 3] = [
@@ -2442,6 +2465,7 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         codec_probe_report,
         probe_source,
         fetch_storyboard,
+        lookup_picture,
         prepare_preview,
         quick_draft_save,
         quick_draft_get,
@@ -2520,7 +2544,7 @@ mod tests {
 
     #[test]
     fn window_guards_enforce_exact_scope_for_all_commands() {
-        assert_eq!(COMMAND_SCOPES.len(), 62);
+        assert_eq!(COMMAND_SCOPES.len(), 63);
         for &(name, scope) in COMMAND_SCOPES {
             let quick = check_window_allowed("quick", scope);
             let workbench = check_window_allowed("workbench", scope);

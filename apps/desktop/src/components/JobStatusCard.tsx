@@ -4,8 +4,8 @@ import {
   formatRemaining,
   formatTime,
   isJobFinished,
-  type JobKind,
   type JobSummary,
+  jobKindLabel,
   type Locale,
   type MessageCatalog,
   type QcCheck,
@@ -50,19 +50,6 @@ function summarizeQc(checks: readonly QcCheck[]): { warnings: QcCheck[]; failure
     warnings: checks.filter((c) => c.result === 'warn'),
     failures: checks.filter((c) => c.result === 'fail'),
   };
-}
-
-function labelJobKind(kind: JobKind, t: MessageCatalog): string {
-  switch (kind) {
-    case 'quick_export':
-      return t.jobKindQuickExport;
-    case 'board_individual':
-      return t.jobKindBoardIndividual;
-    case 'board_composite':
-      return t.jobKindBoardComposite;
-    default:
-      return kind;
-  }
 }
 
 function labelJobState(state: string, t: MessageCatalog): string {
@@ -169,7 +156,7 @@ export function JobStatusCard({
     <section className="job-card">
       <div className="header-row wrap">
         <div className="row">
-          <span className="badge">{labelJobKind(job.kind, t)}</span>
+          <span className="badge">{jobKindLabel(job.kind, t)}</span>
           <span className={`badge ${badgeToneForState(job.state)}`}>
             {labelJobState(job.state, t)}
           </span>

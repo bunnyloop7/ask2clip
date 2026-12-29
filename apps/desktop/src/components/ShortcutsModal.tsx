@@ -92,6 +92,7 @@ export function ShortcutsModal({
           { keys: `${mod}+Enter`, label: t.shortcutExportNow },
           { keys: 'W', label: t.sendToWorkbench },
           { keys: 'F', label: t.savePicture },
+          { keys: `${mod}+V`, label: t.shortcutPasteRanges },
           { keys: 'Esc', label: t.close },
         ]
       : [
@@ -100,6 +101,7 @@ export function ShortcutsModal({
           { keys: os === 'macos' ? '⌘+Shift+Z' : 'Ctrl+Y', label: t.boardRedo },
           { keys: `${alt}+↑ / ↓`, label: t.shortcutMoveClip },
           { keys: 'Delete', label: t.removeClip },
+          { keys: `${mod}+V`, label: t.shortcutPasteRanges },
         ];
 
   const groups: Array<{ title: string; rows: ShortcutRow[] }> = [

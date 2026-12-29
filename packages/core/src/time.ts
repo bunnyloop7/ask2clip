@@ -22,6 +22,23 @@ export function formatTime(ms: number): string {
   return `${start}:${pad(seconds % 60)}.${pad(ms % 1000, 3)}`;
 }
 
+/** A time as a screen reader should say it, in the language of the app. */
+export function spokenTime(ms: number, locale: string): string {
+  const tenths = Math.floor(ms / 100);
+  const parts = (
+    [
+      [Math.floor(tenths / 36_000), 'hour'],
+      [Math.floor(tenths / 600) % 60, 'minute'],
+      [(tenths % 600) / 10, 'second'],
+    ] as const
+  ).filter(([value]) => value > 0);
+  const spoken = (parts.length > 0 ? parts : ([[0, 'second']] as const)).map(([value, unit]) =>
+    new Intl.NumberFormat(locale, { style: 'unit', unit, unitDisplay: 'long' }).format(value),
+  );
+  // Japanese and Chinese are written without spaces.
+  return /^(ja|zh)/.test(locale) ? spoken.join('').replace(/\s/g, '') : spoken.join(' ');
+}
+
 export function parseTime(text: string): number | null {
   const plain = text.replace(/[０-９：．]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
   const match = /^(\d+)((?::[0-5]?\d){0,2})(?:\.(\d{1,3}))?$/.exec(plain.trim());
