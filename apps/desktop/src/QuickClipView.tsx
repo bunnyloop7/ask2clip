@@ -33,6 +33,7 @@ import {
   nextPlaybackJump,
   nudgeRangeEdge,
   outputLengthMs,
+  outsideRangeClips,
   PLAYBACK_RATES,
   type PlaybackRate,
   type PreviewWindow,
@@ -59,6 +60,7 @@ import {
   selectionPlaySpan,
   snapRangeToCues,
   snapRangeToSilences,
+  speechPartsWithoutSilences,
   speedLabel,
   stepFrameMs,
   stepPlaybackRate,
@@ -702,6 +704,17 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     () => (source ? chapterClips(source.chapters, source.duration_ms) : []),
     [source],
   );
+
+  const speechPlan =
+    source && waveform && rangeValid && inMs !== null && outMs !== null
+      ? speechPartsWithoutSilences(inMs, outMs, waveform.silences, source.duration_ms)
+      : null;
+  const outsideParts =
+    source && rangeValid && inMs !== null && outMs !== null
+      ? outsideRangeClips(inMs, outMs, source.duration_ms)
+      : [];
+  const asBoardClips = (parts: readonly { inMs: number; outMs: number }[]) =>
+    parts.map((part) => ({ in_ms: part.inMs, out_ms: part.outMs, label: '' }));
 
   const savePicture = useCallback(async () => {
     if (!source) return;
@@ -1891,6 +1904,26 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             <button type="button" className="pill-btn" onClick={() => void copyCitation()}>
               {t.copyCitation}
             </button>
+            {speechPlan && speechPlan.parts.length >= 2 && speechPlan.savedMs > 0 && (
+              <AddClipsButton
+                {...boardAdd}
+                source={source}
+                clips={asBoardClips(speechPlan.parts)}
+                label={t.addSpeakingParts
+                  .replace('{n}', String(speechPlan.parts.length))
+                  .replace('{s}', (speechPlan.savedMs / 1000).toFixed(1))}
+                t={t}
+              />
+            )}
+            {outsideParts.length > 0 && (
+              <AddClipsButton
+                {...boardAdd}
+                source={source}
+                clips={asBoardClips(outsideParts)}
+                label={t.addOutsideToBoard.replace('{n}', String(outsideParts.length))}
+                t={t}
+              />
+            )}
           </div>
 
           <div className="dock">

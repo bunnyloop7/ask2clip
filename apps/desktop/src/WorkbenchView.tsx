@@ -44,6 +44,7 @@ import {
   type PlaybackRate,
   type PreviewWindow,
   parseTime,
+  planRemoveSilences,
   planSplitClip,
   previewWindowForTarget,
   reorderBeforeClipId,
@@ -58,6 +59,7 @@ import {
   snapRangeToCues,
   snapRangeToSilences,
   sortBySourceAndTimeOps,
+  speechPartsWithoutSilences,
   stepClipId,
   stepFrameMs,
   stepPlaybackRate,
@@ -808,14 +810,18 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     shownSource !== undefined &&
     `${shownSource.platform}:${shownSource.media_id}` === selectedSourceKey;
 
-  const planSplitAt = (atMs: number) => {
-    if (!board || !selectedClip || !isClipShown) return { ok: false, reason: 'no_clip' } as const;
-    // A range that is not saved yet is split, and saved with it.
-    const clips = board.edl.clips.map((clip) =>
+  /** The clips with the open one as it is shown: a range that is not saved yet counts. */
+  const draftedClips = () =>
+    board?.edl.clips.map((clip) =>
       clip === selectedClip && clipDraftRange
         ? { ...clip, in_ms: clipDraftRange.inMs, out_ms: clipDraftRange.outMs }
         : clip,
-    );
+    ) ?? [];
+
+  const planSplitAt = (atMs: number) => {
+    if (!board || !selectedClip || !isClipShown) return { ok: false, reason: 'no_clip' } as const;
+    // A range that is not saved yet is split, and saved with it.
+    const clips = draftedClips();
     return planSplitClip({ clips, sequence: board.edl.sequence }, selectedClip.clip_id, atMs);
   };
   const splitBlockedText = {
@@ -847,6 +853,36 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     }
   };
   const splitCheck = planSplitAt(currentMs);
+
+  const pausePlan =
+    board && selectedClip && selectedSource && isClipShown && waveform
+      ? planRemoveSilences(
+          { clips: draftedClips(), sequence: board.edl.sequence },
+          selectedClip.clip_id,
+          waveform.silences,
+          selectedSource.duration_ms,
+        )
+      : null;
+  /** Also known while the board is too full to apply it: the button still says what it would do. */
+  const pauseParts =
+    pausePlan && activeClipRange && selectedSource && waveform
+      ? speechPartsWithoutSilences(
+          activeClipRange.inMs,
+          activeClipRange.outMs,
+          waveform.silences,
+          selectedSource.duration_ms,
+        )
+      : null;
+  const removePauses = async () => {
+    if (!pausePlan?.ok || isSplittingRef.current) return;
+    isSplittingRef.current = true;
+    boardPlaybackRef.current?.stop();
+    try {
+      await applyBoardOps(pausePlan.ops);
+    } finally {
+      isSplittingRef.current = false;
+    }
+  };
   const splitRef = useRef(splitAtPlayhead);
   splitRef.current = splitAtPlayhead;
 
@@ -2657,6 +2693,19 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                       onClick={() => void splitAtPlayhead()}
                     >
                       {t.splitClipBtn}
+                    </button>
+                  )}
+                  {pauseParts && pauseParts.parts.length >= 2 && (
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      title={pausePlan?.ok ? undefined : t.removePausesBoardFull}
+                      disabled={!pausePlan?.ok}
+                      onClick={() => void removePauses()}
+                    >
+                      {t.removePausesBtn
+                        .replace('{n}', String(pauseParts.parts.length))
+                        .replace('{s}', (pauseParts.savedMs / 1000).toFixed(1))}
                     </button>
                   )}
                   {selectedClip ? (

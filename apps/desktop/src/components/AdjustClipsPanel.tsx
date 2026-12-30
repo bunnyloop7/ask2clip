@@ -8,6 +8,7 @@ import {
   parseTime,
   parseTimeShift,
   planFit,
+  planInvert,
   planJoin,
   planShift,
 } from '@ask2clip/core';
@@ -71,6 +72,31 @@ export function AdjustClipsPanel({ t, edl, selectedIds, onApply, onClose }: Adju
     [clips, lengthMs],
   );
   const joinPlan = useMemo(() => planJoin(clips), [clips]);
+  const invert = useMemo(() => planInvert(clips), [clips]);
+  const invertPlan: AdjustPlan = {
+    ops: invert.ops,
+    changed: invert.beforeCount,
+    beforeMs: invert.beforeMs,
+    afterMs: invert.afterMs,
+    joinedFrom: 0,
+    joinedInto: 0,
+    atEdge: 0,
+    isOffTarget: false,
+    joinedTo: new Map(),
+  };
+  const invertPreview = invert.tooMany
+    ? [t.adjustInvertTooMany]
+    : invert.afterCount === 0
+      ? [t.adjustInvertNothing]
+      : [
+          t.adjustInvertClips
+            .replace('{from}', String(invert.beforeCount))
+            .replace('{to}', String(invert.afterCount)),
+          // Also where the total stays the same.
+          t.adjustTotal
+            .replace('{from}', formatClock(invert.beforeMs))
+            .replace('{to}', formatClock(invert.afterMs)),
+        ];
 
   const apply = async (event: React.FormEvent, plan: AdjustPlan | null, after?: () => void) => {
     event.preventDefault();
@@ -210,6 +236,15 @@ export function AdjustClipsPanel({ t, edl, selectedIds, onApply, onClose }: Adju
           {t.adjustJoinBtn}
         </button>
         {preview(joinPlan, false)}
+      </form>
+
+      <form onSubmit={(event) => void apply(event, invertPlan)}>
+        <button type="submit" className="btn-sm" disabled={!canApply(invertPlan)}>
+          {t.adjustInvertBtn}
+        </button>
+        <p className="muted adjust-preview" aria-live="polite">
+          {invertPreview.join(' \u00b7 ')}
+        </p>
       </form>
     </section>
   );

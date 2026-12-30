@@ -1,5 +1,5 @@
 /** Changing many clips of the board at once. One `edl_apply_ops` call, so one undo. */
-import { MAX_BOARD_CLIPS, MAX_CLIP_LABEL_CHARS } from './board';
+import { boardClipParts, MAX_BOARD_CLIPS, MAX_CLIP_LABEL_CHARS } from './board';
 import type { Clip, ClipEdl, Source } from './generated/contracts';
 import type { MessageCatalog } from './i18n';
 import { MAX_BOARD_CLIP_MS, MIN_CLIP_MS } from './review';
@@ -269,6 +269,92 @@ function shortTime(ms: number): string {
   return formatTime(ms)
     .replace(/(\.\d*?)0+$/, '$1')
     .replace(/\.$/, '');
+}
+
+interface Range {
+  inMs: number;
+  outMs: number;
+}
+
+/** What of the video is not in `ranges`, in parts that each can be a clip. */
+function gaps(ranges: readonly Range[], durationMs: number): Range[] {
+  const total = Math.floor(durationMs);
+  const found: Range[] = [];
+  let at = 0;
+  const add = (end: number) => {
+    if (end - at < MIN_CLIP_MS) return;
+    for (const part of boardClipParts(at, end, '')) {
+      found.push({ inMs: part.in_ms, outMs: part.out_ms });
+    }
+  };
+  for (const range of [...ranges].sort((a, b) => a.inMs - b.inMs)) {
+    add(clamp(range.inMs, 0, total));
+    at = Math.max(at, clamp(range.outMs, 0, total));
+  }
+  add(total);
+  return found;
+}
+
+/** What of the video lies before and after the range. */
+export function outsideRangeClips(inMs: number, outMs: number, durationMs: number): Range[] {
+  return gaps([{ inMs, outMs }], durationMs);
+}
+
+export interface InvertPlan {
+  /** For one `edl_apply_ops` call. */
+  ops: Record<string, unknown>[];
+  /** The chosen clips and those that take their place. */
+  beforeCount: number;
+  afterCount: number;
+  beforeMs: number;
+  afterMs: number;
+  /** The board would hold more clips than it takes. */
+  tooMany: boolean;
+}
+
+/**
+ * Per video, the chosen clips become what they leave out, where the first of them was. The board
+ * checks its limits after all operations, so adding before removing is safe.
+ */
+export function planInvert(
+  clips: readonly AdjustClip[],
+  maxBoardClips = MAX_BOARD_CLIPS,
+): InvertPlan {
+  const groups = new Map<string, AdjustClip[]>();
+  for (const clip of clips) {
+    if (!clip.isChosen) continue;
+    const group = groups.get(clip.sourceId);
+    if (group) group.push(clip);
+    else groups.set(clip.sourceId, [clip]);
+  }
+  const adds: Record<string, unknown>[] = [];
+  const removes: Record<string, unknown>[] = [];
+  let afterMs = 0;
+  for (const [sourceId, group] of groups) {
+    const first = group[0] as AdjustClip;
+    const ranges = group.map((clip) => ({ inMs: clip.in_ms, outMs: clip.out_ms }));
+    for (const { inMs, outMs } of gaps(ranges, first.durationMs)) {
+      afterMs += outMs - inMs;
+      adds.push({
+        op: 'add_clip',
+        source: { source_id: sourceId },
+        in_ms: inMs,
+        out_ms: outMs,
+        before_clip_id: first.id,
+      });
+    }
+    for (const clip of group) removes.push({ op: 'remove_clip', clip_id: clip.id });
+  }
+  const tooMany = clips.length - removes.length + adds.length > maxBoardClips;
+  return {
+    // Nothing outside any of the chosen clips: the board is not just emptied.
+    ops: tooMany || adds.length === 0 ? [] : [...adds, ...removes],
+    beforeCount: removes.length,
+    afterCount: adds.length,
+    beforeMs: chosenTotal(clips),
+    afterMs,
+    tooMany,
+  };
 }
 
 export type SplitPlan =

@@ -19,6 +19,7 @@ export * from './search';
 export * from './selection';
 export * from './setup-view';
 export * from './shortcuts';
+export * from './silence-cut';
 export * from './speed';
 export * from './time';
 export * from './timeline';

@@ -8,8 +8,10 @@ import {
   MAX_CLIP_LABEL_CHARS,
   MIN_CLIP_MS,
   messagesFor,
+  outsideRangeClips,
   parseTimeShift,
   planFit,
+  planInvert,
   planJoin,
   planShift,
   planSplitClip,
@@ -511,5 +513,118 @@ describe('splitting a clip at the playhead', () => {
     const rows = Array.from({ length: 200 }, (_, i) => [`c${i}`, 'x', 0, 2_000]);
     expect(planSplitClip(board(rows), 'c0', 1_000)).toEqual({ ok: false, reason: 'board_full' });
     expect(planSplitClip(board(rows.slice(1)), 'c1', 1_000).ok).toBe(true);
+  });
+});
+
+describe('the ranges outside a range', () => {
+  const outside = (a, b, total = 100_000) =>
+    outsideRangeClips(a, b, total).map((p) => [p.inMs, p.outMs]);
+
+  test('are both sides, without what is too short for a clip', () => {
+    expect(outside(10_000, 20_000)).toEqual([
+      [0, 10_000],
+      [20_000, 100_000],
+    ]);
+    expect(outside(0, 20_000)).toEqual([[20_000, 100_000]]);
+    expect(outside(10_000, 100_000)).toEqual([[0, 10_000]]);
+    expect(outside(0, 100_000)).toEqual([]);
+    expect(outside(499, 99_600)).toEqual([]);
+  });
+
+  test('are split at 30 minutes', () => {
+    const total = MAX_BOARD_CLIP_MS * 2 + 10_000;
+    const parts = outsideRangeClips(0, 5_000, total);
+    expect(parts).toHaveLength(3);
+    expect(parts[0].inMs).toBe(5_000);
+    expect(parts.at(-1).outMs).toBe(total);
+    expect(parts.every((p) => p.outMs - p.inMs <= MAX_BOARD_CLIP_MS)).toBe(true);
+  });
+});
+
+/** As `BoardManager::apply_ops`: in order, the limits are checked at the end. */
+function applyInvert(edl, ops) {
+  const clips = new Map(edl.clips.map((clip) => [clip.clip_id, clip]));
+  const sequence = [...edl.sequence];
+  let added = 0;
+  for (const op of ops) {
+    if (op.op === 'add_clip') {
+      const id = `new${added++}`;
+      clips.set(id, { source_id: op.source.source_id, in_ms: op.in_ms, out_ms: op.out_ms });
+      const at = sequence.indexOf(op.before_clip_id);
+      sequence.splice(at < 0 ? sequence.length : at, 0, id);
+    } else {
+      expect(op.op).toBe('remove_clip');
+      sequence.splice(sequence.indexOf(op.clip_id), 1);
+    }
+  }
+  expect(sequence.length).toBeLessThanOrEqual(200);
+  return sequence.map((id) => {
+    const clip = clips.get(id);
+    return [clip.source_id, clip.in_ms, clip.out_ms];
+  });
+}
+
+describe('inverting clips', () => {
+  test('replaces one clip with what is outside it', () => {
+    const edl = board([['a', 's', 10_000, 20_000]]);
+    const plan = planInvert(clipsOf(edl));
+    expect(applyInvert(edl, plan.ops)).toEqual([
+      ['s', 0, 10_000],
+      ['s', 20_000, 100_000],
+    ]);
+    expect(plan).toMatchObject({
+      beforeCount: 1,
+      afterCount: 2,
+      beforeMs: 10_000,
+      afterMs: 90_000,
+      tooMany: false,
+    });
+  });
+
+  test('merges overlapping and touching clips of one video', () => {
+    const edl = board([
+      ['b', 's', 30_000, 50_000],
+      ['a', 's', 10_000, 35_000],
+      ['c', 's', 50_000, 60_000],
+    ]);
+    expect(applyInvert(edl, planInvert(clipsOf(edl)).ops)).toEqual([
+      ['s', 0, 10_000],
+      ['s', 60_000, 100_000],
+    ]);
+  });
+
+  test('keeps the clips that are not selected, and the order', () => {
+    const edl = board([
+      ['x', 't', 0, 1_000],
+      ['a', 's', 10_000, 20_000],
+      ['y', 's', 40_000, 41_000],
+      ['b', 't', 50_000, 100_000],
+      ['z', 't', 2_000, 3_000],
+    ]);
+    expect(applyInvert(edl, planInvert(clipsOf(edl, ['a', 'b'])).ops)).toEqual([
+      ['t', 0, 1_000],
+      ['s', 0, 10_000],
+      ['s', 20_000, 100_000],
+      ['s', 40_000, 41_000],
+      ['t', 0, 50_000],
+      ['t', 2_000, 3_000],
+    ]);
+  });
+
+  test('does nothing where nothing is outside', () => {
+    const plan = planInvert(clipsOf(board([['a', 's', 0, 99_600]])));
+    expect(plan).toMatchObject({ ops: [], afterCount: 0, afterMs: 0, tooMany: false });
+  });
+
+  test('respects the limit of the board', () => {
+    const rows = (count) =>
+      Array.from({ length: count }, (_, i) => [`c${i}`, `s${i}`, 10_000, 20_000]);
+    const fits = board(rows(100));
+    expect(applyInvert(fits, planInvert(clipsOf(fits)).ops)).toHaveLength(200);
+    expect(planInvert(clipsOf(board(rows(101))))).toMatchObject({
+      ops: [],
+      tooMany: true,
+      afterCount: 202,
+    });
   });
 });
