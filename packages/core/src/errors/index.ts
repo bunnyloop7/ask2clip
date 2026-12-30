@@ -147,10 +147,16 @@ const CATALOG: Record<ErrorCode, LocaleEntry> = {
   ),
   SOURCE_FORMAT_UNAVAILABLE: entry(
     false,
-    ['No playable video format is available.', 'Try another video or quality setting.'],
-    ['没有可用的视频格式。', '请尝试其他视频或画质选项。'],
-    ['利用可能な動画形式がありません。', '別の動画または画質設定をお試しください。'],
-    ['재생 가능한 영상 형식이 없습니다.', '다른 영상이나 화질 설정을 선택하세요.'],
+    ['No playable video was found.', 'Check that the post has a video, or choose another quality.'],
+    ['未找到可播放的视频。', '请确认帖子中有视频，或选择其他画质。'],
+    [
+      '再生できる動画が見つかりません。',
+      '投稿に動画があるか確認するか、別の画質を選択してください。',
+    ],
+    [
+      '재생할 수 있는 영상을 찾지 못했습니다.',
+      '게시물에 영상이 있는지 확인하거나 다른 화질을 선택하세요.',
+    ],
   ),
   SOURCE_RATE_LIMITED: entry(
     true,
@@ -201,10 +207,19 @@ const CATALOG: Record<ErrorCode, LocaleEntry> = {
   ),
   SOURCE_GEO_BLOCKED: entry(
     false,
-    ['Content is blocked in your region.', 'Use content available in your region.'],
-    ['此内容在您所在地区不可用。', '请使用当前地区可访问的视频。'],
-    ['お住まいの地域では視聴できないコンテンツです。', '利用可能な地域の動画をご利用ください。'],
-    ['현재 지역에서 제한된 콘텐츠입니다.', '이용 가능한 지역의 영상을 사용하세요.'],
+    [
+      'Content is blocked in your region.',
+      'Use content available in your region. The video may also have been deleted.',
+    ],
+    ['此内容在您所在地区不可用。', '请使用当前地区可访问的视频。该视频也可能已被删除。'],
+    [
+      'お住まいの地域では視聴できないコンテンツです。',
+      '利用可能な地域の動画をご利用ください。動画が削除されている場合もあります。',
+    ],
+    [
+      '현재 지역에서 제한된 콘텐츠입니다.',
+      '이용 가능한 지역의 영상을 사용하세요. 삭제된 영상일 수도 있습니다.',
+    ],
   ),
   EXTRACTOR_FAILED: entry(
     true,
@@ -549,11 +564,11 @@ const CATALOG: Record<ErrorCode, LocaleEntry> = {
     false,
     [
       'Responsible-use confirmation is required first.',
-      'Complete onboarding in the Workbench window.',
+      'Finish Get started in the Workbench window.',
     ],
-    ['需先完成合规使用确认。', '请在工作台窗口完成初始引导。'],
-    ['利用前の確認が完了していません。', 'ワークベンチ画面で初期設定を完了してください。'],
-    ['책임 있는 사용 확인이 필요합니다.', '워크벤치 창에서 온보딩 1단계를 완료하세요.'],
+    ['需先完成合规使用确认。', '请在工作台窗口完成“开始使用”。'],
+    ['利用前の確認が完了していません。', 'ワークベンチ画面で「はじめに」を完了してください。'],
+    ['책임 있는 사용 확인이 필요합니다.', '워크벤치 창에서 시작하기를 완료하세요.'],
   ),
   SHORTCUT_REGISTRATION_FAILED: entry(
     false,

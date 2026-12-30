@@ -157,7 +157,13 @@ impl YtDlp<'_> {
             .option("-P", self.job_dir)
             .with(["-o", "source.%(ext)s", "--merge-output-format", CONTAINERS])
             .with(["--newline", "--progress", "--progress-template", PROGRESS])
-            .with(["--print", FINISHED]);
+            .with(["--print", FINISHED])
+            // A skipped piece would leave a gap in a file that looks complete.
+            .with(["--abort-on-unavailable-fragments"]);
+        // Sections are read by FFmpeg, and work that goes through several videos stays slow.
+        if !self.paced && !matches!(fetch, Fetch::Section { .. }) {
+            args = args.with(["--concurrent-fragments", "4"]);
+        }
         let lookup = match fetch {
             Fetch::Whole { lookup } => lookup,
             Fetch::Section {

@@ -3,7 +3,8 @@
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
-use std::time::Duration;
+use std::pin::pin;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{CONTENT_RANGE, LOCATION, RANGE};
 use reqwest::{Client, Response, StatusCode};
@@ -11,10 +12,12 @@ use serde_json::Value;
 use tokio::runtime::Handle;
 use url::Url;
 
-use crate::dto::AppError;
+use crate::dto::{AppError, ErrorCode};
 use crate::net::{
     MAX_IMAGE_REDIRECTS, net_err, resolve_redirect_target, select_pinned_addr, validate_https_url,
 };
+use crate::process::CancelToken;
+use crate::storage::now_utc_secs;
 
 /// About half a minute of the small picture. More would only delay the first frame.
 pub const PART_BYTES: u64 = 512 * 1024;
@@ -24,6 +27,13 @@ const READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// Four hours need about 8 MB.
 const MAX_INDEX_BYTES: u64 = 32 * 1024 * 1024;
 const HOST: &str = ".googlevideo.com";
+/// A new address is refused for some seconds. It opens a little before the time that the lookup
+/// names, but may also still refuse shortly after it.
+const AVAILABLE_GRACE_SECS: u64 = 2;
+const RETRY_STEP: Duration = Duration::from_millis(500);
+const MAX_OPEN_WAIT: Duration = Duration::from_secs(20);
+const CANCEL_STEP: Duration = Duration::from_millis(50);
+const REFUSED: &str = "remote media refused the address";
 
 pub struct RemoteMedia {
     runtime: Handle,
@@ -45,7 +55,8 @@ impl fmt::Debug for RemoteMedia {
 }
 
 /// The H.264 and AAC file with picture and sound. YouTube makes one for nearly every video.
-pub fn single_file_address(lookup: &[u8]) -> Option<Url> {
+/// With it the Unix time in seconds from which the address works, if the lookup names one.
+pub fn single_file_address(lookup: &[u8]) -> Option<(Url, Option<u64>)> {
     let lookup: Value = serde_json::from_slice(lookup).ok()?;
     let formats = lookup.get("formats")?.as_array()?;
     let format = formats.iter().find(|format| {
@@ -57,7 +68,9 @@ pub fn single_file_address(lookup: &[u8]) -> Option<Url> {
             && text("acodec").starts_with("mp4a")
             && format.get("has_drm").and_then(Value::as_bool) != Some(true)
     })?;
-    allowed(validate_https_url(format.get("url")?.as_str()?).ok()?)
+    let url = allowed(validate_https_url(format.get("url")?.as_str()?).ok()?)?;
+    let available_at = format.get("available_at").and_then(Value::as_f64);
+    Some((url, available_at.map(|secs| secs as u64)))
 }
 
 fn allowed(url: Url) -> Option<Url> {
@@ -66,22 +79,32 @@ fn allowed(url: Url) -> Option<Url> {
 }
 
 impl RemoteMedia {
-    /// Blocks. `runtime` keeps the connection between two reads.
-    pub fn open(runtime: &Handle, url: Url) -> Result<Self, AppError> {
-        runtime.block_on(async {
-            let connect = Self::connect(runtime.clone(), url);
-            let mut media = in_time(OPEN_TIMEOUT, connect).await?;
-            let index_end = index_end(&media.head).unwrap_or(0).min(media.length);
-            let known = media.head.len() as u64;
-            if index_end > known {
-                if index_end > MAX_INDEX_BYTES {
-                    return Err(net_err("remote media has a huge index"));
-                }
-                let rest = in_time(READ_TIMEOUT, media.fetch(known, index_end - 1)).await?;
-                media.head.extend(rest);
-            }
-            Ok(media)
+    /// Blocks. `runtime` keeps the connection between two reads. Waits for an address that is
+    /// refused because it is too new, until `cancel` is set.
+    pub fn open(
+        runtime: &Handle,
+        url: Url,
+        available_at: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<Self, AppError> {
+        open_when_available(runtime, available_at, cancel, || {
+            Self::open_once(runtime.clone(), url.clone())
         })
+    }
+
+    async fn open_once(runtime: Handle, url: Url) -> Result<Self, AppError> {
+        let connect = Self::connect(runtime, url);
+        let mut media = in_time(OPEN_TIMEOUT, connect).await?;
+        let index_end = index_end(&media.head).unwrap_or(0).min(media.length);
+        let known = media.head.len() as u64;
+        if index_end > known {
+            if index_end > MAX_INDEX_BYTES {
+                return Err(net_err("remote media has a huge index"));
+            }
+            let rest = in_time(READ_TIMEOUT, media.fetch(known, index_end - 1)).await?;
+            media.head.extend(rest);
+        }
+        Ok(media)
     }
 
     async fn connect(runtime: Handle, mut url: Url) -> Result<Self, AppError> {
@@ -167,6 +190,49 @@ impl RemoteMedia {
     }
 }
 
+/// Calls `attempt` again for as long as the address is refused and may still open.
+fn open_when_available<F>(
+    runtime: &Handle,
+    available_at: Option<u64>,
+    cancel: &CancelToken,
+    attempt: impl Fn() -> F,
+) -> Result<RemoteMedia, AppError>
+where
+    F: Future<Output = Result<RemoteMedia, AppError>>,
+{
+    let started = Instant::now();
+    let attempts = async {
+        loop {
+            let result = attempt().await;
+            let refused = matches!(&result, Err(error) if error.detail_redacted == REFUSED);
+            if !refused || !may_open_later(available_at, now_utc_secs(), started.elapsed()) {
+                return result;
+            }
+            tokio::time::sleep(RETRY_STEP).await;
+        }
+    };
+    runtime.block_on(async {
+        // The limit also covers an attempt that hangs.
+        let mut opening = pin!(in_time(MAX_OPEN_WAIT, attempts));
+        while !cancel.is_cancelled() {
+            if let Ok(result) = tokio::time::timeout(CANCEL_STEP, &mut opening).await {
+                return result;
+            }
+        }
+        Err(AppError {
+            code: ErrorCode::JobCancelled,
+            retryable: false,
+            detail_redacted: "job cancelled".into(),
+        })
+    })
+}
+
+/// Whether a refused address is worth another try. `now` is the Unix time in seconds.
+fn may_open_later(available_at: Option<u64>, now: u64, waited: Duration) -> bool {
+    waited < MAX_OPEN_WAIT
+        && available_at.is_some_and(|at| now < at.saturating_add(AVAILABLE_GRACE_SECS))
+}
+
 async fn in_time<T>(
     limit: Duration,
     work: impl Future<Output = Result<T, AppError>>,
@@ -238,6 +304,9 @@ fn answered_range(response: &Response) -> Result<(u64, u64, u64), AppError> {
         );
         (answer.0 <= answer.1 && answer.1 < answer.2).then_some(answer)
     };
+    if response.status() == StatusCode::FORBIDDEN {
+        return Err(net_err(REFUSED));
+    }
     if response.status() != StatusCode::PARTIAL_CONTENT {
         return Err(net_err("remote media refused the range"));
     }
@@ -329,13 +398,115 @@ mod tests {
         (head, body.to_vec())
     }
 
+    async fn first_part(runtime: Handle, url: Url) -> Result<RemoteMedia, AppError> {
+        let client = Client::builder().no_proxy().build().unwrap();
+        let response = request(&client, &url, 0, PART_BYTES - 1).await?;
+        RemoteMedia::from_first_part(runtime, client, url, response).await
+    }
+
     /// Like `open`, but the test server has an address that `open` must refuse.
     fn open_locally(runtime: &Handle, url: Url) -> Result<RemoteMedia, AppError> {
-        let client = Client::builder().no_proxy().build().unwrap();
-        runtime.block_on(async {
-            let response = request(&client, &url, 0, PART_BYTES - 1).await?;
-            RemoteMedia::from_first_part(runtime.clone(), client, url, response).await
+        runtime.block_on(first_part(runtime.clone(), url))
+    }
+
+    fn open_waiting(
+        url: Url,
+        available_at: Option<u64>,
+        cancel: &CancelToken,
+    ) -> Result<RemoteMedia, AppError> {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let handle = runtime.handle();
+        open_when_available(handle, available_at, cancel, || {
+            first_part(handle.clone(), url.clone())
         })
+    }
+
+    fn refusal() -> (String, Vec<u8>) {
+        ("403 Forbidden".into(), Vec::new())
+    }
+
+    fn video_start() -> (String, Vec<u8>) {
+        part("0-11/100", b"\0\0\0\x08ftypabcd")
+    }
+
+    #[test]
+    fn a_refused_address_is_tried_again_until_it_opens() {
+        let url = server(vec![refusal(), refusal(), video_start()]);
+        let soon = Some(now_utc_secs() + 10);
+        let media = open_waiting(url, soon, &CancelToken::default()).unwrap();
+        assert_eq!(media.length(), 100);
+    }
+
+    #[test]
+    fn an_address_that_stays_refused_is_given_up() {
+        let url = server(vec![refusal(); 20]);
+        // Leaves less than a second until the deadline.
+        let just_reached = Some(now_utc_secs() - 1);
+        let started = Instant::now();
+        let error = open_waiting(url, just_reached, &CancelToken::default()).unwrap_err();
+        assert_eq!(error.detail_redacted, REFUSED);
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    /// The next answer would open the video, so an error shows that there was no second try.
+    #[test]
+    fn nothing_else_is_waited_for() {
+        let soon = Some(now_utc_secs() + 10);
+        for (answer, available_at) in [
+            (("500 Internal Server Error".to_owned(), Vec::new()), soon),
+            (part("0-5/100", b"<html>"), soon),
+            (refusal(), None),
+            (refusal(), Some(now_utc_secs() - 60)),
+        ] {
+            let url = server(vec![answer.clone(), video_start()]);
+            let result = open_waiting(url, available_at, &CancelToken::default());
+            assert!(result.is_err(), "{} {available_at:?}", answer.0);
+        }
+    }
+
+    #[test]
+    fn a_cancelled_job_stops_waiting() {
+        // Takes the connection and never answers.
+        let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+        let silent_url = format!("http://{}/video", silent.local_addr().unwrap());
+        let silent_url = Url::parse(&silent_url).unwrap();
+        for url in [server(vec![refusal(); 20]), silent_url] {
+            let cancel = CancelToken::default();
+            let canceller = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                canceller.cancel();
+            });
+            let started = Instant::now();
+            let next_year = Some(now_utc_secs() + 31_536_000);
+            let error = open_waiting(url, next_year, &cancel).unwrap_err();
+            assert_eq!(error.code, ErrorCode::JobCancelled);
+            assert!(started.elapsed() < Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn waiting_ends_soon_after_the_announced_time_and_is_never_long() {
+        let after = |secs| Duration::from_secs(secs);
+        assert!(may_open_later(Some(1_010), 1_000, after(0)));
+        assert!(may_open_later(Some(1_000), 1_001, after(9)), "just reached");
+        assert!(!may_open_later(Some(1_000), 1_002, after(9)));
+        assert!(!may_open_later(None, 1_000, after(0)));
+        for far in [31_537_000, u64::MAX] {
+            assert!(may_open_later(Some(far), 1_000, after(19)));
+            assert!(!may_open_later(Some(far), 1_000, after(20)));
+        }
+    }
+
+    #[test]
+    fn the_time_from_which_the_address_works_is_read_from_the_lookup() {
+        let available_at = |changes| single_file_address(&lookup(changes)).unwrap().1;
+        assert_eq!(
+            available_at(json!({ "available_at": 1_800_000_000_u64 })),
+            Some(1_800_000_000)
+        );
+        assert_eq!(available_at(json!({})), None);
+        assert_eq!(available_at(json!({ "available_at": "1800000000" })), None);
     }
 
     #[test]
@@ -400,7 +571,8 @@ mod tests {
     fn an_address_that_resolves_to_this_computer_is_refused() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let url = Url::parse("https://localhost/videoplayback").unwrap();
-        let error = RemoteMedia::open(runtime.handle(), url).unwrap_err();
+        let cancel = CancelToken::default();
+        let error = RemoteMedia::open(runtime.handle(), url, None, &cancel).unwrap_err();
         assert!(error.detail_redacted.contains("blocked IP"), "{error:?}");
     }
 }

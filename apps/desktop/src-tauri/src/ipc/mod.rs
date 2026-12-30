@@ -1,11 +1,13 @@
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ask2clip_core::ai_runtime::{BackendGateStatus, execute_mode1_blocking};
-use ask2clip_core::board::{BoardApplyResult, BoardOp, BoardView, RecoverAction};
+use ask2clip_core::board::{BoardApplyResult, BoardOp, BoardView, RecoverAction, clips_to_export};
 use ask2clip_core::composite::{CompositeClipInput, CompositeExportParams, run_composite_export};
 use ask2clip_core::doctor::plan::{DoctorAction, DoctorPlanPreview, filtered_manager_env};
 use ask2clip_core::dto::{
@@ -18,11 +20,12 @@ use ask2clip_core::engine::failure::{Private, ytdlp_error};
 use ask2clip_core::engine::ytdlp::YtDlp;
 use ask2clip_core::jobs::{
     ItemContext, ItemOutcome, JobRequest, JobSnapshot, JobSnapshotItem, JobWorkspace,
-    clip_output_name, composite_output_name,
+    board_clip_output_name, clip_output_name, composite_output_name, still_output_name,
 };
+use ask2clip_core::look_ahead::LookAhead;
 use ask2clip_core::media_pipeline::{
     PreviewParams, QuickExportParams, SavedLookup, SourceDescriptor, ToolRuntime,
-    extract_preview_waveform, run_prepare_preview, run_quick_export,
+    extract_preview_waveform, run_prepare_preview, run_queued_export,
 };
 use ask2clip_core::net::fetch_pinned_image_blocking;
 use ask2clip_core::nle::{generate_board_fcpxml, generate_board_srt, generate_range_srt};
@@ -30,12 +33,15 @@ use ask2clip_core::preview::MediaFile;
 use ask2clip_core::process::{CancelToken, Running};
 use ask2clip_core::source::{
     NormalizedUrl, ProbedSource, SourceUrl, UrlInputOrigin, normalize_url, parse_probe_json,
+    youtube_picture_url,
 };
+use ask2clip_core::storage::atomic::write_atomic;
 use ask2clip_core::storage::cache::CacheKind;
 use ask2clip_core::storage::{now_utc_secs, sha256_hex};
+use ask2clip_core::time::Speed;
 use ask2clip_core::transcript::{
-    parse_search_candidates, parse_storyboard_sheets, parse_vtt, pick_subtitle_lang,
-    search_local_transcript,
+    parse_search_candidates, parse_storyboard_sheet_at, parse_storyboard_sheets, parse_vtt,
+    pick_subtitle_lang, search_local_transcript, search_thumbnail_urls,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -45,9 +51,14 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_opener::OpenerExt;
 
 use crate::app::shortcut::rebind_shortcut;
-use crate::app::{AppState, SettingsPatch, WorkbenchRoute, link_url, show_workbench};
+use crate::app::window_state::save_windows;
+use crate::app::{
+    AppState, JobParams, SettingsPatch, WorkbenchRoute, link_url, refresh_tray, show_quick,
+    show_workbench_with_list,
+};
 use crate::clipboard::copy_files;
 use crate::detect::{self, DetectResult};
+use crate::keep_awake::KeepAwake;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowScope {
@@ -62,11 +73,13 @@ pub const COMMAND_SCOPES: &[(&str, WindowScope)] = &[
     ("app_open_link", WindowScope::Common),
     ("window_open_workbench", WindowScope::QuickOnly),
     ("window_hide_quick", WindowScope::QuickOnly),
+    ("window_open_quick", WindowScope::WorkbenchOnly),
     ("window_report_painted", WindowScope::Common),
     ("onboarding_complete", WindowScope::WorkbenchOnly),
     ("detect_source_url", WindowScope::QuickOnly),
     ("codec_probe_report", WindowScope::Common),
     ("probe_source", WindowScope::Common),
+    ("lookup_picture", WindowScope::Common),
     ("fetch_storyboard", WindowScope::Common),
     ("prepare_preview", WindowScope::Common),
     ("quick_draft_save", WindowScope::QuickOnly),
@@ -95,7 +108,7 @@ pub const COMMAND_SCOPES: &[(&str, WindowScope)] = &[
     ("ai_cancel", WindowScope::Common),
     ("export_board", WindowScope::WorkbenchOnly),
     ("job_list", WindowScope::Common),
-    ("job_retry_failed", WindowScope::WorkbenchOnly),
+    ("job_retry_failed", WindowScope::Common),
     ("job_cancel", WindowScope::Common),
     ("job_reveal_output", WindowScope::Common),
     ("job_copy_output", WindowScope::Common),
@@ -191,20 +204,30 @@ pub fn window_open_workbench(
     app: AppHandle,
     window: WebviewWindow,
     route: WorkbenchRoute,
+    urls: Option<Vec<String>>,
 ) -> Result<(), AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
-    show_workbench(&app, route);
+    show_workbench_with_list(&app, route, &urls.unwrap_or_default());
     Ok(())
 }
 
 #[tauri::command]
-pub fn window_hide_quick(window: WebviewWindow) -> Result<(), AppError> {
+pub fn window_open_quick(app: AppHandle, window: WebviewWindow) -> Result<(), AppError> {
+    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    show_quick(&app, "tray");
+    Ok(())
+}
+
+#[tauri::command]
+pub fn window_hide_quick(app: AppHandle, window: WebviewWindow) -> Result<(), AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
     window.hide().map_err(|_| AppError {
         code: ErrorCode::InternalStateError,
         retryable: false,
         detail_redacted: "failed to hide quick window".into(),
-    })
+    })?;
+    save_windows(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -256,6 +279,7 @@ pub fn settings_update(
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
     let autostart_change = patch.autostart;
     let (settings, boot) = state.update_settings(patch)?;
+    refresh_tray(&app);
     if let Some(enable) = autostart_change {
         let _ = if enable {
             app.autolaunch().enable()
@@ -275,6 +299,7 @@ pub fn settings_reset(
 ) -> Result<Settings, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
     let (settings, boot) = state.reset_settings()?;
+    refresh_tray(&app);
     let _ = app.emit("settings://changed", &boot);
     Ok(settings)
 }
@@ -445,23 +470,8 @@ pub async fn job_copy_output(
 ) -> Result<(), AppError> {
     check_window_allowed(window.label(), WindowScope::Common)?;
     run_blocking(move || {
-        let mut paths = app.state::<AppState>().job_output_paths(&job_id);
-        paths.retain(|path| path.is_file());
-        if paths.is_empty() {
-            return Err(output_unavailable());
-        }
-        #[cfg(windows)]
-        let copied = window
-            .hwnd()
-            .map_err(|_| "window is gone")
-            .and_then(|owner| copy_files(owner.0 as isize, &paths));
-        #[cfg(not(windows))]
-        let copied = copy_files(&paths);
-        copied.map_err(|detail| AppError {
-            code: ErrorCode::OutputWriteFailed,
-            retryable: true,
-            detail_redacted: detail.into(),
-        })
+        let paths = app.state::<AppState>().job_output_paths(&job_id);
+        copy_outputs(&window, paths)
     })
     .await
 }
@@ -524,27 +534,69 @@ fn probe_source_blocking(
     let mut probed = looked_up?;
 
     if let Some(ref thumb_url) = probed.thumbnail_url
-        && let Ok(img) = fetch_pinned_image_blocking(thumb_url)
+        && let Some((path, mime)) = fetch_image(
+            &thumbs_dir(state),
+            &sha256_hex(thumb_url.as_bytes()),
+            thumb_url,
+        )
+        && let Ok(token) = state.register_media_file(MediaFile::Local(path), mime)
     {
-        let thumbs_dir = state.storage_paths().cache_root().join("thumbs");
-        if fs::create_dir_all(&thumbs_dir).is_ok() {
-            let ext = match img.mime {
-                "image/png" => "png",
-                "image/webp" => "webp",
-                _ => "jpg",
-            };
-            let file_path = thumbs_dir.join(format!("{}.{ext}", sha256_hex(thumb_url.as_bytes())));
-            if fs::write(&file_path, &img.bytes).is_ok()
-                && let Ok(token) = state.register_media_file(MediaFile::Local(file_path), img.mime)
-            {
-                probed.info.thumb_token = Some(token);
-            }
-        }
+        probed.info.thumb_token = Some(token);
     }
 
     let info = probed.info.clone();
     state.cache_probed_source(probed);
     Ok(info)
+}
+
+/// The media token of the picture of the video at `url`, shown until a scene of it is known.
+/// Starts no lookup.
+#[tauri::command]
+pub async fn lookup_picture(
+    app: AppHandle,
+    window: WebviewWindow,
+    url: String,
+) -> Result<Option<String>, AppError> {
+    check_window_allowed(window.label(), WindowScope::Common)?;
+    run_blocking(move || {
+        let state = app.state::<AppState>();
+        state.require_onboarding()?;
+        let address = normalize_url(&url, UrlInputOrigin::Manual)?;
+        Ok(youtube_picture_url(&address).and_then(|picture| {
+            let stem = sha256_hex(picture.as_bytes());
+            let (path, mime) = cached_image(&thumbs_dir(&state), &stem, &picture)?;
+            state.register_media_file(MediaFile::Local(path), mime).ok()
+        }))
+    })
+    .await
+}
+
+const IMAGE_TYPES: [(&str, &str); 3] = [
+    ("jpg", "image/jpeg"),
+    ("png", "image/png"),
+    ("webp", "image/webp"),
+];
+
+fn thumbs_dir(state: &AppState) -> PathBuf {
+    state.storage_paths().cache_root().join("thumbs")
+}
+
+/// Fetches the picture at `url` into `dir` as `stem` with the ending of its type.
+fn fetch_image(dir: &Path, stem: &str, url: &str) -> Option<(PathBuf, &'static str)> {
+    let img = fetch_pinned_image_blocking(url).ok()?;
+    let (ext, _) = IMAGE_TYPES.iter().find(|(_, mime)| *mime == img.mime)?;
+    let path = dir.join(format!("{stem}.{ext}"));
+    write_atomic(&path, &img.bytes).ok()?;
+    Some((path, img.mime))
+}
+
+/// Like [`fetch_image`], but a picture that is there already is not fetched again.
+fn cached_image(dir: &Path, stem: &str, url: &str) -> Option<(PathBuf, &'static str)> {
+    let known = IMAGE_TYPES.iter().find_map(|(ext, mime)| {
+        let path = dir.join(format!("{stem}.{ext}"));
+        path.is_file().then_some((path, *mime))
+    });
+    known.or_else(|| fetch_image(dir, stem, url))
 }
 
 fn known_address(state: &AppState, source_key: &str) -> Result<NormalizedUrl, AppError> {
@@ -582,8 +634,13 @@ fn describe_source(
     source_key: &str,
 ) -> Option<SourceDescriptor> {
     let (app, key) = (app.clone(), source_key.to_owned());
+    let (checked_app, checked_key) = (app.clone(), key.clone());
     let renew = move |cancel: &CancelToken| recent_raw_lookup(&app.state(), &key, cancel);
-    state.source_descriptor(source_key, Arc::new(renew))
+    let is_fresh = move || {
+        let state = checked_app.state::<AppState>();
+        state.has_fresh_source(&checked_key)
+    };
+    state.source_descriptor(source_key, Arc::new(renew), Arc::new(is_fresh))
 }
 
 fn look_up_source(
@@ -813,6 +870,7 @@ pub fn prepare_preview(
                         "start_ms": wf.start_ms,
                         "end_ms": wf.end_ms,
                         "peaks": wf.peaks,
+                        "silences": wf.silences,
                     });
                     let _ = app.emit_to(&target_window, "preview://waveform", wf_payload);
                 }
@@ -841,9 +899,16 @@ pub fn quick_export(
     target_size: Option<TargetSize>,
     crop: Option<Crop>,
     format: Option<ExportFormat>,
+    at_ms: Option<u64>,
+    speed_pct: Option<u32>,
 ) -> Result<String, AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
     state.require_onboarding()?;
+    let speed = Speed::new(speed_pct.unwrap_or(100)).ok_or_else(|| AppError {
+        code: ErrorCode::RangeInvalid,
+        retryable: false,
+        detail_redacted: "this speed is not offered".into(),
+    })?;
     let source = describe_source(&app, &state, &source_key).ok_or_else(|| AppError {
         code: ErrorCode::SourceNotProbed,
         retryable: true,
@@ -854,16 +919,25 @@ pub fn quick_export(
     let output_dir = state.resolve_output_dir();
     let range_tuple = range.map(|r| (r.in_ms, r.out_ms));
     let format = format.unwrap_or_default();
-    let output_name = clip_output_name(
-        &source.title,
-        source.platform,
-        &source.media_id,
-        range_tuple,
-        format.extension(),
-    );
+    let output_name = match at_ms {
+        Some(at_ms) => still_output_name(
+            &source.title,
+            source.platform,
+            &source.media_id,
+            at_ms,
+            format.extension(),
+        ),
+        None => clip_output_name(
+            &source.title,
+            source.platform,
+            &source.media_id,
+            range_tuple,
+            speed,
+            format.extension(),
+        ),
+    };
 
     let engine = state.job_engine();
-    let cache = state.cache();
     let norm_loudness = normalize_loudness.unwrap_or(false);
     let request = JobRequest {
         idempotency_key: Some(idempotency_key),
@@ -886,6 +960,8 @@ pub fn quick_export(
                     "target_size": target_size,
                     "crop": crop,
                     "format": format,
+                    "at_ms": at_ms,
+                    "speed_pct": speed.pct(),
                 })
                 .to_string(),
             }],
@@ -895,15 +971,16 @@ pub fn quick_export(
     let cookie_file = state.platform_cookie_path(source.platform);
     let (job_id, is_new) = engine.register(&request)?;
     if is_new {
-        let job_id_bg = job_id.clone();
         let params = QuickExportParams {
             source,
             range: range_tuple,
+            at_ms,
             cut,
             quality,
             format,
             target_size,
             crop,
+            speed,
             normalize_loudness: norm_loudness,
             cookie_file,
             output_dir: output_dir.clone(),
@@ -911,17 +988,95 @@ pub fn quick_export(
             tools,
             paths,
         };
-        std::thread::spawn(move || {
-            let summary = engine.execute_registered(&job_id_bg, None, |ctx, _| {
-                run_quick_export(ctx, &cache, &params)
-            });
-            if let Some(app_state) = app.try_state::<AppState>() {
-                app_state.register_job_outputs(job_id_bg, completed_files(&summary, &output_dir));
-                app_state.enforce_cache_limits();
-            }
-        });
+        let params = JobParams::Clips([(0, params)].into());
+        start_export_job(app.clone(), &state, job_id.clone(), params);
     }
     Ok(job_id)
+}
+
+/// Keeps the parameters for a retry and runs the job in the background.
+fn start_export_job(app: AppHandle, state: &AppState, job_id: String, params: JobParams) {
+    state.store_job_params(job_id.clone(), params.clone());
+    let engine = state.job_engine();
+    let cache = state.cache();
+    std::thread::spawn(move || {
+        // Dropped with the closure's locals, also if the job panics.
+        let awake = KeepAwake::hold();
+        let mut look_ahead = LookAhead::default();
+        let summary = engine.execute_registered(&job_id, None, |ctx, item| match &params {
+            JobParams::Clips(clips) => {
+                let clip = clips.get(&item.index).ok_or_else(|| AppError {
+                    code: ErrorCode::InternalStateError,
+                    retryable: false,
+                    detail_redacted: "missing export item parameters".into(),
+                })?;
+                let later: Vec<_> = ctx
+                    .later_item_indices()
+                    .filter_map(|index| clips.get(&index))
+                    .collect();
+                run_queued_export(ctx, &cache, clip, &later, &mut look_ahead)
+            }
+            JobParams::Composite(composite) => run_composite_export(ctx, &cache, composite),
+        });
+        drop(awake);
+        let folder = match &params {
+            JobParams::Clips(clips) => clips.values().next().map(|clip| &clip.output_dir),
+            JobParams::Composite(composite) => Some(&composite.output_dir),
+        };
+        if let Some(folder) = folder
+            && let Some(app_state) = app.try_state::<AppState>()
+        {
+            let files = completed_files(&summary, folder);
+            app_state.register_job_outputs(job_id.clone(), files.clone());
+            app_state.enforce_cache_limits();
+            if summary.kind == JobKind::QuickExport
+                && summary.state == JobState::Completed
+                && app_state.settings_snapshot().quick_prefs.copy_when_done
+            {
+                copy_finished(app.clone(), job_id, files);
+            }
+        }
+    });
+}
+
+/// Copies on the same kind of thread as `job_copy_output`. Only success is reported.
+fn copy_finished(app: AppHandle, job_id: String, files: Vec<PathBuf>) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let Some(window) = app.get_webview_window("quick") else {
+            return;
+        };
+        match copy_outputs(&window, files) {
+            Ok(()) => {
+                let _ = app.emit("job://copied", serde_json::json!({ "job_id": job_id }));
+            }
+            Err(error) => {
+                tracing::warn!(detail = %error.detail_redacted, "finished file was not copied");
+            }
+        }
+    });
+}
+
+/// Puts those of `paths` that still exist on the clipboard. `window` owns it on Windows.
+fn copy_outputs(window: &WebviewWindow, mut paths: Vec<PathBuf>) -> Result<(), AppError> {
+    paths.retain(|path| path.is_file());
+    if paths.is_empty() {
+        return Err(output_unavailable());
+    }
+    #[cfg(windows)]
+    let copied = window
+        .hwnd()
+        .map_err(|_| "window is gone")
+        .and_then(|owner| copy_files(owner.0 as isize, &paths));
+    #[cfg(not(windows))]
+    let copied = {
+        let _ = window;
+        copy_files(&paths)
+    };
+    copied.map_err(|detail| AppError {
+        code: ErrorCode::OutputWriteFailed,
+        retryable: true,
+        detail_redacted: detail.into(),
+    })
 }
 
 #[tauri::command]
@@ -1005,18 +1160,16 @@ pub async fn doctor_run_plan(
 fn doctor_run_plan_blocking(app: AppHandle, plan_id: String) -> Result<String, AppError> {
     let state = app.state::<AppState>();
     let preview = state.peek_doctor_plan(&plan_id)?;
-    let mut prompt = format!(
-        "Run package manager command?\n\n{}",
-        preview.command_preview
-    );
+    let texts = state.texts();
+    let mut prompt = format!("{}\n\n{}", texts.install_question, preview.command_preview);
     if let Some(ref hint) = preview.rollback_hint {
         prompt.push_str("\n\n");
-        prompt.push_str(hint);
+        prompt.push_str(texts.rollback_hint(hint));
     }
     let confirmed = app
         .dialog()
         .message(prompt)
-        .title("Tool Doctor")
+        .title(texts.install_title)
         .kind(MessageDialogKind::Warning)
         .buttons(MessageDialogButtons::OkCancel)
         .blocking_show();
@@ -1223,7 +1376,7 @@ pub async fn edl_export_file(app: AppHandle, window: WebviewWindow) -> Result<bo
         let Some(picked) = app
             .dialog()
             .file()
-            .add_filter("Clip EDL JSON", &["json"])
+            .add_filter(app.state::<AppState>().texts().file_clip_edl, &["json"])
             .set_file_name("board.edl.json")
             .blocking_save_file()
         else {
@@ -1271,7 +1424,7 @@ pub async fn edl_export_nle(
         let (content, filter_label, ext, default_name) = match format {
             NleExportFormat::Fcpxml => (
                 generate_board_fcpxml(&edl),
-                "Final Cut Pro XML",
+                state.texts().file_fcpxml,
                 "fcpxml",
                 "board.fcpxml",
             ),
@@ -1285,7 +1438,7 @@ pub async fn edl_export_nle(
                         detail_redacted: "no loaded transcript cues overlap the board clips".into(),
                     });
                 }
-                (srt, "SubRip Subtitle", "srt", "board.srt")
+                (srt, state.texts().file_srt, "srt", "board.srt")
             }
         };
         let Some(picked) = app
@@ -1322,7 +1475,7 @@ pub async fn edl_import_file(
         let Some(picked) = app
             .dialog()
             .file()
-            .add_filter("Clip EDL JSON", &["json"])
+            .add_filter(app.state::<AppState>().texts().file_clip_edl, &["json"])
             .blocking_pick_file()
         else {
             return Ok(None);
@@ -1349,42 +1502,60 @@ pub async fn fetch_storyboard(
     app: AppHandle,
     window: WebviewWindow,
     source_key: String,
+    known_only: Option<bool>,
+    at_ms: Option<u64>,
 ) -> Result<Vec<StoryboardSprite>, AppError> {
     check_window_allowed(window.label(), WindowScope::Common)?;
     run_blocking(move || {
         let state = app.state::<AppState>();
         state.require_onboarding()?;
-        let raw = recent_raw_lookup(&state, &source_key, &CancelToken::default())?;
-        let sheets = parse_storyboard_sheets(&raw, 6);
-        let paths = state.storage_paths();
-        let dir = paths.cache_root().join("thumbs");
-        let _ = fs::create_dir_all(&dir);
-        let mut sprites = Vec::new();
-        for sheet in sheets {
-            if let Ok(img) = fetch_pinned_image_blocking(&sheet.url) {
-                let ext = match img.mime {
-                    "image/png" => "png",
-                    "image/webp" => "webp",
-                    _ => "jpg",
-                };
-                let file_path = dir.join(format!("sb_{}.{ext}", sha256_hex(sheet.url.as_bytes())));
-                if fs::write(&file_path, &img.bytes).is_ok()
-                    && let Ok(token) =
-                        state.register_media_file(MediaFile::Local(file_path), img.mime)
-                {
-                    sprites.push(StoryboardSprite {
-                        media_token: token,
-                        cols: sheet.cols,
-                        rows: sheet.rows,
-                        tile_w: sheet.tile_w,
-                        tile_h: sheet.tile_h,
-                        start_ms: sheet.start_ms,
-                        interval_ms: sheet.interval_ms,
-                        count: sheet.count,
-                    });
-                }
-            }
-        }
+        let raw = if known_only == Some(true) || at_ms.is_some() {
+            // Pictures in a list or one over the player are not worth a lookup. An old one will do.
+            let known = state.get_probed_source(&source_key);
+            known
+                .ok_or_else(|| AppError {
+                    code: ErrorCode::SourceNotProbed,
+                    retryable: true,
+                    detail_redacted: "source was not looked up in this session".into(),
+                })?
+                .raw_json
+        } else {
+            recent_raw_lookup(&state, &source_key, &CancelToken::default())?
+        };
+        let sheets = match at_ms {
+            Some(at_ms) => parse_storyboard_sheet_at(&raw, at_ms).into_iter().collect(),
+            None => parse_storyboard_sheets(&raw, 6),
+        };
+        let dir = thumbs_dir(&state);
+        let state: &AppState = &state;
+        let sprites: Vec<StoryboardSprite> = std::thread::scope(|scope| {
+            let fetches: Vec<_> = sheets
+                .iter()
+                .map(|sheet| {
+                    let dir = &dir;
+                    scope.spawn(move || {
+                        let stem = format!("sb_{}", sha256_hex(sheet.url.as_bytes()));
+                        let (path, mime) = cached_image(dir, &stem, &sheet.url)?;
+                        let file = MediaFile::Local(path);
+                        Some(StoryboardSprite {
+                            media_token: state.register_media_file(file, mime).ok()?,
+                            cols: sheet.cols,
+                            rows: sheet.rows,
+                            tile_w: sheet.tile_w,
+                            tile_h: sheet.tile_h,
+                            start_ms: sheet.start_ms,
+                            interval_ms: sheet.interval_ms,
+                            count: sheet.count,
+                        })
+                    })
+                })
+                .collect();
+            // Joined in the order of the sheets.
+            fetches
+                .into_iter()
+                .filter_map(|fetch| fetch.join().ok().flatten())
+                .collect()
+        });
         Ok(sprites)
     })
     .await
@@ -1401,6 +1572,7 @@ pub async fn search_sources(
     run_blocking(move || {
         let state = app.state::<AppState>();
         state.require_onboarding()?;
+        let turn = SEARCH_TURN.fetch_add(1, Ordering::SeqCst) + 1;
         let tools = state.resolve_tool_runtime()?;
         let paths = state.storage_paths();
         let ws = JobWorkspace::create_unique(&paths, "search")?;
@@ -1418,6 +1590,7 @@ pub async fn search_sources(
         let cancel = state.register_request(request_id.clone());
         let mut seen = std::collections::HashSet::new();
         let mut all = Vec::new();
+        let mut pictures = HashMap::new();
         for query in queries.into_iter().take(5) {
             let Some(args) = ytdlp.search(&query) else {
                 continue;
@@ -1426,6 +1599,7 @@ pub async fn search_sources(
                 .and_then(|r| r.wait_for_output(&cancel, Some(Duration::from_secs(30))));
             match res {
                 Ok(fin) if fin.status.success() => {
+                    pictures.extend(search_thumbnail_urls(&fin.stdout));
                     if let Ok(items) = parse_search_candidates(&fin.stdout) {
                         for c in items {
                             if seen.insert(c.source_key.clone()) && all.len() < 10 {
@@ -1455,9 +1629,55 @@ pub async fn search_sources(
         state.finish_request(&request_id);
         let _ = ws.cleanup();
         state.remember_candidates(&all);
+        send_search_thumbnails(&app, turn, &all, pictures);
         Ok(all)
     })
     .await
+}
+
+/// Counts the searches, so that the pictures of an older one are not loaded any more.
+static SEARCH_TURN: AtomicU64 = AtomicU64::new(0);
+const THUMBNAILS_AT_ONCE: usize = 4;
+
+/// Loads the pictures of the results after the list is there.
+fn send_search_thumbnails(
+    app: &AppHandle,
+    turn: u64,
+    results: &[Candidate],
+    mut pictures: HashMap<String, String>,
+) {
+    let waiting: VecDeque<(String, String)> = results
+        .iter()
+        .filter_map(|c| Some((c.source_key.clone(), pictures.remove(&c.source_key)?)))
+        .collect();
+    let waiting = Arc::new(Mutex::new(waiting));
+    for _ in 0..THUMBNAILS_AT_ONCE {
+        let (app, waiting) = (app.clone(), Arc::clone(&waiting));
+        std::thread::spawn(move || {
+            let is_newest = || SEARCH_TURN.load(Ordering::SeqCst) == turn;
+            let next = || waiting.lock().ok().and_then(|mut list| list.pop_front());
+            while let Some((source_key, url)) = next() {
+                if !is_newest() {
+                    break;
+                }
+                let state = app.state::<AppState>();
+                let stem = sha256_hex(url.as_bytes());
+                let token =
+                    cached_image(&thumbs_dir(&state), &stem, &url).and_then(|(path, mime)| {
+                        state.register_media_file(MediaFile::Local(path), mime).ok()
+                    });
+                if let Some(thumb_token) = token
+                    && is_newest()
+                {
+                    let payload = serde_json::json!({
+                        "source_key": source_key,
+                        "thumb_token": thumb_token,
+                    });
+                    let _ = app.emit_to("workbench", "search://thumb", payload);
+                }
+            }
+        });
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1713,7 +1933,7 @@ pub async fn transcript_export_srt(
         let Some(picked) = app
             .dialog()
             .file()
-            .add_filter("SubRip Subtitle", &["srt"])
+            .add_filter(app.state::<AppState>().texts().file_srt, &["srt"])
             .set_file_name("clip.srt")
             .blocking_save_file()
         else {
@@ -1757,6 +1977,7 @@ pub fn export_board(
     state: State<'_, AppState>,
     idempotency_key: String,
     base_rev: u64,
+    only_clip_ids: Option<Vec<String>>,
 ) -> Result<Value, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
     state.require_onboarding()?;
@@ -1768,23 +1989,17 @@ pub fn export_board(
             detail_redacted: "board revision changed; reload before exporting".into(),
         });
     }
-    if edl.sequence.is_empty() {
-        return Err(AppError {
-            code: ErrorCode::RangeInvalid,
-            retryable: false,
-            detail_redacted: "board has no clips to export".into(),
-        });
-    }
+    let wanted = clips_to_export(&edl.sequence, only_clip_ids.as_deref())?;
     let tools = state.resolve_tool_runtime()?;
     let paths = state.storage_paths();
     let output_dir = state.resolve_output_dir();
     let engine = state.job_engine();
-    let cache = state.cache();
 
     let mut clip_inputs: Vec<(QuickExportParams, CompositeClipInput)> = Vec::new();
     let mut snap_items: Vec<JobSnapshotItem> = Vec::new();
 
-    for (idx, clip_id) in edl.sequence.iter().enumerate() {
+    // Numbered after the choice, because a retry finds its clips by these numbers.
+    for (idx, clip_id) in wanted.iter().enumerate() {
         let clip = edl
             .clips
             .iter()
@@ -1827,11 +2042,12 @@ pub fn export_board(
             saved_lookup: SavedLookup::Missing,
         });
         let cookie_file = state.platform_cookie_path(desc.platform);
-        let out_name = clip_output_name(
+        let out_name = board_clip_output_name(
+            &clip.label,
             &desc.title,
             desc.platform,
             &desc.media_id,
-            Some((clip.in_ms, clip.out_ms)),
+            (clip.in_ms, clip.out_ms),
             "mp4",
         );
         snap_items.push(JobSnapshotItem {
@@ -1857,8 +2073,10 @@ pub fn export_board(
                 cut: edl.export.cut,
                 quality: edl.export.quality,
                 format: ExportFormat::Video,
+                at_ms: None,
                 target_size: None,
                 crop: None,
+                speed: Speed::NORMAL,
                 normalize_loudness: edl.export.normalize_loudness.unwrap_or(false),
                 cookie_file: cookie_file.clone(),
                 output_dir: output_dir.clone(),
@@ -1890,26 +2108,9 @@ pub fn export_board(
             };
             let (job_id, is_new) = engine.register(&request)?;
             if is_new {
-                let job_id_bg = job_id.clone();
-                let individual_params: Vec<QuickExportParams> =
-                    clip_inputs.into_iter().map(|(q, _)| q).collect();
-                let param_map: std::collections::HashMap<u32, QuickExportParams> =
-                    individual_params
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, p)| (idx as u32, p.clone()))
-                        .collect();
-                state.store_batch_item_params(job_id.clone(), param_map);
-                std::thread::spawn(move || {
-                    let summary = engine.execute_registered(&job_id_bg, None, |ctx, item| {
-                        run_quick_export(ctx, &cache, &individual_params[item.index as usize])
-                    });
-                    if let Some(app_state) = app.try_state::<AppState>() {
-                        let files = completed_files(&summary, &output_dir);
-                        app_state.register_job_outputs(job_id_bg, files);
-                        app_state.enforce_cache_limits();
-                    }
-                });
+                let params = (0u32..).zip(clip_inputs.into_iter().map(|(q, _)| q));
+                let params = JobParams::Clips(params.collect());
+                start_export_job(app.clone(), &state, job_id.clone(), params);
             }
             Ok(serde_json::json!({ "job_id": job_id, "resolved_export": edl.export }))
         }
@@ -1935,28 +2136,27 @@ pub fn export_board(
             };
             let (job_id, is_new) = engine.register(&request)?;
             if is_new {
-                let job_id_bg = job_id.clone();
-                let comp_params = CompositeExportParams {
+                let params = JobParams::Composite(Box::new(CompositeExportParams {
                     edl: (*edl).clone(),
                     clips: clip_inputs.into_iter().map(|(_, c)| c).collect(),
                     output_dir: output_dir.clone(),
                     tools,
                     paths,
-                };
-                std::thread::spawn(move || {
-                    let summary = engine.execute_registered(&job_id_bg, None, |ctx, _| {
-                        run_composite_export(ctx, &cache, &comp_params)
-                    });
-                    if let Some(app_state) = app.try_state::<AppState>() {
-                        let files = completed_files(&summary, &output_dir);
-                        app_state.register_job_outputs(job_id_bg, files);
-                        app_state.enforce_cache_limits();
-                    }
-                });
+                }));
+                start_export_job(app.clone(), &state, job_id.clone(), params);
             }
             Ok(serde_json::json!({ "job_id": job_id, "resolved_export": edl.export }))
         }
     }
+}
+
+/// Each window retries its own kind of export.
+fn check_retry_window(window_label: &str, kind: JobKind) -> Result<(), AppError> {
+    let scope = match kind {
+        JobKind::QuickExport => WindowScope::QuickOnly,
+        _ => WindowScope::WorkbenchOnly,
+    };
+    check_window_allowed(window_label, scope)
 }
 
 #[tauri::command]
@@ -1967,41 +2167,39 @@ pub fn job_retry_failed(
     idempotency_key: String,
     job_id: String,
 ) -> Result<Value, AppError> {
-    check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
+    check_window_allowed(window.label(), WindowScope::Common)?;
     let engine = state.job_engine();
-    let cache = state.cache();
-    let mut stored_params = state
-        .get_batch_item_params(&job_id)
-        .ok_or_else(|| AppError {
-            code: ErrorCode::InternalStateError,
-            retryable: false,
-            detail_redacted: "original batch job parameters unavailable for retry".into(),
-        })?;
-    for params in stored_params.values_mut() {
-        params.cookie_file = state.platform_cookie_path(params.source.platform);
-    }
+    let parent = engine.summary(&job_id).ok_or_else(|| AppError {
+        code: ErrorCode::InternalStateError,
+        retryable: false,
+        detail_redacted: "parent job not found".into(),
+    })?;
+    check_retry_window(window.label(), parent.kind)?;
     let req = engine.build_retry_failed_request(&job_id, Some(idempotency_key))?;
+    let mut params = state.get_job_params(&job_id).ok_or_else(|| AppError {
+        code: ErrorCode::InternalStateError,
+        retryable: false,
+        detail_redacted: "original job parameters unavailable for retry".into(),
+    })?;
+    // A repaired tool is often why it can work now.
+    let tools = state.resolve_tool_runtime()?;
+    match &mut params {
+        JobParams::Clips(clips) => {
+            for clip in clips.values_mut() {
+                clip.tools = tools.clone();
+                clip.cookie_file = state.platform_cookie_path(clip.source.platform);
+            }
+        }
+        JobParams::Composite(composite) => {
+            composite.tools = tools;
+            for clip in &mut composite.clips {
+                clip.cookie_file = state.platform_cookie_path(clip.source.platform);
+            }
+        }
+    }
     let (new_id, is_new) = engine.register(&req)?;
     if is_new {
-        state.store_batch_item_params(new_id.clone(), stored_params.clone());
-        let new_id_bg = new_id.clone();
-        std::thread::spawn(move || {
-            let summary = engine.execute_registered(&new_id_bg, None, |ctx, item| {
-                let params = stored_params.get(&item.index).ok_or_else(|| AppError {
-                    code: ErrorCode::InternalStateError,
-                    retryable: false,
-                    detail_redacted: "missing retry item parameters".into(),
-                })?;
-                run_quick_export(ctx, &cache, params)
-            });
-            if let Some(params) = stored_params.values().next()
-                && let Some(app_state) = app.try_state::<AppState>()
-            {
-                let files = completed_files(&summary, &params.output_dir);
-                app_state.register_job_outputs(new_id_bg, files);
-                app_state.enforce_cache_limits();
-            }
-        });
+        start_export_job(app.clone(), &state, new_id.clone(), params);
     }
     Ok(serde_json::json!({ "job_id": new_id, "parent_job_id": job_id }))
 }
@@ -2047,7 +2245,7 @@ pub async fn diagnostics_export(app: AppHandle, window: WebviewWindow) -> Result
         let Some(picked) = app
             .dialog()
             .file()
-            .add_filter("Diagnostics JSON", &["json"])
+            .add_filter(app.state::<AppState>().texts().file_diagnostics, &["json"])
             .set_file_name("ask2clip-diagnostics.json")
             .blocking_save_file()
         else {
@@ -2079,7 +2277,7 @@ pub async fn cookies_set_file(
         let Some(picked) = app
             .dialog()
             .file()
-            .add_filter("Netscape Cookies", &["txt"])
+            .add_filter(app.state::<AppState>().texts().file_cookies, &["txt"])
             .blocking_pick_file()
         else {
             return Ok(None);
@@ -2295,12 +2493,14 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Syn
         app_open_link,
         window_open_workbench,
         window_hide_quick,
+        window_open_quick,
         window_report_painted,
         onboarding_complete,
         detect_source_url,
         codec_probe_report,
         probe_source,
         fetch_storyboard,
+        lookup_picture,
         prepare_preview,
         quick_draft_save,
         quick_draft_get,
@@ -2360,8 +2560,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retry_is_limited_to_the_jobs_of_the_window() {
+        assert!(check_retry_window("quick", JobKind::QuickExport).is_ok());
+        for kind in [JobKind::BoardIndividual, JobKind::BoardComposite] {
+            assert!(check_retry_window("workbench", kind).is_ok());
+            assert_eq!(
+                check_retry_window("quick", kind).unwrap_err().code,
+                ErrorCode::WindowNotAllowed
+            );
+        }
+        assert_eq!(
+            check_retry_window("workbench", JobKind::QuickExport)
+                .unwrap_err()
+                .code,
+            ErrorCode::WindowNotAllowed
+        );
+    }
+
+    #[test]
     fn window_guards_enforce_exact_scope_for_all_commands() {
-        assert_eq!(COMMAND_SCOPES.len(), 62);
+        assert_eq!(COMMAND_SCOPES.len(), 64);
         for &(name, scope) in COMMAND_SCOPES {
             let quick = check_window_allowed("quick", scope);
             let workbench = check_window_allowed("workbench", scope);

@@ -11,10 +11,13 @@ import {
   findActiveCueIndex,
   findHeatmapPeaks,
   formatCitation,
+  formatQuote,
+  hasReachedStop,
   isTargetInPreviewWindow,
   L_PREVIEW_WINDOW_MS,
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
+  MESSAGES,
   MIN_CLIP_MS,
   matchQuickExportPreset,
   nextHeatmapPeak,
@@ -28,7 +31,9 @@ import {
   resolveShortcut,
   sanitizeInlineText,
   savesAsMkv,
+  selectionPlaySpan,
   snapRangeToCues,
+  snapRangeToSilences,
   spansToRange,
   splitHighlightSegments,
   stepPlaybackRate,
@@ -576,15 +581,49 @@ describe('transcript sync, snap, handle nudging, storyboards, and composite pres
     const frame = buildFixedFrame('4:5', 1080);
     expect(frame).toEqual({ kind: 'fixed', aspect: '4:5', width: 1080, height: 1350 });
     expect(
-      describeCompositeOutput({
-        frame,
-        fps: { kind: 'fixed', num: 30000, den: 1001 },
-        fit: 'blur_pad',
-        video_codec: 'h264',
-        audio_codec: 'aac',
-        container: 'mp4',
-      }),
-    ).toBe('1080×1350 (4:5) · 29.97fps · blur_pad');
+      describeCompositeOutput(
+        {
+          frame,
+          fps: { kind: 'fixed', num: 30000, den: 1001 },
+          fit: 'blur_pad',
+          video_codec: 'h264',
+          audio_codec: 'aac',
+          container: 'mp4',
+        },
+        MESSAGES.en,
+      ),
+    ).toBe('1080×1350 (4:5) · 29.97fps · Blur pad');
+  });
+
+  test.each(Object.keys(MESSAGES))('writes the output summary in %s', (locale) => {
+    const t = MESSAGES[locale];
+    const fits = {
+      blur_pad: t.fitBlurPad,
+      letterbox: t.fitLetterbox,
+      crop_center: t.fitCropCenter,
+    };
+    for (const [fit, fitText] of Object.entries(fits)) {
+      const line = describeCompositeOutput(
+        {
+          frame: { kind: 'match_first_clip', short_edge: 1080 },
+          fps: { kind: 'match_first_clip' },
+          fit,
+          video_codec: 'h264',
+          audio_codec: 'aac',
+          container: 'mp4',
+        },
+        t,
+        720,
+      );
+      expect(line).toBe(
+        `${t.fpsMatchFirst} (1080p, ${t.outputSourceEdge} 720p) · ${t.frameRateLabel}: ${t.aspectMatchShort} · ${fitText}`,
+      );
+      expect(line).not.toMatch(/match_first|blur_pad|crop_center/);
+      if (locale !== 'en') {
+        // Only the units stay.
+        expect(line.replace(/\d+(p|fps)/g, '')).not.toMatch(/[A-Za-z]/);
+      }
+    }
   });
 });
 
@@ -654,5 +693,200 @@ describe('crop', () => {
       width: 900,
       height: 900,
     });
+  });
+});
+
+describe('snapping to pauses', () => {
+  const silences = [
+    { start_ms: 1000, end_ms: 2000 },
+    { start_ms: 5000, end_ms: 6000 },
+    { start_ms: 9000, end_ms: 9100 },
+  ];
+  const all = { start_ms: 0, end_ms: 20_000 };
+  const snap = (inMs, outMs, coverage = all, spans = silences) =>
+    snapRangeToSilences(spans, inMs, outMs, 20_000, coverage);
+
+  test('starts just before speech and ends just after it', () => {
+    expect(snap(2300, 4600)).toEqual({ inMs: 1920, outMs: 5080 });
+  });
+
+  test('never passes the middle of a short pause', () => {
+    expect(snap(9300, 12_000)).toEqual({ inMs: 9050, outMs: 12_000 });
+    expect(snap(7000, 8800)).toEqual({ inMs: 5920, outMs: 9050 });
+  });
+
+  test('prefers the pause that an edge lies in', () => {
+    const spans = [
+      { start_ms: 1000, end_ms: 1400 },
+      { start_ms: 1700, end_ms: 3000 },
+    ];
+    expect(snap(1750, 8000, all, spans)).toEqual({ inMs: 2920, outMs: 8000 });
+  });
+
+  test('keeps an edge without a pause within 1.5 s', () => {
+    expect(snap(3600, 4600)).toEqual({ inMs: 3600, outMs: 5080 });
+    expect(snap(12_000, 15_000)).toBeNull();
+  });
+
+  test('keeps an edge outside of the analysed part', () => {
+    expect(snap(2300, 4600, { start_ms: 2500, end_ms: 20_000 })).toEqual({
+      inMs: 2300,
+      outMs: 5080,
+    });
+    expect(snap(2300, 4600, { start_ms: 0, end_ms: 4000 })).toEqual({ inMs: 1920, outMs: 4600 });
+  });
+
+  test('ignores the side of a pause that the analysed part cuts off', () => {
+    const cut = [
+      { start_ms: 30_000, end_ms: 31_000 },
+      { start_ms: 39_000, end_ms: 40_000 },
+    ];
+    const part = { start_ms: 30_000, end_ms: 40_000 };
+    expect(snapRangeToSilences(cut, 39_900, 30_100, 60_000, part)).toBeNull();
+  });
+
+  test('gives nothing if the clip would become too short', () => {
+    expect(snap(5000, 6000)).toBeNull();
+    expect(snap(1000, 2000, all, [])).toBeNull();
+  });
+
+  test('stays inside the video', () => {
+    const spans = [{ start_ms: 19_500, end_ms: 20_000 }];
+    expect(snapRangeToSilences(spans, 10_000, 19_900, 19_540, all)?.outMs).toBe(19_540);
+  });
+});
+
+describe('playing the selection', () => {
+  test('plays all of it, or only the last or first 1.5 s', () => {
+    expect(selectionPlaySpan(1000, 9000, null)).toEqual({ fromMs: 1000, toMs: 9000 });
+    expect(selectionPlaySpan(1000, 9000, 'out')).toEqual({ fromMs: 7500, toMs: 9000 });
+    expect(selectionPlaySpan(1000, 9000, 'in')).toEqual({ fromMs: 1000, toMs: 2500 });
+    expect(selectionPlaySpan(1000, 1800, 'out')).toEqual({ fromMs: 1000, toMs: 1800 });
+    expect(selectionPlaySpan(1000, 1800, 'in')).toEqual({ fromMs: 1000, toMs: 1800 });
+    expect(selectionPlaySpan(9000, 1000, null)).toBeNull();
+    expect(selectionPlaySpan(Number.NaN, 1000, null)).toBeNull();
+  });
+
+  test('stops at the end point, not a frame later', () => {
+    expect(hasReachedStop(8900, 9000)).toBe(false);
+    expect(hasReachedStop(8995, 9000)).toBe(true);
+    expect(hasReachedStop(9200, 9000)).toBe(true);
+  });
+
+  test('has keys for playing and snapping', () => {
+    const key = (code, extra = {}, scope = 'quick') =>
+      resolveShortcut(
+        {
+          code,
+          shiftKey: false,
+          ctrlKey: false,
+          metaKey: false,
+          altKey: false,
+          isComposing: false,
+          targetKind: 'none',
+          ...extra,
+        },
+        scope,
+        'windows',
+      );
+    for (const scope of ['quick', 'workbench']) {
+      expect(key('KeyP', {}, scope)).toEqual({ kind: 'play_selection', edgeOnly: false });
+      expect(key('KeyP', { shiftKey: true }, scope)).toEqual({
+        kind: 'play_selection',
+        edgeOnly: true,
+      });
+      expect(key('KeyS', {}, scope)).toEqual({ kind: 'snap_to_pauses' });
+    }
+    expect(key('KeyS', { ctrlKey: true })).toBeNull();
+    expect(key('KeyS', { targetKind: 'text_input' })).toBeNull();
+    expect(key('KeyP', { isComposing: true })).toBeNull();
+  });
+});
+
+describe('formatQuote', () => {
+  const source = {
+    platform: 'youtube',
+    url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    title: 'Talk',
+    channel: 'Chan',
+  };
+  const cite = 'Talk · Chan · https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=1';
+  const quoted = (text) => `“${text}”\n${cite}`;
+  const cue = (start_ms, end_ms, text, words) => ({ start_ms, end_ms, text, words });
+  const word = (start_ms, end_ms, text) => ({ start_ms, end_ms, text });
+
+  test('takes the words that are inside the range by more than half', () => {
+    const cues = [
+      cue(0, 3000, 'one two three', [
+        word(500, 1500, 'one'),
+        word(1500, 2000, ' two'),
+        word(2000, 3000, ' three'),
+      ]),
+      cue(3000, 4000, 'four', [word(3000, 4000, 'four')]),
+    ];
+    expect(formatQuote(source, cues, 1000, 3600)).toBe(quoted('two three four'));
+    expect(formatQuote(source, cues, 1000, 3500)).toBe(quoted('two three'));
+  });
+
+  test('takes cues without words that overlap by more than half of the cue or the range', () => {
+    const cues = [
+      cue(0, 1500, 'before'),
+      cue(1500, 2500, 'first\nline\u202e'),
+      cue(2500, 3500, 'second'),
+      cue(3500, 9000, 'after'),
+    ];
+    expect(formatQuote(source, cues, 1000, 3200)).toBe(quoted('first line second'));
+    expect(formatQuote(source, [cue(0, 10_000, 'long line')], 1000, 2000)).toBe(
+      quoted('long line'),
+    );
+  });
+
+  test('joins Korean with spaces and Japanese without', () => {
+    const range = [1000, 3000];
+    expect(
+      formatQuote(source, [cue(1000, 2000, '안녕하세요'), cue(2000, 3000, '여러분')], ...range),
+    ).toBe(quoted('안녕하세요 여러분'));
+    expect(
+      formatQuote(
+        source,
+        [cue(1000, 2000, 'こんにちは、'), cue(2000, 3000, '皆さん\nです')],
+        ...range,
+      ),
+    ).toBe(quoted('こんにちは、皆さんです'));
+  });
+
+  test('is null without a range or without words in it', () => {
+    const cues = [cue(5000, 6000, 'later')];
+    expect(formatQuote(source, cues, null, null)).toBeNull();
+    expect(formatQuote(source, cues, 1000, 1000)).toBeNull();
+    expect(formatQuote(source, cues, 1000, 2000)).toBeNull();
+    expect(formatQuote(source, [], 1000, 2000)).toBeNull();
+    expect(formatQuote({ ...source, platform: 'threads' }, cues, 5000, 6000)).toBeNull();
+  });
+
+  test('cuts long quotes at a word', () => {
+    const text = 'word '.repeat(2000);
+    const result = formatQuote(source, [cue(1000, 2000, text)], 1000, 2000);
+    const quote = result.slice(1, result.indexOf('”'));
+    expect(quote.length).toBeLessThanOrEqual(5000);
+    expect(quote.endsWith('word…')).toBe(true);
+    const japanese = formatQuote(source, [cue(1000, 2000, 'あ'.repeat(6000))], 1000, 2000);
+    const kept = japanese.slice(1, japanese.indexOf('\u201d'));
+    expect(kept.length).toBeLessThanOrEqual(5000);
+    expect(kept.length).toBeGreaterThan(4990);
+    expect(kept.endsWith('\u2026')).toBe(true);
+  });
+});
+
+describe('playing the board', () => {
+  test('Shift+Space plays or stops the board in the workbench only', () => {
+    const key = { ...baseKey, code: 'Space', shiftKey: true, keyCode: 32 };
+    for (const os of ['windows', 'macos']) {
+      expect(resolveShortcut(key, 'workbench', os)).toEqual({ kind: 'play_board' });
+      expect(resolveShortcut(key, 'quick', os)).toBeNull();
+      expect(resolveShortcut({ ...key, targetKind: 'text_input' }, 'workbench', os)).toBeNull();
+      expect(resolveShortcut({ ...key, targetKind: 'interactive' }, 'workbench', os)).toBeNull();
+      expect(resolveShortcut({ ...key, isComposing: true }, 'workbench', os)).toBeNull();
+    }
   });
 });

@@ -77,6 +77,10 @@ pub fn position_quick_near_cursor(app: &AppHandle) {
     let Ok(cursor) = app.cursor_position() else {
         return;
     };
+    // A minimized window has no size of its own to place.
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
     let Ok(popup_size) = window.outer_size() else {
         return;
     };

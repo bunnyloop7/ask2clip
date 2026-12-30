@@ -60,8 +60,13 @@ impl FrameRate {
 
     /// Frames in a clip of this length, rounded half up, at least one.
     pub fn frames(self, length_ms: u64) -> u64 {
-        let second = 1000 * u128::from(self.den);
-        let doubled = 2 * u128::from(length_ms) * u128::from(self.num);
+        self.frames_us(length_ms.saturating_mul(1000))
+    }
+
+    /// [`Self::frames`] for a length in microseconds.
+    pub fn frames_us(self, length_us: u64) -> u64 {
+        let second = 1_000_000 * u128::from(self.den);
+        let doubled = 2 * u128::from(length_us) * u128::from(self.num);
         saturate((doubled + second) / (2 * second)).max(1)
     }
 
@@ -77,6 +82,52 @@ impl FrameRate {
 
 fn saturate(value: u128) -> u64 {
     u64::try_from(value).unwrap_or(u64::MAX)
+}
+
+/// How fast the saved file plays, in percent of the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Speed(u32);
+
+impl Speed {
+    pub const NORMAL: Self = Self(100);
+
+    /// `None` for a speed that is not offered. FFmpeg changes the tempo of sound only from half to
+    /// twice the speed in one step.
+    pub fn new(pct: u32) -> Option<Self> {
+        [50, 75, 100, 125, 150, 200]
+            .contains(&pct)
+            .then_some(Self(pct))
+    }
+
+    pub fn pct(self) -> u32 {
+        self.0
+    }
+
+    /// The speed as a factor, such as `0.75` or `2`.
+    pub fn factor(self) -> f64 {
+        f64::from(self.0) / 100.0
+    }
+
+    /// How long `length` of the source lasts in the saved file, rounded half up.
+    pub fn output_length(self, length: u64) -> u64 {
+        let pct = u128::from(self.0);
+        saturate((u128::from(length) * 200 + pct) / (2 * pct))
+    }
+}
+
+/// A change of speed. The picture gets the constant frame rate of the source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retime {
+    pub speed: Speed,
+    pub rate: FrameRate,
+}
+
+impl Retime {
+    /// `None` at normal speed. An unknown rate becomes 30 frames per second.
+    pub fn new(speed: Speed, (num, den): (u32, u32)) -> Option<Self> {
+        let rate = FrameRate::nearest(num, den).unwrap_or(FrameRate::of(30, 1));
+        (speed != Speed::NORMAL).then_some(Self { speed, rate })
+    }
 }
 
 /// The length of one tick of a stream in seconds, as a fraction.
@@ -121,6 +172,36 @@ pub struct HeldFrame {
     pub skip_us: u64,
     /// The output gets a constant frame rate.
     pub rate: FrameRate,
+}
+
+/// The frame that a player shows at some time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShownFrame {
+    pub time_us: i64,
+    pub end_us: i64,
+}
+
+/// The last frame that is not later than `at_ms`, the first one if there is none. The order of
+/// `frames` does not matter.
+pub fn frame_on_screen(frames: &[SourceFrame], base: TimeBase, at_ms: u64) -> Option<ShownFrame> {
+    if base.den == 0 {
+        return None;
+    }
+    // Compared in ticks, because rounded times would move a frame across `at_ms`.
+    let is_reached = |frame: &&SourceFrame| {
+        i128::from(frame.pts) * i128::from(base.num) * 1000
+            <= i128::from(at_ms) * i128::from(base.den)
+    };
+    let frame = frames
+        .iter()
+        .filter(is_reached)
+        .max_by_key(|frame| frame.pts)
+        .or_else(|| frames.iter().min_by_key(|frame| frame.pts))?;
+    let micros = |ticks| i64::try_from(base.micros(ticks)).ok();
+    Some(ShownFrame {
+        time_us: micros(frame.pts)?,
+        end_us: micros(frame.pts.saturating_add(frame.duration))?,
+    })
 }
 
 /// Picks the frames from `in_ms` up to but not including `out_ms`. The order of `frames` does not
@@ -204,6 +285,27 @@ mod tests {
         assert!(FrameRate::new(25, 1).is_some());
         assert_eq!(FrameRate::new(2997, 100), None);
         assert_eq!(FrameRate::new(0, 0), None);
+    }
+
+    #[test]
+    fn a_speed_scales_the_length() {
+        for pct in [0, 25, 99, 101, 250, u32::MAX] {
+            assert_eq!(Speed::new(pct), None, "{pct}");
+        }
+        let speed = |pct| Speed::new(pct).unwrap();
+        assert_eq!(speed(100), Speed::NORMAL);
+        assert_eq!(speed(200).output_length(5000), 2500);
+        assert_eq!(speed(50).output_length(5000), 10_000);
+        assert_eq!(speed(150).output_length(1000), 667);
+        assert_eq!(speed(75).output_length(1), 1);
+        assert_eq!(Speed::NORMAL.output_length(u64::MAX), u64::MAX);
+        assert_eq!(speed(75).factor().to_string(), "0.75");
+        assert_eq!(speed(200).factor().to_string(), "2");
+
+        let rate = |average| Retime::new(speed(200), average).map(|r| (r.rate.num, r.rate.den));
+        assert_eq!(rate((60_000, 1001)), Some((60_000, 1001)));
+        assert_eq!(rate((0, 0)), Some((30, 1)));
+        assert_eq!(Retime::new(Speed::NORMAL, (30, 1)), None);
     }
 
     /// 30 frames per second in ticks of 1/15360 s, from 0 to 2 seconds.

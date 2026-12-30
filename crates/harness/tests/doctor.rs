@@ -517,6 +517,8 @@ fn fingerprint_cache_reuses_and_invalidates_when_binary_changes() {
     .unwrap();
     let cache_text = fs::read_to_string(paths.tools_file()).unwrap();
     let mut cache_json: serde_json::Value = serde_json::from_str(&cache_text).unwrap();
+    // What a changed binary looks like: the quick comparison fails and the full hash differs.
+    cache_json["tools"]["deno"]["sample_sha256"] = serde_json::Value::String("0".repeat(64));
     cache_json["tools"]["deno"]["sha256"] = serde_json::Value::String("0".repeat(64));
     fs::write(
         paths.tools_file(),

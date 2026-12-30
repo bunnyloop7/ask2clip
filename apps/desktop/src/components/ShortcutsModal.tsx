@@ -72,12 +72,17 @@ export function ShortcutsModal({
     { keys: '← / →', label: t.shortcutSeek },
     { keys: ', / .', label: t.shortcutStepFrame },
     { keys: 'Shift+, / .', label: t.shortcutSpeed },
+    { keys: 'N / Shift+N', label: t.shortcutSentence },
     { keys: 'L', label: t.abLoop },
+    { keys: 'P', label: t.playSelectionBtn },
+    { keys: 'Shift+P', label: t.shortcutPlayEdge },
+    ...(scope === 'workbench' ? [{ keys: 'Shift+Space', label: t.playBoardBtn }] : []),
   ];
 
   const trimRows: ShortcutRow[] = [
     { keys: 'I / O', label: `${t.markInBtn} / ${t.markOutBtn}` },
     { keys: '[ / ]', label: t.shortcutNudge },
+    { keys: 'S', label: t.snapToPausesBtn },
   ];
 
   const actionRows: ShortcutRow[] =
@@ -87,6 +92,8 @@ export function ShortcutsModal({
           { keys: 'C', label: t.shortcutToggleCut },
           { keys: `${mod}+Enter`, label: t.shortcutExportNow },
           { keys: 'W', label: t.sendToWorkbench },
+          { keys: 'F', label: t.savePicture },
+          { keys: `${mod}+V`, label: t.shortcutPasteRanges },
           { keys: 'Esc', label: t.close },
         ]
       : [
@@ -95,6 +102,15 @@ export function ShortcutsModal({
           { keys: os === 'macos' ? '⌘+Shift+Z' : 'Ctrl+Y', label: t.boardRedo },
           { keys: `${alt}+↑ / ↓`, label: t.shortcutMoveClip },
           { keys: 'Delete', label: t.removeClip },
+          { keys: '↑ / ↓', label: t.shortcutSelectClip },
+          { keys: 'Home / End', label: t.shortcutSelectEnds },
+          { keys: 'Shift+↑ / ↓', label: t.shortcutExtendSelection },
+          { keys: `${mod}+Click`, label: t.shortcutToggleClip },
+          { keys: 'Shift+Click', label: t.shortcutSelectRange },
+          { keys: `${mod}+A`, label: t.shortcutSelectAll },
+          { keys: 'Esc', label: t.shortcutCollapseSelection },
+          { keys: 'Delete / ↑ ↓', label: t.shortcutBoardPlaying },
+          { keys: `${mod}+V`, label: t.shortcutPasteRanges },
         ];
 
   const groups: Array<{ title: string; rows: ShortcutRow[] }> = [

@@ -14,6 +14,8 @@ import type {
   TargetSize,
 } from './generated/contracts';
 import { outputSize } from './geometry';
+import type { MessageCatalog } from './i18n';
+import { parseTime } from './time';
 
 export const MIN_CLIP_MS = 500;
 export const MAX_BOARD_CLIP_MS = 30 * 60 * 1000;
@@ -122,8 +124,9 @@ export function isCanonicalSourceUrl(platform: Platform, url: string): boolean {
   }
 }
 
-export function formatCitation(
-  source: Pick<SourceInfo, 'platform' | 'url' | 'title' | 'channel'>,
+/** The address of the source, at `atMs` where the platform takes a time. */
+export function sourceLink(
+  source: Pick<SourceInfo, 'platform' | 'url'>,
   atMs?: number | null,
 ): string | null {
   if (!isCanonicalSourceUrl(source.platform, source.url)) return null;
@@ -137,6 +140,15 @@ export function formatCitation(
   ) {
     link = `${source.url}&t=${Math.floor(atMs / 1000)}`;
   }
+  return link;
+}
+
+export function formatCitation(
+  source: Pick<SourceInfo, 'platform' | 'url' | 'title' | 'channel'>,
+  atMs?: number | null,
+): string | null {
+  const link = sourceLink(source, atMs);
+  if (link === null) return null;
   const parts = [
     sanitizeInlineText(source.title),
     source.channel ? sanitizeInlineText(source.channel) : '',
@@ -146,6 +158,65 @@ export function formatCitation(
 }
 
 export type TimeSpan = Pick<Cue, 'start_ms' | 'end_ms'>;
+
+const MAX_QUOTE_CHARS = 5_000;
+/** Scripts that are written without spaces between words. Korean is not one of them. */
+const UNSPACED_END = /[\p{sc=Han}\p{sc=Hira}\p{sc=Kana}\u3000-\u303f\u30fc\uff00-\uff65]$/u;
+const UNSPACED_START = /^[\p{sc=Han}\p{sc=Hira}\p{sc=Kana}\u3000-\u303f\u30fc\uff00-\uff65]/u;
+
+export function isUnspacedScript(char: string): boolean {
+  return UNSPACED_START.test(char);
+}
+
+export function joinLines(lines: readonly string[]): string {
+  let text = '';
+  for (const line of lines.map((part) => part.trim()).filter(Boolean)) {
+    const glued = text === '' || (UNSPACED_END.test(text) && UNSPACED_START.test(line));
+    text += glued ? line : ` ${line}`;
+  }
+  return text;
+}
+
+function truncateAtWord(text: string): string {
+  if (text.length <= MAX_QUOTE_CHARS) return text;
+  let kept = '';
+  for (const { segment } of new Intl.Segmenter(undefined, { granularity: 'word' }).segment(text)) {
+    if (kept.length + segment.length >= MAX_QUOTE_CHARS) break;
+    kept += segment;
+  }
+  // A single word can be longer than all of the limit.
+  return `${kept.trimEnd() || text.slice(0, MAX_QUOTE_CHARS - 1)}\u2026`;
+}
+
+function overlapMs(span: TimeSpan, inMs: number, outMs: number): number {
+  return Math.max(0, Math.min(span.end_ms, outMs) - Math.max(span.start_ms, inMs));
+}
+
+function cueTextInRange(cue: Cue, inMs: number, outMs: number): string {
+  if (cue.words) {
+    return cue.words
+      .filter((word) => overlapMs(word, inMs, outMs) * 2 > word.end_ms - word.start_ms)
+      .map((word) => word.text)
+      .join('');
+  }
+  const shared = overlapMs(cue, inMs, outMs) * 2;
+  return shared > cue.end_ms - cue.start_ms || shared > outMs - inMs ? cue.text : '';
+}
+
+/** What is said in the range, followed by its source. `null` if there is nothing to quote. */
+export function formatQuote(
+  source: Pick<SourceInfo, 'platform' | 'url' | 'title' | 'channel'>,
+  cues: readonly Cue[],
+  inMs: number | null | undefined,
+  outMs: number | null | undefined,
+): string | null {
+  if (inMs == null || outMs == null || !(outMs > inMs)) return null;
+  const lines = cues.flatMap((cue) => cueTextInRange(cue, inMs, outMs).split(/[\r\n]+/));
+  const text = sanitizeInlineText(joinLines(lines));
+  const citation = formatCitation(source, inMs);
+  if (!text || !citation) return null;
+  return `\u201c${truncateAtWord(text)}\u201d\n${citation}`;
+}
 
 export function clampClipRange(
   rawInMs: number,
@@ -388,6 +459,111 @@ export function snapRangeToCues(
   return clampClipRange(snappedIn, snappedOut, durationMs, maxClipMs);
 }
 
+const PAUSE_PADDING_MS = 80;
+const PAUSE_REACH_MS = 1_500;
+
+/** The pause that `edgeMs` lies in wins over a nearer one. */
+function pauseBoundary(
+  silences: readonly TimeSpan[],
+  edgeMs: number,
+  boundary: (span: TimeSpan) => number | null,
+): number | null {
+  let best: number | null = null;
+  for (const span of silences) {
+    const at = boundary(span);
+    if (at === null || Math.abs(at - edgeMs) > PAUSE_REACH_MS) continue;
+    if (edgeMs >= span.start_ms && edgeMs <= span.end_ms) return at;
+    if (best === null || Math.abs(at - edgeMs) < Math.abs(best - edgeMs)) best = at;
+  }
+  return best;
+}
+
+/** Just before speech begins again. Where the analysed part cuts a pause off, it does not. */
+function speechStartAfter(span: TimeSpan, coverage: TimeSpan): number | null {
+  if (span.end_ms >= coverage.end_ms) return null;
+  const middle = Math.round((span.start_ms + span.end_ms) / 2);
+  return Math.max(middle, span.end_ms - PAUSE_PADDING_MS);
+}
+
+/** The points after the pauses where snapping would put the start of a range. */
+export function pauseSpeechStarts(silences: readonly TimeSpan[], coverage: TimeSpan): number[] {
+  return silences.flatMap((span) => speechStartAfter(span, coverage) ?? []);
+}
+
+const SAME_START_MS = 50;
+const RESTART_MS = 1_500;
+
+/**
+ * The next sentence start, or going back: the start of the current sentence, and within its first
+ * 1.5 s the one before. `null` if there is none.
+ */
+export function sentenceStartFrom(
+  starts: readonly number[],
+  positionMs: number,
+  direction: -1 | 1,
+): number | null {
+  const sorted = [...starts].sort((a, b) => a - b);
+  // A player does not land exactly on the time it was sent to.
+  const reached = positionMs + SAME_START_MS;
+  if (direction === 1) return sorted.find((start) => start > reached) ?? null;
+  const current = sorted.findLast((start) => start <= reached);
+  if (current === undefined) return null;
+  if (positionMs - current > RESTART_MS) return current;
+  return sorted.findLast((start) => start < current - SAME_START_MS) ?? null;
+}
+
+/**
+ * Moves the start to just before speech begins and the end to just after it stops. `coverage` is
+ * the analysed part. `null` if no edge has a pause nearby, or the clip would become too short.
+ */
+export function snapRangeToSilences(
+  silences: readonly TimeSpan[],
+  inMs: number,
+  outMs: number,
+  durationMs: number,
+  coverage: TimeSpan,
+): { inMs: number; outMs: number } | null {
+  const isCovered = (ms: number) => ms >= coverage.start_ms && ms <= coverage.end_ms;
+  const middle = (span: TimeSpan) => Math.round((span.start_ms + span.end_ms) / 2);
+  // Where the analysed part cuts a pause off, speech does not begin or end.
+  const start = isCovered(inMs)
+    ? pauseBoundary(silences, inMs, (span) => speechStartAfter(span, coverage))
+    : null;
+  const end = isCovered(outMs)
+    ? pauseBoundary(silences, outMs, (span) =>
+        span.start_ms <= coverage.start_ms
+          ? null
+          : Math.min(middle(span), span.start_ms + PAUSE_PADDING_MS),
+      )
+    : null;
+  if (start === null && end === null) return null;
+  const total = Math.floor(durationMs);
+  const nextIn = Math.max(0, Math.min(total, start ?? inMs));
+  const nextOut = Math.max(0, Math.min(total, end ?? outMs));
+  return nextOut - nextIn >= MIN_CLIP_MS ? { inMs: nextIn, outMs: nextOut } : null;
+}
+
+const EDGE_PLAY_MS = 1_500;
+/** Less than a frame. */
+const STOP_TOLERANCE_MS = 8;
+
+/** What "play selection" plays: all of it, or only what leads up to the end or follows the start. */
+export function selectionPlaySpan(
+  inMs: number,
+  outMs: number,
+  edge: 'in' | 'out' | null,
+): { fromMs: number; toMs: number } | null {
+  if (!Number.isFinite(inMs) || !Number.isFinite(outMs) || inMs < 0 || outMs <= inMs) return null;
+  return {
+    fromMs: edge === 'out' ? Math.max(inMs, outMs - EDGE_PLAY_MS) : inMs,
+    toMs: edge === 'in' ? Math.min(outMs, inMs + EDGE_PLAY_MS) : outMs,
+  };
+}
+
+export function hasReachedStop(currentMs: number, stopMs: number): boolean {
+  return currentMs >= stopMs - STOP_TOLERANCE_MS;
+}
+
 export function nudgeRangeEdge(
   inMs: number,
   outMs: number,
@@ -411,6 +587,63 @@ export function nudgeRangeEdge(
   const maxOut = Math.min(total, inMs + maxLen);
   const nextOut = Math.max(minOut, Math.min(maxOut, Math.round(outMs + deltaMs)));
   return { inMs, outMs: nextOut };
+}
+
+function plainTimeText(text: string): string {
+  return text
+    .replace(/[\uff01-\uff5e]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
+    .replace(/\u2212/g, '-')
+    .trim();
+}
+
+/** `+`, `-` and `=` change the time that was there instead of naming a new one. */
+export function isTimeEdit(text: string): boolean {
+  return /^[+=-]/.test(plainTimeText(text));
+}
+
+/** `5`, `1:00`, `0.5s` or `500ms`. */
+function timeAmountMs(amount: string): number | null {
+  const millis = /^(\d+)\s*ms$/i.exec(amount)?.[1];
+  const seconds = /^(\d+(?:\.\d{1,3})?)\s*s$/i.exec(amount)?.[1];
+  const ms = millis ? Number(millis) : parseTime(seconds ?? amount);
+  return ms !== null && Number.isSafeInteger(ms) ? ms : null;
+}
+
+/** `-0.5`, `+1` or `500ms` as a change of a time. Without a sign it is added. */
+export function parseTimeShift(text: string): number | null {
+  const [, sign, amount = ''] = /^([+-])?\s*(.+)$/.exec(plainTimeText(text)) ?? [];
+  const ms = timeAmountMs(amount);
+  return ms === null ? null : sign === '-' && ms > 0 ? -ms : ms;
+}
+
+/**
+ * The range after `+5`, `-0.5` or `=30` (the length) typed into the field of `edge`, within the
+ * limits of the handles. `null` for any other text.
+ */
+export function resolveTimeInput(
+  text: string,
+  {
+    edge,
+    inMs,
+    outMs,
+    durationMs,
+    maxClipMs,
+  }: {
+    edge: 'in' | 'out';
+    inMs: number | null;
+    outMs: number | null;
+    durationMs: number;
+    maxClipMs?: number | null;
+  },
+): { inMs: number; outMs: number } | null {
+  const [, sign, amount] = /^([+=-])\s*(.+)$/.exec(plainTimeText(text)) ?? [];
+  if (!sign || !amount || inMs === null || outMs === null) return null;
+  const ms = timeAmountMs(amount);
+  if (ms === null) return null;
+  const current = edge === 'in' ? inMs : outMs;
+  const length = edge === 'in' ? outMs - ms : inMs + ms;
+  const target = sign === '=' ? length : current + (sign === '+' ? ms : -ms);
+  return nudgeRangeEdge(inMs, outMs, edge, target - current, durationMs, maxClipMs);
 }
 
 export interface StoryboardTileMatch {
@@ -465,15 +698,24 @@ export function formatFpsLabel(fps: Fps): string {
 
 export function describeCompositeOutput(
   composite: Composite,
+  t: MessageCatalog,
   firstSourceShortEdge?: number | null,
 ): string {
+  const source = firstSourceShortEdge ? `, ${t.outputSourceEdge} ${firstSourceShortEdge}p` : '';
   const frameText =
     composite.frame.kind === 'fixed'
       ? `${composite.frame.width}×${composite.frame.height} (${composite.frame.aspect})`
-      : firstSourceShortEdge
-        ? `Match first (${composite.frame.short_edge}p, src ${firstSourceShortEdge}p)`
-        : `Match first (${composite.frame.short_edge}p)`;
-  return `${frameText} · ${formatFpsLabel(composite.fps)} · ${composite.fit}`;
+      : `${t.fpsMatchFirst} (${composite.frame.short_edge}p${source})`;
+  const fpsText =
+    composite.fps.kind === 'match_first_clip'
+      ? `${t.frameRateLabel}: ${t.aspectMatchShort}`
+      : formatFpsLabel(composite.fps);
+  const fitText = {
+    blur_pad: t.fitBlurPad,
+    letterbox: t.fitLetterbox,
+    crop_center: t.fitCropCenter,
+  }[composite.fit];
+  return `${frameText} · ${fpsText} · ${fitText}`;
 }
 
 export type QuickExportPresetId = 'fast_original' | 'precise_1080' | 'share_10mb' | 'share_25mb';

@@ -8,7 +8,7 @@ use crate::edl::Fit;
 use crate::geometry::{
     CropArea, Ratio, blur_radius, contain, cover, crop_area, display_ratio, output_size,
 };
-use crate::time::{FrameRate, HeldFrame, PreciseCut};
+use crate::time::{FrameRate, HeldFrame, PreciseCut, Retime, Speed};
 
 /// A tick that fits all allowed frame rates.
 const TIME_BASE: &str = "1:120000";
@@ -77,8 +77,22 @@ pub struct Source<'a> {
     pub short_edge: u32,
     pub color: Color,
     pub has_audio: bool,
+    pub is_mono: bool,
     /// Only for precise cuts. `shape` and `short_edge` are those of this part.
     pub crop: Option<CropArea>,
+    /// Only for precise cuts and GIFs.
+    pub retime: Option<Retime>,
+}
+
+/// Whether the sound that a cut takes has a single channel.
+fn is_mono(info: &MediaInfo) -> bool {
+    info.audio.first().and_then(|audio| audio.channels) == Some(1)
+}
+
+/// For cuts without a size limit. The AAC encoder of FFmpeg 9.1 never ends if it has to give a
+/// single channel 192k and the sound sets in after silence.
+fn audio_rate(is_mono: bool) -> &'static str {
+    if is_mono { "128k" } else { "192k" }
 }
 
 impl<'a> Source<'a> {
@@ -92,7 +106,35 @@ impl<'a> Source<'a> {
             short_edge,
             color: Color::of(&video.colors, short_edge)?,
             has_audio: !info.audio.is_empty(),
+            is_mono: is_mono(info),
             crop: None,
+            retime: None,
+        })
+    }
+
+    /// The same, saved at `speed`.
+    pub fn at_speed(self, info: &MediaInfo, speed: Speed) -> Self {
+        let average = info.video.first().map_or((0, 0), |v| v.average_rate);
+        Self {
+            retime: Retime::new(speed, average),
+            ..self
+        }
+    }
+
+    /// The frames and microseconds of the file that a precise cut writes.
+    pub fn output_length(&self, cut: &PreciseCut) -> (u64, u64) {
+        self.retimed(cut)
+            .map_or((cut.frames, cut.length_us), |Retime { speed, rate }| {
+                let length_us = speed.output_length(cut.length_us);
+                (rate.frames_us(length_us), length_us)
+            })
+    }
+
+    /// `retime` for this cut. A held frame has its own rate, which is kept.
+    fn retimed(&self, cut: &PreciseCut) -> Option<Retime> {
+        self.retime.map(|retime| Retime {
+            rate: cut.held.map_or(retime.rate, |held| held.rate),
+            ..retime
         })
     }
 
@@ -235,7 +277,7 @@ pub fn precise_cut_with_audio(
     let mut args = precise_cut_filters(source, cut, None, audio_norm_filter, source.has_audio)
         .encoder(encoder, Purpose::Export);
     if source.has_audio {
-        args = args.with(["-c:a", "aac", "-b:a", "192k"]);
+        args = args.with(["-c:a", "aac", "-b:a", audio_rate(source.is_mono)]);
     }
     args.output(output)
 }
@@ -302,7 +344,18 @@ fn precise_cut_filters(
     audio_norm_filter: Option<&str>,
     has_audio: bool,
 ) -> Args {
-    let mut audio = exact_audio(cut.length_us, audio_norm_filter);
+    let speed = source.retime.map_or(Speed::NORMAL, |retime| retime.speed);
+    let mut audio = exact_audio(cut.length_us, speed, audio_norm_filter);
+    let retime = source
+        .retimed(cut)
+        .map_or(String::new(), |Retime { speed, rate }| {
+            let (frames, _) = source.output_length(cut);
+            format!(
+                "{},{},{HOLD_END},trim=end_frame={frames},",
+                stretch(speed),
+                fps(rate)
+            )
+        });
     let fitted = match size {
         None => format!(
             "scale={},pad=ceil(iw/2)*2:ceil(ih/2)*2",
@@ -328,13 +381,13 @@ fn precise_cut_filters(
     let mut args = first_streams(seek(source.file, cut));
     match cut.held {
         None => {
-            video = format!("trim=end_frame={},{video}", cut.frames);
+            video = format!("trim=end_frame={},{retime}{video}", cut.frames);
             args = args.with(["-fps_mode", "passthrough"]);
         }
         Some(HeldFrame { skip_us, rate }) => {
             let (skip, frames) = (seconds(skip_us), cut.frames);
             video = format!(
-                "{RESTART},{},trim=start={skip},{RESTART},{HOLD_END},trim=end_frame={frames},{video}",
+                "{RESTART},{},trim=start={skip},{RESTART},{HOLD_END},trim=end_frame={frames},{retime}{video}",
                 fps(rate)
             );
             audio = format!("atrim=start={skip},{RESTART_AUDIO},{audio}");
@@ -347,13 +400,28 @@ fn precise_cut_filters(
     args
 }
 
-/// Silence fills what is missing at either end.
-fn exact_audio(length_us: u64, norm_filter: Option<&str>) -> String {
-    let length = seconds(length_us);
+/// Silence fills what is missing at either end. `length_us` is that of the source. At another
+/// speed the sound is cut to it first and then played faster or slower at the same pitch.
+fn exact_audio(length_us: u64, speed: Speed, norm_filter: Option<&str>) -> String {
+    let exact = |length_us| {
+        let length = seconds(length_us);
+        format!("apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}")
+    };
+    let tempo = if speed == Speed::NORMAL {
+        String::new()
+    } else {
+        format!("{},atempo={},", exact(length_us), speed.factor())
+    };
     let norm = norm_filter.map_or(String::new(), |norm| format!("{norm},aresample=48000,"));
     format!(
-        "aresample=async=1:first_pts=0,{norm}apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}"
+        "aresample=async=1:first_pts=0,{tempo}{norm}{}",
+        exact(speed.output_length(length_us))
     )
+}
+
+/// Restarts the timestamps and divides them by the speed.
+fn stretch(speed: Speed) -> String {
+    format!("setpts=(PTS-STARTPTS)*100/{}", speed.pct())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,11 +440,14 @@ impl SoundCodec {
     }
 }
 
-/// Only the sound. `from_us` counts from the start of the file.
+/// Only the sound. `from_us` counts from the start of the file, `length_us` is that of the source.
+#[allow(clippy::too_many_arguments)]
 pub fn sound(
     source: &Path,
+    info: &MediaInfo,
     from_us: u64,
     length_us: u64,
+    speed: Speed,
     codec: SoundCodec,
     norm_filter: Option<&str>,
     output: &Path,
@@ -385,14 +456,19 @@ pub fn sound(
         SoundCodec::Aac => "aac",
         SoundCodec::Mp3 => "libmp3lame",
     };
-    common()
+    let mut args = common()
         .option("-ss", seconds(from_us))
         .option("-i", source)
         .with(["-map", "0:a:0"])
         .without_tags()
-        .option("-af", exact_audio(length_us, norm_filter))
-        .with(["-c:a", encoder, "-b:a", "192k"])
-        .output(output)
+        .option("-af", exact_audio(length_us, speed, norm_filter))
+        .with(["-c:a", encoder, "-b:a", audio_rate(is_mono(info))]);
+    let sample_rate = info.audio.first().and_then(|audio| audio.sample_rate);
+    if codec == SoundCodec::Mp3 && sample_rate.is_some_and(|rate| rate < 32_000) {
+        // With these rates FFmpeg 9.1 writes a wrong encoder delay, and the sound is late.
+        args = args.with(["-ar", "48000"]);
+    }
+    args.output(output)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -413,9 +489,14 @@ pub fn gif(source: &Source, from_us: u64, length_us: u64, size: GifSize, output:
         height,
         rate,
     } = size;
-    let frames = (length_us * u64::from(rate) + 500_000) / 1_000_000;
+    let (stretched, output_us) = source.retime.map_or((String::new(), length_us), |retime| {
+        let speed = retime.speed;
+        let stretched = format!("{},", stretch(speed));
+        (stretched, speed.output_length(length_us))
+    });
+    let frames = (output_us * u64::from(rate) + 500_000) / 1_000_000;
     let video = format!(
-        "{}fps={rate}:start_time=0,{HOLD_END},trim=end_frame={frames},\
+        "{}{stretched}fps={rate}:start_time=0,{HOLD_END},trim=end_frame={frames},\
          scale={width}:{height}:{},setsar=1,{BT709_TAGS},format=bgra,split[all][some];\
          [some]fps=3,palettegen[palette];\
          [all][palette]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle",
@@ -429,6 +510,40 @@ pub fn gif(source: &Source, from_us: u64, length_us: u64, size: GifSize, output:
         .with(["-map", "0:v:0"])
         .without_tags()
         .option("-vf", video)
+        .output(output)
+}
+
+/// The one frame at `from_us`, which counts from the start of the file. `size` is that of the
+/// picture with square pixels.
+pub fn still(source: &Source, from_us: u64, size: (u32, u32), output: &Path) -> Args {
+    let (width, height) = size;
+    let crop = source.crop.map_or(String::new(), |area| {
+        let CropArea {
+            width,
+            height,
+            x,
+            y,
+        } = area;
+        format!("crop={width}:{height}:{x}:{y},")
+    });
+    let matrix = match source.color {
+        Color::Tagged => "",
+        Color::AssumeBt601 => ":in_color_matrix=bt601",
+        Color::AssumeBt709 | Color::Hdr => ":in_color_matrix=bt709",
+    };
+    // Without colour tags, viewers show the picture like any other one.
+    let video = format!(
+        "{crop}{}scale={width}:{height}{matrix}:flags=accurate_rnd+full_chroma_int,setsar=1,format=rgb24,\
+         setparams=color_primaries=unknown:color_trc=unknown",
+        source.color.first(),
+    );
+    common()
+        .option("-ss", seconds(from_us))
+        .option("-i", source.file)
+        .with(["-map", "0:v:0"])
+        .without_tags()
+        .option("-vf", video)
+        .with(["-frames:v", "1", "-update", "1"])
         .output(output)
 }
 
@@ -572,13 +687,24 @@ pub fn clip_list(rate: FrameRate, clips: &[u64]) -> String {
     list
 }
 
-/// Stage C: joins the clips of a composite.
-pub fn join_clips(list: &Path, output: &Path) -> Args {
-    common()
+/// Stage C: joins the clips of a composite. `chapters` is an FFmpeg metadata file.
+pub fn join_clips(list: &Path, chapters: Option<&Path>, output: &Path) -> Args {
+    let input = common()
         .with(["-f", "concat", "-safe", "1"])
-        .option("-i", list)
-        .with(["-map", "0:v:0", "-map", "0:a:0"])
-        .without_tags()
+        .option("-i", list);
+    let streams = ["-map", "0:v:0", "-map", "0:a:0"];
+    let mapped = match chapters {
+        None => input.with(streams).without_tags(),
+        // `-map_metadata -1` would drop the titles of the chapters too. Only those of the file
+        // and of its streams are left out.
+        Some(file) => input
+            .with(["-f", "ffmetadata"])
+            .option("-i", file)
+            .with(streams)
+            .with(["-map_metadata:g", "-1", "-map_metadata:s", "-1"])
+            .with(["-map_chapters", "1"]),
+    };
+    mapped
         .with(["-c:v", "copy", "-video_track_timescale", TIME_SCALE])
         .with(["-c:a", "aac", "-b:a", "192k"])
         .output(output)
@@ -600,12 +726,18 @@ pub fn sound_decode_check(file: &Path) -> Args {
         .with(["-map", "0:a:0", "-f", "null", "-"])
 }
 
-/// Extracts low-rate mono 16-bit PCM to stdout for lightweight timeline waveform display.
+/// Mono comes first because filtering at the source rate costs more than decoding. Sampling at
+/// 8 kHz already cuts everything above the voice band.
+const VOICE_BAND: &str = "aformat=channel_layouts=mono,aresample=8000,highpass=f=85";
+
+/// Extracts low-rate mono 16-bit PCM of the voice band to stdout, for the timeline waveform and
+/// the pauses in it.
 pub fn waveform_pcm(source: &Path, sample_rate: u32, max_seconds: u32) -> Args {
     Args::new(["-nostdin", "-hide_banner", "-v", "error"])
         .option("-i", source)
         .option("-t", max_seconds.to_string())
         .with(["-vn", "-sn", "-dn", "-ac", "1"])
+        .with(["-af", VOICE_BAND])
         .option("-ar", sample_rate.to_string())
         .with(["-f", "s16le", "pipe:1"])
 }
@@ -755,7 +887,7 @@ mod tests {
 
     #[test]
     fn waveform_pcm_uses_fixed_argument_array() {
-        let args = waveform_pcm(Path::new("/media/clip & test.mp4"), 1000, 600);
+        let args = waveform_pcm(Path::new("/media/clip & test.mp4"), 8000, 600);
         let list: Vec<String> = args
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
@@ -776,8 +908,10 @@ mod tests {
                 "-dn",
                 "-ac",
                 "1",
+                "-af",
+                "aformat=channel_layouts=mono,aresample=8000,highpass=f=85",
                 "-ar",
-                "1000",
+                "8000",
                 "-f",
                 "s16le",
                 "pipe:1",

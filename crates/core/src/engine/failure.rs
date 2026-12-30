@@ -24,6 +24,8 @@ const YTDLP: &[(ErrorCode, bool, &[&str])] = &[
             "not available from your location",
             "geo restriction",
             "IP address is blocked",
+            "made this video available in your country",
+            "blocked it in your country",
         ],
     ),
     (
@@ -38,6 +40,9 @@ const YTDLP: &[(ErrorCode, bool, &[&str])] = &[
             "do not have permission to view",
             "account is private",
             "Private video",
+            "members-only content",
+            "available to this channel's members",
+            "limits who can view their Posts",
         ],
     ),
     (
@@ -61,12 +66,27 @@ const YTDLP: &[(ErrorCode, bool, &[&str])] = &[
         &["Unsupported URL", "No suitable extractor"],
     ),
     (
+        ErrorCode::SourceLiveUnsupported,
+        false,
+        &["This live event will begin", "Premieres in"],
+    ),
+    (
         ErrorCode::SourceUnavailable,
         false,
         &[
             "no longer available",
             "has been removed",
             "Video unavailable",
+            "This video is unavailable",
+            "isn't available anymore",
+            "live stream recording is not available",
+            "This video does not exist",
+            "Video not available, status code",
+            "Requested tweet is unavailable",
+            "This Post was deleted",
+            "This Post is from an account that no longer exists",
+            "This Post is from a suspended account",
+            "This live event has ended",
         ],
     ),
     (
@@ -91,6 +111,10 @@ const YTDLP: &[(ErrorCode, bool, &[&str])] = &[
             "exited with code 202",
             "exited with code 203",
             "exited with code 195",
+            // A download that lost a piece, after the retries.
+            "not found, unable to continue",
+            "Giving up after 3 fragment retries",
+            "Giving up after 3 retries",
         ],
     ),
     (ErrorCode::DiskSpaceLow, true, &[DISK_FULL]),
@@ -373,6 +397,91 @@ mod tests {
             ),
             ("[youtube] a: Video unavailable", SourceUnavailable, false),
             (
+                "[youtube] a: The uploader has not made this video available in your country",
+                SourceGeoBlocked,
+                false,
+            ),
+            (
+                "[youtube] a: This video contains content from X, who has blocked it in your country",
+                SourceGeoBlocked,
+                false,
+            ),
+            (
+                "[youtube] a: Get access to members-only content",
+                SourceLoginRequired,
+                false,
+            ),
+            (
+                "[youtube] a: This video is available to this channel's members",
+                SourceLoginRequired,
+                false,
+            ),
+            (
+                "[twitter] 1: This account owner limits who can view their Posts",
+                SourceLoginRequired,
+                false,
+            ),
+            (
+                "[youtube] a: This live event will begin in 3 hours",
+                SourceLiveUnsupported,
+                false,
+            ),
+            (
+                "[youtube] a: Premieres in 2 days",
+                SourceLiveUnsupported,
+                false,
+            ),
+            (
+                "[youtube] a: This video is unavailable",
+                SourceUnavailable,
+                false,
+            ),
+            (
+                "[youtube] a: This video isn't available anymore",
+                SourceUnavailable,
+                false,
+            ),
+            (
+                "[youtube] a: This live stream recording is not available.",
+                SourceUnavailable,
+                false,
+            ),
+            (
+                "[youtube] a: This video does not exist",
+                SourceUnavailable,
+                false,
+            ),
+            (
+                "[tiktok] 1: Video not available, status code 10204",
+                SourceUnavailable,
+                false,
+            ),
+            (
+                "[twitter] 1: Requested tweet is unavailable",
+                SourceUnavailable,
+                false,
+            ),
+            (
+                "[twitter] 1: This Post was deleted",
+                SourceUnavailable,
+                false,
+            ),
+            (
+                "[twitter] 1: This Post is from an account that no longer exists",
+                SourceUnavailable,
+                false,
+            ),
+            (
+                "[twitter] 1: This Post is from a suspended account",
+                SourceUnavailable,
+                false,
+            ),
+            (
+                "[youtube] a: This live event has ended",
+                SourceUnavailable,
+                false,
+            ),
+            (
                 "[youtube] a: Unable to download webpage: [Errno 11001] getaddrinfo failed",
                 NetworkUnavailable,
                 true,
@@ -429,6 +538,26 @@ mod tests {
             ("ffmpeg exited with code 203", NetworkUnavailable, true),
             ("ffmpeg exited with code 195", NetworkUnavailable, true),
             (
+                "fragment 12 not found, unable to continue",
+                NetworkUnavailable,
+                true,
+            ),
+            (
+                "[download] Got error: HTTP Error 503. Giving up after 3 fragment retries",
+                NetworkUnavailable,
+                true,
+            ),
+            (
+                "[download] Got error: 5 bytes read, 7 more expected. Giving up after 3 retries",
+                NetworkUnavailable,
+                true,
+            ),
+            (
+                "[download] Got error: HTTP Error 429: Too Many Requests. Giving up after 3 retries",
+                SourceRateLimited,
+                true,
+            ),
+            (
                 "unable to write data: [Errno 28] No space left on device",
                 DiskSpaceLow,
                 true,
@@ -459,6 +588,63 @@ mod tests {
             unused.retain(|text| !message.contains(**text));
         }
         assert_eq!(unused, [&""; 0]);
+    }
+
+    #[test]
+    fn what_platforms_say_about_a_video_they_do_not_hand_out() {
+        use ErrorCode::*;
+        for (expected, messages) in [
+            (
+                SourceUnavailable,
+                &[
+                    "[youtube] a: This video is unavailable",
+                    "[youtube] a: Video unavailable. This video is not available",
+                    "[youtube] a: This live stream recording is not available.",
+                    "[youtube] a: This video isn't available anymore",
+                    "[youtube] a: This video has been removed by the uploader",
+                    "[youtube] a: This video is no longer available because the YouTube account associated with this video has been terminated.",
+                    "[youtube] a: This video does not exist",
+                    "[tiktok] 1: Video not available, status code 10204",
+                    "[twitter] 1: Requested tweet is unavailable",
+                    "[twitter] 1: Twitter API says: This Post was deleted by the Post author",
+                    "[twitter] 1: Twitter API says: This Post is from an account that no longer exists",
+                    "[twitter] 1: Twitter API says: This Post is from a suspended account",
+                    "[youtube] a: This live event has ended",
+                ][..],
+            ),
+            (
+                SourceGeoBlocked,
+                &[
+                    "[youtube] a: The uploader has not made this video available in your country",
+                    "[youtube] a: Video unavailable. This video contains content from Example, who has blocked it in your country on copyright grounds",
+                ],
+            ),
+            (
+                SourceLoginRequired,
+                &[
+                    "[youtube] a: Private video. If the owner of this video has granted you access, please sign in. Use --cookies",
+                    "[youtube] a: Join this channel to get access to members-only content like this video, and other exclusive perks.",
+                    "[youtube] a: This video is available to this channel's members on level: Gold",
+                    "[twitter] 1: Twitter API says: You're unable to view this Post because this account owner limits who can view their Posts",
+                ],
+            ),
+            (
+                SourceLiveUnsupported,
+                &[
+                    "[youtube] a: This live event will begin in 3 hours",
+                    "[youtube] a: Premieres in 2 days",
+                ],
+            ),
+            (
+                SourceFormatUnavailable,
+                &["[youtube] a: Requested format is not available. Use --list-formats"],
+            ),
+        ] {
+            for message in messages {
+                let line = format!("ERROR: {message}");
+                assert_eq!(code(&line), (expected, false), "{message}");
+            }
+        }
     }
 
     #[test]

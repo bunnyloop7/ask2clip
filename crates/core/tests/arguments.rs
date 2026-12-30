@@ -12,16 +12,33 @@ use ask2clip_core::engine::ffmpeg::{
     self, Budget, BudgetPass, Canvas, ClipLength, Color, Encoder, Fades, GifSize, SoundCodec,
     Source,
 };
-use ask2clip_core::engine::ffprobe::{self, StreamKind};
+use ask2clip_core::engine::ffprobe::{self, AudioStream, MediaInfo, StreamKind};
 use ask2clip_core::engine::ytdlp::{Fetch, Pick, YtDlp};
 use ask2clip_core::geometry::CropArea;
 use ask2clip_core::source::SourceUrl;
-use ask2clip_core::time::{FrameRate, HeldFrame, PreciseCut};
+use ask2clip_core::time::{FrameRate, HeldFrame, PreciseCut, Retime, Speed};
 
 type Cases = Vec<(String, Args)>;
 
 fn case(name: impl Into<String>, args: Args) -> (String, Args) {
     (name.into(), args)
+}
+
+fn with_sound(sample_rate: u32) -> MediaInfo {
+    MediaInfo {
+        is_mpeg_ts: false,
+        is_matroska: false,
+        start_us: None,
+        duration_us: None,
+        video: Vec::new(),
+        audio: vec![AudioStream {
+            codec: "aac".into(),
+            sample_rate: Some(sample_rate),
+            channels: Some(2),
+            start_us: None,
+            duration_us: None,
+        }],
+    }
 }
 
 fn ytdlp_cases() -> Cases {
@@ -108,6 +125,14 @@ fn ytdlp_cases() -> Cases {
             tool.download(&youtube, Pick::Encode(limit), whole(None)),
         ),
         case(
+            "whole video, one of several",
+            YtDlp {
+                paced: true,
+                ..tool
+            }
+            .download(&youtube, Pick::Copy(original), whole(None)),
+        ),
+        case(
             "section",
             tool.download(&youtube, Pick::Copy(original), section(None)),
         ),
@@ -166,7 +191,9 @@ fn ffmpeg_cases() -> Cases {
         short_edge: 1080,
         color: Color::Tagged,
         has_audio: true,
+        is_mono: false,
         crop: None,
+        retime: None,
     };
     let silent = Source {
         has_audio: false,
@@ -336,15 +363,25 @@ fn ffmpeg_cases() -> Cases {
         case("clip, blur, HDR", clip(&hdr, &cut, Fit::BlurPad, ntsc)),
         case(
             "joined clips",
-            ffmpeg::join_clips(Path::new("<job>/list.txt"), mp4),
+            ffmpeg::join_clips(Path::new("<job>/list.txt"), None, mp4),
+        ),
+        case(
+            "joined clips, with chapters",
+            ffmpeg::join_clips(
+                Path::new("<job>/list.txt"),
+                Some(Path::new("<job>/chapters.txt")),
+                mp4,
+            ),
         ),
         case("decode check", ffmpeg::decode_check(mp4)),
         case(
             "sound, M4A",
             ffmpeg::sound(
                 source.file,
+                &with_sound(48_000),
                 10_250_000,
                 5_000_000,
+                Speed::NORMAL,
                 SoundCodec::Aac,
                 None,
                 Path::new("<job>/out.m4a"),
@@ -354,10 +391,25 @@ fn ffmpeg_cases() -> Cases {
             "sound, MP3, loudness",
             ffmpeg::sound(
                 source.file,
+                &with_sound(48_000),
                 10_250_000,
                 5_000_000,
+                Speed::NORMAL,
                 SoundCodec::Mp3,
                 Some("<loudness>"),
+                Path::new("<job>/out.mp3"),
+            ),
+        ),
+        case(
+            "sound, MP3, low sample rate",
+            ffmpeg::sound(
+                source.file,
+                &with_sound(22_050),
+                10_250_000,
+                5_000_000,
+                Speed::NORMAL,
+                SoundCodec::Mp3,
+                None,
                 Path::new("<job>/out.mp3"),
             ),
         ),
@@ -367,6 +419,27 @@ fn ffmpeg_cases() -> Cases {
         ),
         case("GIF", gif(&source)),
         case("GIF, HDR", gif(&hdr)),
+        case(
+            "picture",
+            ffmpeg::still(
+                &source,
+                10_250_000,
+                (1920, 1080),
+                Path::new("<job>/out.png"),
+            ),
+        ),
+        case(
+            "picture, cropped, HDR",
+            ffmpeg::still(
+                &Source {
+                    color: Color::Hdr,
+                    ..cropped
+                },
+                10_250_000,
+                (608, 1080),
+                Path::new("<job>/out.png"),
+            ),
+        ),
         case(
             "preview copy, no audio, HDR",
             ffmpeg::proxy(
@@ -393,6 +466,70 @@ fn ffmpeg_cases() -> Cases {
             ),
         ]);
     }
+
+    let speed = |pct| Speed::new(pct).unwrap();
+    let retimed = |source: Source<'static>, pct| Source {
+        retime: Retime::new(speed(pct), (30_000, 1001)),
+        ..source
+    };
+    let faster = retimed(source, 200);
+    let slower = retimed(source, 50);
+    let sped_sound = |pct, codec, norm| {
+        ffmpeg::sound(
+            Path::new("<job>/source.mp4"),
+            &with_sound(48_000),
+            10_250_000,
+            5_000_000,
+            speed(pct),
+            codec,
+            norm,
+            Path::new("<job>/out.mp3"),
+        )
+    };
+    cases.extend([
+        case(
+            "precise cut, one audio channel",
+            ffmpeg::precise_cut(
+                &Source {
+                    is_mono: true,
+                    ..source
+                },
+                &cut,
+                x264,
+                mp4,
+            ),
+        ),
+        case(
+            "precise cut, 2x",
+            ffmpeg::precise_cut(&faster, &cut, x264, mp4),
+        ),
+        case(
+            "precise cut, 0.5x, held frame",
+            ffmpeg::precise_cut(&slower, &held, x264, mp4),
+        ),
+        case(
+            "precise cut, 1.25x, no audio",
+            ffmpeg::precise_cut(&retimed(silent, 125), &cut, x264, mp4),
+        ),
+        case(
+            "precise cut, 0.75x, target size, loudness",
+            ffmpeg::precise_cut_within(
+                &retimed(source, 75),
+                &cut,
+                &whole,
+                BudgetPass::Write {
+                    audio_norm_filter: Some("<loudness>"),
+                    output: mp4,
+                },
+            ),
+        ),
+        case(
+            "sound, 1.5x, loudness",
+            sped_sound(150, SoundCodec::Mp3, Some("<loudness>")),
+        ),
+        case("GIF, 2x", gif(&faster)),
+        case("GIF, 0.5x, HDR", gif(&retimed(hdr, 50))),
+    ]);
     cases
 }
 

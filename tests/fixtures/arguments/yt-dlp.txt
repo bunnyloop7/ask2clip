@@ -348,6 +348,9 @@ mp4/mkv
 download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s
 --print
 after_move:A2CF %(format_id)s %(ext)s
+--abort-on-unavailable-fragments
+--concurrent-fragments
+4
 --
 https://www.youtube.com/watch?v=aaaaaaaaaaa
 
@@ -394,6 +397,9 @@ mp4/mkv
 download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s
 --print
 after_move:A2CF %(format_id)s %(ext)s
+--abort-on-unavailable-fragments
+--concurrent-fragments
+4
 --load-info-json
 <job>/lookup.json
 
@@ -440,6 +446,60 @@ mp4/mkv
 download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s
 --print
 after_move:A2CF %(format_id)s %(ext)s
+--abort-on-unavailable-fragments
+--concurrent-fragments
+4
+--
+https://www.youtube.com/watch?v=aaaaaaaaaaa
+
+# whole video, one of several
+--ignore-config
+--no-plugin-dirs
+--no-exec
+--no-cookies-from-browser
+--no-js-runtimes
+--js-runtimes
+deno:<deno>
+--no-remote-components
+--cache-dir
+<cache>/yt-dlp
+--no-playlist
+--use-extractors
+youtube
+--ffmpeg-location
+<ffmpeg folder>
+--encoding
+utf-8
+--no-mtime
+--socket-timeout
+15
+--retries
+3
+--fragment-retries
+3
+--extractor-retries
+1
+--sleep-requests
+1
+--sleep-subtitles
+2
+-f
+bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]
+-S
+res,fps,proto
+-P
+<job>
+-o
+source.%(ext)s
+--merge-output-format
+mp4/mkv
+--newline
+--progress
+--progress-template
+download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s
+--print
+after_move:A2CF %(format_id)s %(ext)s
+--abort-on-unavailable-fragments
 --
 https://www.youtube.com/watch?v=aaaaaaaaaaa
 
@@ -486,6 +546,7 @@ mp4/mkv
 download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s
 --print
 after_move:A2CF %(format_id)s %(ext)s
+--abort-on-unavailable-fragments
 --download-sections
 *605.250-642.500
 --downloader-args
@@ -540,6 +601,7 @@ mp4/mkv
 download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s
 --print
 after_move:A2CF %(format_id)s %(ext)s
+--abort-on-unavailable-fragments
 --download-sections
 *605.250-642.500
 --downloader-args
@@ -594,6 +656,7 @@ mp4/mkv
 download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s
 --print
 after_move:A2CF %(format_id)s %(ext)s
+--abort-on-unavailable-fragments
 --download-sections
 *605.250-642.500
 --downloader-args
@@ -648,6 +711,7 @@ mp4/mkv
 download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s
 --print
 after_move:A2CF %(format_id)s %(ext)s
+--abort-on-unavailable-fragments
 --download-sections
 *605.250-642.500
 --downloader-args
@@ -702,6 +766,7 @@ mp4/mkv
 download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s
 --print
 after_move:A2CF %(format_id)s %(ext)s
+--abort-on-unavailable-fragments
 --download-sections
 *605.250-642.500
 --downloader-args
@@ -756,6 +821,9 @@ mp4/mkv
 download:A2CP %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s
 --print
 after_move:A2CF %(format_id)s %(ext)s
+--abort-on-unavailable-fragments
+--concurrent-fragments
+4
 --cookies
 <job>/cookies.txt
 --downloader

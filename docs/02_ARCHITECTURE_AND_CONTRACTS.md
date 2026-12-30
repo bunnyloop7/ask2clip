@@ -131,6 +131,10 @@ SHUTTING_DOWN: 진행 중 Job 취소 → 롤백 → 최대 5초 대기 → 종�
 - 자동 실행은 OS 로그인 항목 등록으로 처리하고, 실행 인수로 "숨김 시작"을 구분한다.
 - 단일 인스턴스 인수 전달 시 2차 실행에서 넘어온 인수는 허용 목록(창 포커스·지정 화면 열기)만 수락하며, 임의 파일 경로·도구 플래그·자동 내보내기 실행은 무시한다.
 - Windows에서 탐색기 재시작으로 트레이 아이콘이 사라지지 않도록 `TaskbarCreated` 메시지를 수신해 트레이 아이콘을 자동 재등록한다.
+- 창을 여는 모든 경로는 최소화 해제 → 표시 → 포커스를 한 함수로 한다. macOS의 `Reopen`은 창이 보고하는 상태로 되살릴 창을 정한다.
+- 워크벤치의 크기·위치·최대화와 팝업의 크기는 `windows.json`(§8.1)에 두고, 창이 숨을 때와 앱이 끝날 때 원자적으로 저장한다. 최소화·최대화 상태의 크기는 평상시 크기로 저장하지 않는다. 복원할 때는 있는 모니터의 작업 영역 안으로 맞춘다.
+- 알림·작업 표시줄(독) 진행률·트레이 설명은 Rust가 작업 이벤트를 받아 처리한다. 알림은 작업당 한 번, 진행률과 설명은 바뀔 때만 초당 2번 이하로 갱신한다.
+- 트레이 메뉴·네이티브 확인·알림의 글은 Rust의 한 모듈에 4개 언어로 둔다.
 - 팝업은 숨김 상태로 미리 만들어 두어 단축키 → 표시 지연을 줄인다. 표시 위치는 커서가 속한 모니터의 작업 영역(음수 좌표·혼합 DPI 스케일 포함) 안에 클램프한다. 숨긴 WebView는 렌더링이 지연될 수 있으므로 "데이터 준비 완료"와 "화면 표시 완료"를 분리해 확인한다. macOS WKWebView는 숨김 창(`visible: false`)에서 MP4 프레임 디코딩을 생략하므로, 미리보기 재생은 창을 표시한 뒤 시작한다([스파이크 ③](spikes/3-codecs.md)). Rust가 `window://shown { show_id }`를 보내면 창은 다음 화면 갱신 뒤 `window_report_painted { show_id }`로 답한다. 2초(초기값) 안에 답이 없으면 창을 한 번 다시 만들고, 그래도 없으면 알림과 진단 로그를 남긴다. 팝업 지연(§7)도 이 두 시각의 차이로 잰다.
 
 ### 2.2 Quick Clip 세션 상태
@@ -142,7 +146,7 @@ EDITING → EXPORTING(job_id) → DONE
 오류 분기: SOURCE_ERROR, AI_REJECTED, JOB_FAILED, JOB_CANCELLED
 ```
 
-- `EXPORTING` 중 팝업을 닫아도 Job은 계속된다. 창이 숨어 있을 때 끝나면 OS 알림으로 알리고, 다시 열면 `job_list`로 마지막 상태를 복원한다. 새 URL로 다음 작업을 바로 시작할 수 있으며 이전 Job은 목록에 남는다. 목록은 이번 실행의 저장 작업을 최신순으로 보여 주며, 진행 중인 것과 끝난 것 3개를 펼치고 더 오래된 것은 접는다. 취소·복사·폴더 열기는 작업마다 한다.
+- `EXPORTING` 중 팝업을 닫아도 Job은 계속된다. 보이면서 포커스를 가진 앱 창이 없을 때 끝나면 OS 알림으로 알리고, 다시 열면 `job_list`로 마지막 상태를 복원한다. 새 URL로 다음 작업을 바로 시작할 수 있으며 이전 Job은 목록에 남는다. 목록은 이번 실행의 저장 작업을 최신순으로 보여 주며, 진행 중인 것과 끝난 것 3개를 펼치고 더 오래된 것은 접는다. 취소·복사·폴더 열기는 작업마다 한다.
 - 팝업은 포커스를 잃어도 닫히지 않는다(닫힘 조건은 문서 01 §4.1).
 - 세션마다 `session_id`와 세대 번호를 둔다. URL이 바뀌거나 다시 조회하면 세대가 올라가고, 늦게 도착한 이전 세대의 조회·AI 응답은 버린다.
 - `Esc`로 닫을 때 남기는 5분 초안은 Rust 메모리 세션에만 두고 디스크에 쓰지 않으며, 쿠키·비밀값은 담지 않는다. 앱 종료 시 즉시 폐기한다.
@@ -171,7 +175,7 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
   - 일부 클립이 실패해도 이미 확정된 출력 파일은 유지하고 실패·미완료 항목의 임시·partial 파일만 롤백한 뒤 Job을 `PARTIALLY_COMPLETED`로 마감한다.
   - 취소 시에도 이미 확정된 파일은 지우지 않고 나머지 항목을 `cancelled`, Job을 `CANCELLED`로 마감한다.
   - `PARTIALLY_COMPLETED` Job의 스냅샷은 앱 메모리 세션에만 보관한다(앱 종료 시 폐기, 재시작 후에는 보드에서 다시 내보내기).
-  - `job_retry_failed`는 기존 종단 Job을 변조하지 않고 `parent_job_id`를 연결한 **새 `job_id`**를 만들어 원래 스냅샷의 `failed` 항목만 재실행한다(`cancelled` 항목은 명시적 취소 의사이므로 재시도 대상에서 제외). 그사이 S 등급 캐시가 축출됐다면 스냅샷에 고정된 `(platform, url, format_id)`로 다시 받고, 대상 폴더에 같은 파일명이 이미 생겼으면 문서 01 §4.3 규칙대로 덮어쓰지 않고 번호를 붙인다.
+  - `job_retry_failed`는 기존 종료 Job을 변경하지 않고 `parent_job_id`를 참조하는 **새 `job_id`**를 만든다. 새 Job은 부모와 같은 종류(`quick_export`·`board_individual`·`board_composite`)이며, `FAILED`·`PARTIALLY_COMPLETED` Job의 `failed` 항목과 실행 전에 실패해 `pending`으로 남은 항목만 재실행한다(`cancelled` 항목과 취소된 Job은 사용자 취소 의사이므로 제외). 실행 파라미터는 최근 50개 Job까지만 메모리에 보관하고 외부 도구와 쿠키 파일은 다시 찾는다. 그사이 S 등급 캐시가 만료됐다면 스냅샷에 고정한 `(platform, url, format_id)`를 다시 받고, 출력 파일은 기존 파일명이 이미 존재해도 문서 01 §4.3 규칙대로 덮어쓰지 않고 번호를 붙인다.
 - **내보내기 멱등성 (`idempotency_key`)**: `quick_export`·`export_board`·`job_retry_failed`의 `idempotency_key`는 앱 메모리 세션에 보관하며(종단 후 10분 TTL), 같은 키와 같은 요청 정규화 해시가 들어오면 기존 `job_id`를 반환하고 같은 키에 다른 요청 해시가 들어오면 `IDEMPOTENCY_KEY_CONFLICT`로 거부한다.
 - **취소**: 프로세스 트리 종료(§2.4) → 임시 폴더 삭제 → 미확정 대상 폴더의 `.ask2clip-partial` 삭제 → 삭제 결과 확인.
 - **확정 시점**: 이름 변경이 성공한 순간 단일 Job은 `COMPLETED`(일괄 Job은 해당 항목 `completed`)다. 그 뒤 도착한 취소는 무시하고 완성된 파일을 지우지 않는다. 확정 뒤 임시 폴더 정리만 실패하면 완료 상태를 유지하고 남은 폴더를 정리기가 맡는다.
@@ -199,7 +203,15 @@ QUEUED → PREPARING → FETCHING → PROCESSING → [CONCATENATING] → FINALIZ
 ```
 
 - **시작 시 정리기**: `jobs/` 아래 폴더의 `.owner.lock`을 잡을 수 있으면 주인이 사라진 폴더로 보고 지운다. PID는 재사용될 수 있으므로 판정에 쓰지 않는다. 잠금 파일이 없는 폴더와 심볼릭 링크·정션은 앱이 만든 것이 아닐 수 있어 지우지 않고 기록만 한다. 저널에 남은 대상 폴더 partial 파일은 정확한 경로로만 지운다.
-- **동시성**: 다운로드 최대 2개, 내보내기 인코딩 1개(CPU 부하), 미리보기 프록시 1개를 별도 슬롯으로 둔다. 긴 합본 중에도 미리보기가 막히지 않게 하기 위해서다. 나머지는 대기열.
+- **동시성**: 다운로드 최대 2개, 내보내기 인코딩 1개(CPU 부하), 미리보기 프록시 1개를 별도 슬롯으로 둔다. 긴 합본 중에도 미리보기가 막히지 않게 하기 위해서다. 나머지는 대기열이며 먼저 기다린 순서로 슬롯을 받는다.
+- **다음 구간 미리 받기**: 클립이 여러 개인 Job(개별 저장, 합본의 조각 받기)은 도우미 스레드가 뒤 클립의 원본을 미리 받는다.
+  - 저장한 조회 결과가 아직 유효해 플랫폼에 조회를 요청하지 않는 다운로드만 한 Job에서 2개까지 겹친다. 두 번째 다운로드는 비어 있고 아무도 기다리지 않는 슬롯만 잡으므로, 팝업의 내보내기·미리보기는 지금 받는 것 하나보다 더 기다리지 않는다.
+  - 개별 저장은 처리 중인 클립보다 2개 앞까지만 받는다. 합본은 필요한 구간을 모두 받고 결과는 클립 순서를 따른다.
+  - 저장한 조회가 없거나 만료됐으면 하나씩 받는다(개별 저장은 처리하는 동안 바로 다음 클립만 미리 받는다).
+  - 주소 거부가 한 번 나오면 그 Job은 끝까지 하나씩 받고, 새 주소로 다시 시도하는 일은 다른 다운로드가 끝난 뒤 혼자 한다. 제한 응답 뒤에도 하나씩 받으며 미리 받지 않는다.
+  - 도우미는 Job 상태·진행률을 바꾸지 않고 프로세스만 같은 저널에 올리며 자기 폴더를 쓴다. Job의 항목이 모두 끝나거나 취소되면 멈추고 합류한다. 파일이 저장된 항목은 뒤의 다운로드를 기다리지 않고 완료된다.
+  - 미리 받는 같은 구간은 한 번만 받는다. 실패하면 버리고 차례가 왔을 때 평소처럼 받는다. 쿠키가 필요한 원본, 소리·사진 저장, 여유 공간이 부족할 때는 미리 받지 않는다. 인코딩은 계속 하나씩이다.
+- **절전 방지**: 내보내기 Job 스레드가 도는 동안만 그 스레드가 시스템 유휴 절전을 막고(Windows `SetThreadExecutionState`, macOS `beginActivityWithOptions`), 스레드가 끝나면(실패·취소·panic 포함) 풀린다.
 
 ### 2.4 자식 프로세스 트리 소유
 
@@ -422,24 +434,26 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `app_get_bootstrap` | 공통 | → `Bootstrap` | 창이 뜰 때 1회. 언어·단축키·마지막 컷 방식·온보딩 여부. `quick`이 전체 설정을 읽지 않게 하기 위한 읽기 전용 명령 |
 | `app_get_status` | 공통 | → `AppStatus` | 도구·단축키·AI 게이트 요약. 비활성 버튼의 사유 표시용 |
 | `app_open_link` | 공통 | `{ link_id }` | 도구 홈페이지 등 앱에 고정된 링크 목록만 기본 브라우저로 연다. URL은 받지 않는다 |
-| `window_open_workbench` | quick | `{ route: board \| onboarding \| settings \| doctor }` | |
+| `window_open_workbench` | quick | `{ route: board \| onboarding \| settings \| doctor, urls? }` | `urls`는 팝업에 함께 붙여 넣은 링크다. 지원하는 주소만 최대 10개를 `workbench://route`에 실어 보내고, 넘친 것이 있으면 그 수를 `left_out`으로 함께 보낸다. 워크벤치는 주소 붙여넣기 목록처럼 불러온다 |
 | `window_hide_quick` | quick | | `Esc`·닫기 버튼 |
+| `window_open_quick` | workbench | 없음 | 트레이의 Quick Clip 항목과 같은 동작. 도구 화면의 팝업 열기 버튼 |
 | `window_report_painted` | 공통 | `{ show_id }` | §2.1 표시 확인 |
 | `onboarding_complete` | workbench | `{ responsible_use_version, autostart }` → 자동 실행 등록 결과 | 책임 있는 사용 확인 전에는 조회·내보내기 명령을 거부 |
 | `detect_source_url` | quick | → `{ url?, via: clipboard \| accessibility \| none, skipped?: protected \| denied \| busy }` | 단축키 시점 1회 |
 | `codec_probe_report` | 공통 | `{ webview_version, supported[] }` | §5.2 프로브 결과 전달 |
-| `probe_source` | 공통 | `{ request_id, url }` 또는 `{ request_id, source_key }` → `SourceInfo` | 라이브·DRM이면 오류. 제한 시간 30초(초기값). `source_key`는 검색 후보를 자세히 조회할 때 쓴다 |
-| `fetch_storyboard` | 공통 | `{ source_key }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색용(가용 시). 이미지 6장 안에서 영상 전체를 덮는 가장 큰 크기를 고른다 |
+| `probe_source` | 공통 | `{ request_id, url }` 또는 `{ request_id, source_key }` → `SourceInfo` | 라이브·DRM이면 오류. 제한 시간 30초(초기값). `source_key`는 검색 후보를 자세히 조회할 때 쓴다. 워크벤치의 링크 목록은 동시에 2개까지 조회한다 |
+| `lookup_picture` | 공통 | `{ url }` → 미디어 토큰 또는 `null` | 팝업이 조회하는 동안, 그리고 워크벤치의 아직 조회하지 않은 클립 줄과 링크 줄에 보여 줄 그림(영상당 1번, 한 번에 하나씩). YouTube만 주소의 ID로 `i.ytimg.com/vi/<id>/mqdefault.jpg`를 받아 `thumbs`에 보관한다. 다른 플랫폼·받기 실패·404는 `null`. URL 규칙은 `probe_source`와 같고 조회를 시작하거나 늦추지 않는다. 너비 120px 이하의 대체 그림은 화면에서 감춘다 |
+| `fetch_storyboard` | 공통 | `{ source_key, known_only?, at_ms? }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색·클립 목록 그림용(가용 시). 이미지 6장 안에서 영상 전체를 덮는 가장 큰 크기를 고른다. `known_only`는 이번 실행에서 조회한 결과만 쓰고(만료 무관) 없으면 조회하지 않고 `SOURCE_NOT_PROBED`. 이미지는 동시에 받고, 디스크에 있으면 다시 받지 않는다. `at_ms`를 주면 가장 큰 크기의 스토리보드에서 그 시각이 든 1장만 돌려주며 `known_only`처럼 새로 조회하지 않는다 |
 | `prepare_preview` | 공통 | `{ source_key, window?, force_proxy?, stream? }` → `job_id` | 완료 시 `preview://ready`. `stream`이 `true`면 L 등급을 받지 않고 바로 재생할 수 있는지 먼저 본다(§5.1) |
 | `quick_draft_save` / `quick_draft_get` | quick | `{ source_key, draft }` / `{ source_key }` → `{ draft? }` | 5분 메모리 초안 보관·복원(디스크 미저장, 비밀값 금지) |
-| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size?, crop?, format? }` → `job_id` | 연타 중복 제출 방지. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2). `crop`(`{ aspect, position }`)도 구간이 있는 정밀 컷에만 쓴다 |
+| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size?, crop?, format?, at_ms?, speed_pct? }` → `job_id` | 연타 중복 제출 방지. `at_ms`는 `format: png`에 반드시 있어야 하고 그때 `range`는 없어야 한다. 다른 형식에 있으면 `RANGE_INVALID`. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2). `crop`(`{ aspect, position }`)도 구간이 있는 정밀 컷에만 쓴다. `speed_pct`(50·75·125·150·200, 없으면 100)는 구간이 있는 정밀 컷 영상과 `m4a`·`mp3`·`gif`에만 쓰고, 그 밖의 값이나 조합은 `RANGE_INVALID`다. 작업 인자에 담겨 다시 시도해도 유지된다 |
 | `edl_get_board` | 공통 | → `{ rev, edl }` | 정본 손상 시 `EDL_CORRUPTED` |
 | `edl_recover_board` | workbench | `{ action: restore_backup \| start_fresh }` → `{ rev, edl }` | 손상본을 `.corrupt.<ts>`로 격리 보존 후 복구·초기화 |
 | `edl_apply_ops` | 공통 | `{ base_rev, ops[] }` → `{ rev, affected_clip_ids?, affected_source_ids? }` | 충돌 시 `EDL_REVISION_CONFLICT` |
 | `edl_undo` / `edl_redo` | 공통 | → `{ rev }` | |
 | `edl_export_file` / `edl_import_file` | workbench | 네이티브 파일 대화상자는 Rust가 연다 | WebView에 경로 노출 없음. 불러오기는 보드 교체 |
 | `edl_export_nle` | workbench | `{ format: fcpxml \| srt }` → `boolean` | 보드 클립을 FCPXML 타임라인 또는 0초 재매핑 `.srt` 자막으로 저장(로컬 경로 비노출) |
-| `search_sources` | workbench | `{ request_id, queries[] }` → `Candidate[]` | Mode 0 키워드 또는 AI 검색 계획. 목록 검색이라 자막·챕터 정보가 없다(문서 03 §4.2의 후보 흐름) |
+| `search_sources` | workbench | `{ request_id, queries[] }` → `Candidate[]` | Mode 0 키워드 또는 AI 검색 계획. 목록 검색이라 자막·챕터 정보가 없다(문서 03 §4.2의 후보 흐름). 썸네일은 응답 뒤에 최대 4개씩 받아 `search://thumb`로 알리고, 새 검색이 시작되면 멈춘다 |
 | `request_cancel` | 공통 | `{ request_id }` | 조회·검색 취소. 프로세스 트리까지 종료 |
 | `fetch_transcripts` | 공통 | `{ items: [{ source_key, lang? }] }` → `job_id` | 영상마다 언어가 다르므로 항목별로 지정한다. `lang`이 없으면 문서 03 §3.3 규칙으로 고른다. 일부 실패는 항목별 오류로 남긴다 |
 | `transcript_get` | 공통 | `{ source_key, lang, range? }` → `Cue[]` | 문장 경계 맞춤·근거 표시용 |
@@ -452,9 +466,9 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `ai_submit` | 공통 | `{ preview_id }` → `request_id` | 게이트 재검사. `preview_id`는 1회용(문서 03 §5.6). **백엔드 사용 동의**는 `workbench`에서 `ai_set_consent`로 한 번 하고, **이번 전송의 승인**은 미리보기를 본 뒤 이 명령을 부르는 것으로 한다. 동의가 없으면 `AI_CONSENT_REQUIRED`이며 `quick`은 설정 화면 링크를 보여 준다 |
 | `ai_get_result` | 공통 | `{ request_id }` → `AiResult` | 검증을 통과한 결과만. Mode 1 원시 응답에 사용량이 있으면 `actual_usage` 반환 |
 | `ai_cancel` | 공통 | `{ request_id }` | |
-| `export_board` | workbench | `{ idempotency_key, base_rev }` → `{ job_id, resolved_export }` | 설정은 EDL `export`가 정본. `base_rev`가 다르면 `EDL_REVISION_CONFLICT`, 빈 `sequence`는 `RANGE_INVALID` |
+| `export_board` | workbench | `{ idempotency_key, base_rev, only_clip_ids? }` → `{ job_id, resolved_export }` | 설정은 EDL `export`가 정본. `base_rev`가 다르면 `EDL_REVISION_CONFLICT`, 빈 `sequence`는 `RANGE_INVALID`. `only_clip_ids`가 있으면 그 클립만 보드 순서대로 같은 저장 방식으로 내보내며(EDL은 그대로), 보드에 없는 ID나 빈 목록은 `RANGE_INVALID` |
 | `job_list` | 공통 | → `JobSummary[]` | 창을 다시 열었을 때 상태 복원. `quick`은 자기 Job만 |
-| `job_retry_failed` | workbench | `{ idempotency_key, job_id }` → `{ job_id, parent_job_id }` | `PARTIALLY_COMPLETED` 개별 일괄 Job의 `failed` 항목만 원래 스냅샷으로 새 Job 생성(메모리 세션 범위) |
+| `job_retry_failed` | 공통 | `{ idempotency_key, job_id }` → `{ job_id, parent_job_id }` | `FAILED`·`PARTIALLY_COMPLETED` 내보내기 Job의 완료되지 않은 항목만 같은 종류·원래 스냅샷의 새 Job으로 생성(메모리 세션 범위). `quick`은 `quick_export`, `workbench`는 보드 Job만 가능하고 그 밖은 `WINDOW_NOT_ALLOWED` |
 | `job_cancel` | 공통 | `{ job_id }` | |
 | `job_reveal_output` | 공통 | `{ job_id }` | OS API(`reveal_item_in_dir`, 셸 실행 금지 S1)로 출력 파일이 선택된 폴더 열기. 경로는 WebView에 주지 않음 |
 | `job_copy_output` | 공통 | `{ job_id }` | 완료된 출력 파일을 클립보드에 파일로 복사(Windows `CF_HDROP`, macOS 파일 이름 목록). 이번 실행에서 끝난 Job만 되고, 파일이 옮겨졌거나 지워졌으면 오류. 경로는 WebView에 주지 않음 |
@@ -467,7 +481,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `settings_get` / `settings_update` | workbench | → `Settings` / `{ patch }` → `Settings` | §8.2의 필드만. 경로·쿠키·단축키는 전용 명령으로만 바꾼다 |
 | `settings_reset` | workbench | → `Settings` | §8.2. 기존 파일은 격리 보존 |
 | `settings_pick_output_dir` / `settings_reset_output_dir` | workbench | → 마스킹한 표시 경로 | 폴더 선택은 Rust 대화상자. 쓰기 시험을 통과해야 저장 |
-| `quick_prefs_update` | quick | `{ cut, quality }` | 마지막 컷 방식·화질 기억 |
+| `quick_prefs_update` | quick | `{ cut, quality, copy_when_done }` | 마지막 컷 방식·화질, 완료 시 파일 복사 기억 |
 | `secrets_has_key` / `secrets_set_key` / `secrets_clear_key` | workbench | | 키 값은 반환하지 않음 |
 | `cookies_set_file` / `cookies_clear` | workbench | `{ platform }` · 파일 선택은 Rust 대화상자 | 플랫폼별 옵트인 범위 고정. 경로는 WebView에 마스킹해 표시 |
 | `shortcut_set` | workbench | `{ accelerator }` → 등록 결과 | 실제 OS 등록으로 판정 |
@@ -477,14 +491,18 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | 이벤트 | 내용 |
 | --- | --- |
 | `job://state` | `JobSummary` (항목별 상태·`qc`는 `items[]`에 있다. 단일 Job은 항목이 1개) |
-| `job://progress` | `{ job_id, item_index, stage, pct?, bytes?, eta_s? }` (초당 최대 10회) |
+| `job://progress` | `{ job_id, item_index, stage, pct?, bytes?, eta_s? }` (초당 최대 10회. `eta_s`가 사라지는 이벤트는 버리지 않는다). 인코딩의 `eta_s`는 단계의 진행 비율과 걸린 시간으로 계산해 평활하며(3초·2% 전에는 없음), 화면은 `stage`가 Job 상태와 같을 때만 쓴다 |
+| `job://copied` | `{ job_id }`. `copy_when_done`이 켜져 있어 끝난 `quick_export` 파일을 클립보드에 복사했을 때 |
+| `search://thumb` | `{ source_key, thumb_token }`. 검색 결과의 썸네일 하나를 받았을 때(workbench) |
 | `edl://changed` | `{ rev }` |
 | `preview://ready` | `{ source_key, media_token, path: native \| proxy \| stream, window?, media_origin_ms }`. `media_origin_ms`는 미디어 0초에 해당하는 원본 시각이며, UI는 이 값으로만 원본 시각을 계산한다 |
+| `preview://waveform` | `{ job_id, source_key, start_ms, end_ms, peaks, silences }`. 로컬 미리보기 파일이 준비된 뒤 온다. `peaks`는 0~1000, `silences`는 250ms 이상 말이 멈춘 구간 `{ start_ms, end_ms }`(원본 시각, 정렬·비중첩, 최대 2,000개)이다. 85Hz 이상을 8kHz 모노로 한 번 디코드해 10ms RMS로 판정하고, 문턱은 평균 음량 −12dB(−50~−28 dBFS)다. 소리가 없거나 계속 이어지면 비어 있다 |
 | `ai://state` | `{ request_id, state, dropped_count?, outcome_uncertain? }` |
 | `doctor://changed` | 도구 상태 변경 |
 | `shortcut://failed` | 등록 실패 사유 |
 | `window://shown` | `{ show_id, reason: hotkey \| tray \| second_instance }`. 창은 이 이벤트로 URL 감지를 시작한다 |
 | `settings://changed` | `Bootstrap`. 언어·단축키가 바뀌면 두 창이 함께 갱신한다 |
+| `workbench://route` | `{ route, urls }`. 워크벤치에 보낸다. `urls`가 있으면 주소 붙여넣기 목록으로 불러온다 |
 
 ### 4.3 오류 계약
 
@@ -518,7 +536,7 @@ interface AppStatus {
 }
 type FeatureId = "probe" | "youtube_full" | "cut_fast" | "cut_precise" | "composite" | "hdr_to_sdr" | "ai";
 type Quality = "original" | { max_short_edge: 2160 | 1440 | 1080 | 720 | 480 };
-type ExportFormat = "video" | "m4a" | "mp3" | "gif"; // EDL에는 넣지 않는다
+type ExportFormat = "video" | "m4a" | "mp3" | "gif" | "png"; // EDL에는 넣지 않는다
 type TargetSize = "mb10" | "mb25" | "mb50"; // 1 MB = 1,000,000바이트. EDL에는 넣지 않는다
 
 interface SourceInfo {
@@ -526,7 +544,7 @@ interface SourceInfo {
   title: string; channel: string | null; sibling_count: number;
   duration_ms: number; duration_precision: "approx" | "exact"; start_hint_ms: number | null;
   thumb_token: string | null; has_storyboard: boolean;
-  subtitles: { lang: string; kind: "manual" | "auto" }[];
+  subtitles: { lang: string; kind: "manual" | "auto" }[]; // 영상에서 말하는 언어(그 안에서는 수동 먼저)가 앞. 모두 첫 항목을 기본으로 쓴다
   chapters: { start_ms: number; end_ms: number; title: string }[];
   heatmap: HeatmapPoint[] | null; // YouTube 등 가용 시. 비신뢰 JSON 범위 검증·최대 200구간 제한, v0.1 AI 요청 미포함
   short_edges: number[]; has_sdr: boolean; has_hdr: boolean; has_audio: boolean;
@@ -536,7 +554,7 @@ interface SourceInfo {
 }
 interface HeatmapPoint { start_ms: number; end_ms: number; value_milli: number; } // value_milli: 0..1000
 interface Candidate {
-  source_key: string; title: string; channel: string | null; duration_ms: number | null;
+  source_key: string; title: string; channel: string | null; duration_ms: number | null; view_count?: number;
   thumb_token: string | null; detail: "none" | "ready" | "failed"; error?: AppError;
 }
 interface Cue {
@@ -631,7 +649,7 @@ interface AiResult {
 - Rust가 비동기 커스텀 URI 스킴(예: `a2cmedia`)을 등록해 캐시 파일을 제공한다. Windows에서는 `http://a2cmedia.localhost/…`, macOS에서는 `a2cmedia://localhost/…` 형태다.
 - URL에는 파일 경로 대신 세션 범위의 **128비트 이상 암호학적 난수(CSPRNG) 불투명 토큰**만 담고, 토큰 조회는 상수 시간 비교를 쓴다. 토큰은 창 세션이 끝나면 무효화한다.
 - 스킴 핸들러는 `GET`·`HEAD` 읽기 전용만 허용하고, 1차 방어로 세션별 128비트 CSPRNG 불투명 토큰(상수 시간 비교)과 기대 `Host`(`a2cmedia.localhost` / `localhost`) 일치를 필수로 검증한다. `<video>`·`<img>`의 기본 `no-cors` GET 요청은 `Origin` 헤더를 생략할 수 있으므로 `Origin`은 **헤더가 존재할 때 앱 WebView 출처와 반드시 일치**하도록 검사하고 외부 출처는 거부한다(CORS 와일드카드 `*` 금지, `crossorigin` 사용 시 앱 출처만 제한 응답). HTTP `Range` 요청(206 응답)의 경계를 엄격 검증(범위 이탈 시 416)하고, 단일 206 응답 크기를 상한(초기값 4 MiB, macOS WKWebView 실재생 동작은 Slice 0 스파이크 ④에서 실측)으로 잘라 대용량 영상이 Rust 메모리에 통째 적재되는 것을 막는다. 허용 `Content-Type`(`video/mp4`, `video/webm`, `image/jpeg`, `image/png`, `image/webp`), `X-Content-Type-Options: nosniff`, 그리고 **`Cache-Control: no-store`**를 고정해 쿠키로 받은 세션 미디어·썸네일이 WebView HTTP 디스크 캐시에 잔존하지 않게 한다.
-- **바로 재생의 원격 수신**: 아래 SSRF 방어에 더해 `https`, 기본 포트, `*.googlevideo.com`만 허용하고 리다이렉트(최대 3회)마다 다시 검사한다. 쿠키와 계정 정보는 보내지 않고 로그인이 필요한 소스에는 쓰지 않는다. 답은 `206`과 요청한 것과 같은 `Content-Range`, 정확한 길이, 첫 부분의 `ftyp`를 확인한 뒤에만 전달한다. 서명된 주소는 로그·이벤트·디스크에 남기지 않는다.
+- **바로 재생의 원격 수신**: 아래 SSRF 방어에 더해 `https`, 기본 포트, `*.googlevideo.com`만 허용하고 리다이렉트(최대 3회)마다 다시 검사한다. 쿠키와 계정 정보는 보내지 않고 로그인이 필요한 소스에는 쓰지 않는다. 답은 `206`과 요청한 것과 같은 `Content-Range`, 정확한 길이, 첫 부분의 `ftyp`를 확인한 뒤에만 전달한다. 서명된 주소는 로그·이벤트·디스크에 남기지 않는다. 조회 직후의 주소는 몇 초 동안 `403`으로 거절될 수 있다. 조회 결과의 `available_at`에 2초를 더한 시각 전이면 같은 주소를 0.5초 간격으로 다시 열고(모두 합쳐 최대 20초, 작업 취소 시 즉시 중단, 다운로드 슬롯은 잡지 않음), 그 밖의 실패는 바로 구간 다운로드로 넘어간다.
 - **썸네일·스토리보드 원격 수신 SSRF 방어**: `yt-dlp -J`가 돌려준 이미지 URL은 비신뢰 메타데이터로 다룬다. Rust가 받을 때는 다음을 모두 강제한다.
   - `https`만 허용하고, **시스템·환경변수 프록시를 거치지 않는다**(프록시 경유 시 IP 차단이 우회됨; 프록시 환경에서 썸네일 수신이 실패해도 기본 자리표시자로 대체하며 내보내기는 막지 않는다).
   - **DNS 재바인딩 차단**: 커스텀 리졸버로 DNS를 해석한 뒤 차단 대역이 아닌 IP를 검증하고, HTTP 클라이언트가 **그 검증된 IP로만 직접 연결**하도록 고정한다(TLS SNI·`Host` 헤더는 원래 호스트 유지). 리다이렉트(최대 3회) hop마다 동일 검증을 반복한다.
@@ -654,7 +672,9 @@ interface AiResult {
 | 원본 화질 | 형식 선택자 `bv*[format_id!$=-sr]+ba/b[format_id!$=-sr]`, 정렬 `-S "res,fps,proto"`, `--merge-output-format mp4/mkv` |
 | 화질 상한 | 위에서 정렬만 `-S "res:<짧은 변>,fps,proto"`로 바꾼다. `res`는 짧은 변 기준이고, 상한 이하가 없으면 가장 작은 화질을 고른다. **재인코딩하지 않고 1080p 이하로 저장할 때**는 끝에 `,vext,aext,vcodec:h264`를 붙여, 해상도와 프레임 속도가 같은 형식 중 MP4에 담기는 것과 H.264를 먼저 고른다(D29) |
 
+- **장면 저장**(`format: png`, `at_ms`): `at_ms`보다 늦지 않은 마지막 프레임(없으면 첫 프레임) 하나를 저장한다. 긴 영상은 `at_ms` 250ms 전부터 500ms(영상 끝에서는 앞으로 당김)를 `quality`의 정밀 컷용 소스로 받는다. 색 변환과 자르기는 정밀 컷과 같고, 크기는 원본(자르면 그 영역)에 화소 비율을 곱한 값이다. 디코드, 프레임 1장, 크기를 확인한다. 결과에는 `actual_in_ms`(프레임 시각)만 있다.
 - **소리와 GIF**(`quick_export`의 `format`이 `m4a`·`mp3`·`gif`): `cut`·`quality`·`target_size`는 쓰지 않는다. 구간이 없거나 GIF가 15초를 넘으면 `RANGE_INVALID`다. 화면이 필요 없거나 작아지므로 짧은 변 480 이하의 정밀 컷용 소스를 받고, S 등급은 미리보기용으로 받은 원본을 쓴다(HDR일 수 있는 영상의 GIF는 제외). 소리는 정밀 컷과 같은 필터로 구간 길이에 정확히 맞춘다. GIF는 긴 변·초당 장수를 `480·15 → 400·12 → 320·10 → 240·10` 순으로 줄이며 10,000,000바이트 이하가 되면 멈추고, 파일 크기로 보아 역시 넘을 단계는 건너뛴다.
+- **저장 속도**(`speed_pct`, 100이 아닐 때): 결과 길이는 `구간 길이 × 100 / speed_pct`(ms, 반올림)이고 프레임 수·품질 검사·진행률·크기 제한의 비트레이트·GIF 15초가 모두 이 길이를 쓴다. 보고하는 구간은 원본의 구간이다. 영상 필터는 `trim=end_frame` 뒤에 `setpts=(PTS-STARTPTS)*100/<speed_pct>`, 그다음 `fps=<원본 프레임레이트>`(보간 없이 빼거나 반복, 알 수 없으면 `30/1`), 마지막 프레임 복제와 `trim=end_frame`으로 결과 프레임 수를 고정한다. 소리는 `aresample=async=1:first_pts=0` → 원본 길이로 자르기 → `atempo=<배속>`(높낮이 유지) → 음량 정규화와 48kHz 재표본화 → 결과 길이 맞추기 순서다. `atempo`는 0.5~2배를 필터 하나로 받으며, 시작이 최대 40ms 앞당겨 들리는 오차가 있다(0.5배 실측).
 - 실제 인자 전체는 문서 03 §3.3의 템플릿이 정본이다. 이 절은 그렇게 하는 이유와 계산 규칙을 정한다.
 - **스트림 선택과 메타데이터 제거**: 모든 출력은 첫 영상·첫 오디오만 담고(`-map 0:v:0 -map 0:a:0? -sn -dn`) 원본의 제목·챕터·태그를 지운다(`-map_metadata -1 -map_chapters -1`). 지우지 않으면 원본 제목과 잘라 낸 부분의 챕터가 결과 파일에 남는다(문서 04 §6 실측). 회전 정보는 스트림 쪽에 있어 유지된다.
 - **화질을 바꾸면 다시 받는다.** S 등급에서 캐시된 소스가 고른 상한보다 크면 재인코딩으로 줄이지 않고 그 화질의 형식을 새로 받는다. "재인코딩 없음"을 지키기 위해서다.
@@ -718,6 +738,7 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
 - 클립 소리의 양 끝은 5ms(240표본) 동안 `afade`로 0에서 올리고 0으로 내린다. 파형 중간에서 잘린 곳의 '딱' 소리를 막는다. 같은 소스를 끊김 없이 이어 붙인 경계(앞 클립의 끝 = 뒤 클립의 시작)에는 넣지 않는다. 길이와 표본 수는 바뀌지 않는다.
 - 중간 파일: MOV 컨테이너, H.264(High) 고품질, GOP `round(2 × NUM / DEN)`프레임, **`-video_track_timescale 120000`**(허용 프레임레이트 8종 `24000/1001`·`24`·`25`·`30000/1001`·`30`·`50`·`60000/1001`·`60` 모두의 프레임 길이가 정확한 정수 틱 `5005`·`5000`·`4800`·`4004`·`4000`·`2400`·`2002`·`2000`으로 나눠지는 최소 공통 타임스케일, 문서 04 §6 실측), PCM 16비트. 모든 클립이 같은 인코더와 파라미터를 써야 Stage C에서 영상 스트림 복사가 가능하다. 인코더는 합본 시작 때 하나로 고정하고 중간에 바꾸지 않는다.
 - Stage C: 작업 폴더 안의 상대 파일명(`clip_000.mov` 형식)과 클립마다 `duration <초>`를 담은 목록 파일로 concat demuxer(`-safe 1`)를 실행하고 `-c:v copy -video_track_timescale 120000 -c:a aac -b:a 192k -movflags +faststart`로 마무리한다. `duration`은 누적 프레임 위치를 소수 6자리 초로 반올림한 값의 차이다. 빼면 FFmpeg가 영상보다 최대 1표본 긴 소리를 클립 길이로 써서 다음 클립의 프레임 간격이 1틱 어긋난다(문서 04 §6.5).
+- **Stage C 챕터**: 클립마다 챕터 하나를 넣는다. 시작은 누적 프레임 수(`TIMEBASE=den/num`), 제목은 클립 이름, 없으면 원본 제목이며 120자(UTF-8 255바이트) 이내로 자른다. 같은 소스가 끊김 없이 이어지고 제목이 같은 연속 클립은 한 챕터다. 챕터가 하나뿐이면 넣지 않는다. `;FFMETADATA1` 파일(`=`·`;`·`#`·`\`·줄바꿈 이스케이프)을 두 번째 입력으로 주고 `-map_chapters 1`로 옮긴다. 이때 `-map_metadata -1`은 챕터 제목까지 지우므로 `-map_metadata:g -1 -map_metadata:s -1`로 파일·스트림 태그만 지운다. 영상은 다시 인코딩하지 않으며 `+faststart`도 그대로다.
 - **인코더 선택**: `libx264`를 우선 쓰고, 없으면 OS 하드웨어·시스템 인코더(macOS `h264_videotoolbox`, Windows `h264_nvenc`/`h264_qsv`/`h264_amf`/`h264_mf`)로 폴백한다. 모두 없으면 `ENCODER_UNAVAILABLE`.
   - **긴 작업은 하드웨어를 먼저 쓴다.** 가로 × 세로 × 프레임 수가 80억(1080p60 약 64초, 4K60 약 16초)을 넘으면 동작이 확인된 `h264_nvenc`를 먼저 쓰고, 실패하면(취소 제외) `libx264`로 처음부터 다시 한다. 합본은 모든 클립을 같은 인코더로 다시 만든다. 다른 하드웨어 인코더는 `libx264`와 속도·크기·화질을 비교하지 않아 먼저 쓰지 않는다.
   - **파일 크기 제한**(`target_size`)은 `libx264`만 쓴다. 비트레이트 = 목표 크기 ÷ 길이에서 소리와 컨테이너 몫을 뺀 값이고, 화질이 무너지지 않게 해상도를 함께 낮춘다. `-preset fast -b:v <V> -maxrate <2V> -bufsize <4V> -pass 1|2`로 2-pass 인코딩한 뒤 실제 크기를 확인하고, 넘으면 비트레이트를 줄여 최대 3번 시도한다.
@@ -779,7 +800,8 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
 | `<config>/settings.json` | 설정(§8.2) | 비밀값 없음 |
 | `<data>/board/board.json`, `board.json.bak` | 보드 정본과 직전 정상본 | §3.4 규칙 |
 | `<data>/journal/<job_id>.json` | Job 저널(§2.3) | 정리 완료 시 삭제 |
-| `<data>/tools.json` | 도구 지문, 기능 프로브·인코더 시험 결과, 마지막 정상 버전 | 지워도 다시 진단해 복구 |
+| `<data>/tools.json` | 도구 지문(샘플 해시 포함), 기능 프로브·인코더 시험 결과, 마지막 정상 버전 | 지워도 다시 진단해 복구 |
+| `<data>/windows.json` | 워크벤치 창의 크기·위치·최대화 상태, 팝업 크기 | 없거나 읽을 수 없거나 이상하면 기본 크기 |
 | `<data>/consent.json` | AI 백엔드 동의 기록(제공사·모델·정책 버전·시각) | 읽을 수 없으면 동의 없음으로 처리 |
 | `<cache>/cache/…` | 문서 03 §7의 모든 캐시·임시 폴더 | 캐시 비우기는 이 폴더 안만 |
 
@@ -796,7 +818,7 @@ Stage C  이어 붙이기     concat demuxer + 영상 스트림 복사 + 오디�
   "autostart": false,
   "shortcut_global": "Ctrl+Alt+C",
   "output_dir": null,
-  "quick_prefs": { "cut": "fast", "quality": "original" },
+  "quick_prefs": { "cut": "fast", "quality": "original", "copy_when_done": false },
   "detect": { "address_bar": true },
   "cookies": { "youtube": null, "tiktok": null, "x": null },
   "tools": {

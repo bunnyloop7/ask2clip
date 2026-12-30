@@ -57,6 +57,8 @@ fn packets(stream: &str, entries: &str) -> Args {
 pub struct MediaInfo {
     /// FFmpeg cannot seek to a frame in such a file. It has to be copied into an MP4 file first.
     pub is_mpeg_ts: bool,
+    /// MKV or WebM.
+    pub is_matroska: bool,
     pub start_us: Option<i64>,
     pub duration_us: Option<i64>,
     pub video: Vec<VideoStream>,
@@ -104,6 +106,7 @@ pub fn read_info(json: &[u8]) -> Option<MediaInfo> {
     let Report { format, streams } = serde_json::from_slice(json).ok()?;
     let mut info = MediaInfo {
         is_mpeg_ts: format.format_name == "mpegts",
+        is_matroska: format.format_name.starts_with("matroska"),
         start_us: micros(&format.start_time),
         duration_us: micros(&format.duration),
         video: Vec::new(),

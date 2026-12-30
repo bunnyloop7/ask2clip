@@ -26,7 +26,11 @@ export type Settings = { schema_version: 1, locale: Locale, onboarding: Onboardi
 
 export type Onboarding = { completed: boolean, responsible_use_version: number, };
 
-export type QuickPrefs = { cut: Cut, quality: Quality, };
+export type QuickPrefs = { cut: Cut, quality: Quality, 
+/**
+ * Put the file of a finished quick export on the clipboard.
+ */
+copy_when_done: boolean, };
 
 export type DetectSettings = { address_bar: boolean, };
 
@@ -56,7 +60,7 @@ export type Crop = { aspect: Aspect,
  */
 position: number, };
 
-export type ExportFormat = "video" | "m4a" | "mp3" | "gif";
+export type ExportFormat = "video" | "m4a" | "mp3" | "gif" | "png";
 
 export type SourceInfo = { source_key: string, platform: Platform, url: string, media_id: string, title: string, channel: string | null, sibling_count: number, duration_ms: number, duration_precision: DurationPrecision, start_hint_ms: number | null, thumb_token: string | null, has_storyboard: boolean, subtitles: Array<SubtitleTrack>, chapters: Array<Chapter>, heatmap: Array<HeatmapPoint> | null, short_edges: Array<number>, has_sdr: boolean, has_hdr: boolean, has_audio: boolean, est_bytes: number | null, 
 /**
@@ -82,7 +86,7 @@ export type OriginalContainer = "mp4" | "mkv";
 
 export type PreviewTier = "S" | "L";
 
-export type Candidate = { source_key: string, title: string, channel: string | null, duration_ms: number | null, thumb_token: string | null, detail: CandidateDetail, error?: AppError, };
+export type Candidate = { source_key: string, title: string, channel: string | null, duration_ms: number | null, view_count?: number, thumb_token: string | null, detail: CandidateDetail, error?: AppError, };
 
 export type CandidateDetail = "none" | "ready" | "failed";
 

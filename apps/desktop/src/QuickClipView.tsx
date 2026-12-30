@@ -5,12 +5,16 @@ import {
   type AppStatus,
   adjustRangeBoundary,
   type Bootstrap,
+  boardRangesOfSource,
+  type ClipEdl,
   CROP_ASPECTS,
   type Crop,
-  type Cue,
   type Cut,
+  chapterClips,
   chapterToRange,
+  type ExportBlock,
   type ExportFormat,
+  exportBarState,
   extractDroppedUrls,
   formatCitation,
   formatTime,
@@ -19,6 +23,7 @@ import {
   isTargetInPreviewWindow,
   isYtDlpOutdated,
   type JobSummary,
+  keepNewest,
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
   matchQuickExportPreset,
@@ -27,6 +32,7 @@ import {
   nextHeatmapPeak,
   nextPlaybackJump,
   nudgeRangeEdge,
+  outputLengthMs,
   PLAYBACK_RATES,
   type PlaybackRate,
   type PreviewWindow,
@@ -36,15 +42,27 @@ import {
   type Quality,
   type QuickExportPreset,
   type QuickExportPresetId,
+  rangeSummary,
+  rememberRange,
+  rememberVideo,
   resolveShortcut,
+  resolveTimeInput,
+  SAVED_SPEEDS,
+  type SavedSpeed,
   SHORT_EDGE_PRESETS,
   type ShortcutTargetKind,
   type SourceInfo,
+  type StartedExport,
   type StoryboardSprite,
+  savedSpeed,
   savesAsMkv,
+  selectionPlaySpan,
   snapRangeToCues,
+  snapRangeToSilences,
+  speedLabel,
   stepFrameMs,
   stepPlaybackRate,
+  supportedLinks,
   TARGET_SIZES,
   type TargetSize,
   type ToolReport,
@@ -54,25 +72,38 @@ import {
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AddClipsButton, type BoardAddHandlers } from './components/AddClipsButton';
 import { CropFrame } from './components/CropFrame';
 import { ErrorAlert } from './components/ErrorAlert';
+import { ExportBar } from './components/ExportBar';
+import { JobAnnouncer } from './components/JobAnnouncer';
 import { JobList } from './components/JobList';
 import type { JobProgressView } from './components/JobStatusCard';
+import { PastedRangesBar, pasteIntoTimeField, usePastedRanges } from './components/PastedRanges';
+import { type RecentVideo, RecentVideoList } from './components/RecentVideoList';
+import { ScenePicture } from './components/ScenePicture';
 import { ShortcutsModal } from './components/ShortcutsModal';
+import { TimeInput } from './components/TimeInput';
 import { TranscriptPanel } from './components/TranscriptPanel';
 import {
   mediaUrlForToken,
   type TimelineProposalMarker,
   type TimelineWaveform,
   TrimTimeline,
+  timeFieldProps,
 } from './components/TrimTimeline';
 import {
   type PreviewReadyEvent,
   type PreviewWaveformEvent,
+  startPlaying,
   useNextPreview,
   usePauseOnClose,
   useStreamWaveform,
 } from './useNextPreview';
+import { useRememberedVolume } from './useRememberedVolume';
+import { useSelectionPlayback } from './useSelectionPlayback';
+import { useSentenceJump } from './useSentenceJump';
+import { useTranscript } from './useTranscript';
 
 interface DetectResult {
   url?: string;
@@ -88,6 +119,23 @@ interface JobProgressEvent {
   bytes?: number | null;
   eta_s?: number | null;
 }
+
+/** What was asked of `quick_export`, not the key frame that a fast cut moved to. */
+interface SentRange {
+  sourceKey: string;
+  url: string;
+  inMs: number;
+  outMs: number;
+  cut: Cut;
+  quality: Quality;
+  format: ExportFormat;
+  targetSize: TargetSize | null;
+  crop: Crop | null;
+  normalizeLoudness: boolean;
+  speedPct: SavedSpeed;
+}
+
+const MAX_SENT_RANGES = 50;
 
 interface QuickClipViewProps {
   bootstrap: Bootstrap;
@@ -129,11 +177,17 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [targetSize, setTargetSize] = useState<TargetSize | null>(null);
   const [crop, setCrop] = useState<Crop | null>(null);
   const [format, setFormat] = useState<ExportFormat>('video');
+  /** Of the saved clip, not of the preview. Not kept with the preferences. */
+  const [speed, setSpeed] = useState<SavedSpeed>(100);
+  /** The supported links that were pasted or dropped together. */
+  const [links, setLinks] = useState<string[]>([]);
   const [playbackRate, setPlaybackRate] = useState<PlaybackRate>(1);
   const [abLoop, setAbLoop] = useState(false);
   const [playing, setPlaying] = useState(false);
   const [currentMs, setCurrentMs] = useState(0);
   const [probingId, setProbingId] = useState<string | null>(null);
+  /** The picture of the video of the lookup `id`. An answer for an older one is not shown. */
+  const [lookupPicture, setLookupPicture] = useState<{ id: string; src: string } | null>(null);
   const [previewToken, setPreviewToken] = useState<string | null>(null);
   const [previewPath, setPreviewPath] = useState<PreviewReadyEvent['path'] | null>(null);
   const [previewWindow, setPreviewWindow] = useState<PreviewWindow | null>(null);
@@ -141,14 +195,17 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [previewLoading, setPreviewLoading] = useState(false);
   const [waveform, setWaveform] = useState<TimelineWaveform | null>(null);
   const [storyboards, setStoryboards] = useState<StoryboardSprite[]>([]);
-  const storyboardRequestRef = useRef('');
+  /** The newest lookup. An older one must not change anything when it ends. */
+  const lookupRef = useRef('');
   const [jobs, setJobs] = useState<JobSummary[]>([]);
   const [jobProgressById, setJobProgressById] = useState<Record<string, JobProgressView>>({});
   const [jobLabels, setJobLabels] = useState<Record<string, string>>({});
+  const [sentRanges, setSentRanges] = useState<Record<string, SentRange>>({});
   const [isYtDlpOld, setIsYtDlpOld] = useState(false);
   const [showTranscript, setShowTranscript] = useState(false);
-  const [transcriptLang, setTranscriptLang] = useState('');
-  const [cues, setCues] = useState<Cue[]>([]);
+  const transcript = useTranscript();
+  const { cues, lang: transcriptLang, load: loadTranscriptForSource } = transcript;
+  const resetTranscript = transcript.reset;
   const [transcriptQuery, setTranscriptQuery] = useState('');
   const [transcriptHits, setTranscriptHits] = useState<Hit[]>([]);
   const [aiIntent, setAiIntent] = useState('');
@@ -156,16 +213,29 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [aiRequestId, setAiRequestId] = useState<string | null>(null);
   const [aiResult, setAiResult] = useState<AiResult | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; opensBoard?: boolean } | null>(null);
+  const [copyWhenDone, setCopyWhenDone] = useState(bootstrap.quick_prefs.copy_when_done);
+  const [autoCopiedJobId, setAutoCopiedJobId] = useState<string | null>(null);
+  /** The export whose result the bar at the bottom shows. */
+  const [lastExport, setLastExport] = useState<StartedExport | null>(null);
+  const [boardEdl, setBoardEdl] = useState<ClipEdl | null>(null);
+  /** A ref, so that the callbacks that save the preferences stay the same. */
+  const copyWhenDoneRef = useRef(bootstrap.quick_prefs.copy_when_done);
+  const lastAddedRef = useRef('');
+  /** One addition after the other, each on the board that the one before has left. */
+  const addQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showChapters, setShowChapters] = useState(false);
+  /** In memory only. */
+  const [recent, setRecent] = useState<readonly RecentVideo[]>([]);
+  const [showRecent, setShowRecent] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
   const [showShortcuts, setShowShortcuts] = useState(false);
 
+  const pastedRanges = usePastedRanges(source);
   const urlInputRef = useRef<HTMLInputElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const sourceRef = useRef<SourceInfo | null>(null);
-  const transcriptLangRef = useRef('');
   const pendingSeekMsRef = useRef<number | null>(null);
   const isScrubbingRef = useRef(false);
   const requestedWindowRef = useRef<PreviewWindow | null>(null);
@@ -180,20 +250,17 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const notStreamableRef = useRef<string | null>(null);
   const nextPreview = useNextPreview();
   usePauseOnClose(videoRef, playWhenLoadedRef);
+  const playerVolume = useRememberedVolume(videoRef);
   useStreamWaveform(
     source,
     previewPath === 'stream' && !playing,
     currentMs,
     activeWaveformJobIdRef,
   );
-  const pendingTranscriptJobIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     sourceRef.current = source;
   }, [source]);
-  useEffect(() => {
-    transcriptLangRef.current = transcriptLang;
-  }, [transcriptLang]);
 
   const inMs = parseTime(startText);
   const outMs = parseTime(endText);
@@ -209,21 +276,53 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const isSound = format === 'm4a' || format === 'mp3';
   const activeTargetSize = isVideo && cut === 'precise' ? targetSize : null;
   const activeCrop = isVideo && cut === 'precise' ? crop : null;
+  const activeSpeed = savedSpeed(format, cut, speed);
   const canNormalize = isSound || (isVideo && cut === 'precise');
+  // The limits are those of the saved file.
+  const clipLengthMs = rangeValid ? outputLengthMs(outMs - inMs, activeSpeed) : 0;
   const isTooLongForTarget =
-    rangeValid && activeTargetSize !== null && outMs - inMs > targetSizeMaxMs(activeTargetSize);
-  const isTooLongForGif = rangeValid && format === 'gif' && outMs - inMs > GIF_MAX_MS;
+    activeTargetSize !== null && clipLengthMs > targetSizeMaxMs(activeTargetSize);
+  const isTooLongForGif = format === 'gif' && clipLengthMs > GIF_MAX_MS;
   const canExportClip = rangeValid && !isTooLongForTarget && !isTooLongForGif;
   const isTooLongForWorkbench = rangeValid && outMs - inMs > MAX_BOARD_CLIP_MS;
   const canSendToWorkbench = rangeValid && !isTooLongForWorkbench;
+
+  const selectionPlayback = useSelectionPlayback({
+    videoRef,
+    pendingSeekMsRef,
+    mediaOriginMs,
+    resetKey: `${source?.source_key} ${inMs} ${outMs} ${abLoop}`,
+    onStopped: setCurrentMs,
+  });
 
   const persistPrefs = useCallback((nextCut: Cut, nextQuality: Quality) => {
     setCut(nextCut);
     setQuality(nextQuality);
     void invoke('quick_prefs_update', {
-      prefs: { cut: nextCut, quality: nextQuality },
+      prefs: { cut: nextCut, quality: nextQuality, copy_when_done: copyWhenDoneRef.current },
     });
   }, []);
+
+  const resetSpeed = useCallback(() => {
+    if (speed === 100) return;
+    setSpeed(100);
+    setPlaybackRate(1);
+  }, [speed]);
+  const chooseCut = useCallback(
+    (next: Cut) => {
+      persistPrefs(next, quality);
+      if (next === 'fast') resetSpeed();
+    },
+    [persistPrefs, quality, resetSpeed],
+  );
+
+  const chooseSpeed = (next: SavedSpeed) => {
+    setSpeed(next);
+    // Only an encoded picture can change its speed.
+    if (next !== 100 && isVideo && cut === 'fast') persistPrefs('precise', quality);
+    // Once, so that another playback speed can be chosen afterwards.
+    setPlaybackRate((next / 100) as PlaybackRate);
+  };
 
   const cancelPendingPreview = useCallback(() => {
     const prevJobId = activePreviewJobIdRef.current;
@@ -285,12 +384,13 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   );
 
   const seekTo = useCallback(
-    (targetMs: number, shouldPlay?: boolean) => {
+    (targetMs: number, shouldPlay?: boolean, keepSelectionStop = false) => {
       if (!source) return;
       const video = videoRef.current;
       const isPlaying = shouldPlay ?? (video !== null && !video.paused);
       const clamped = Math.max(0, Math.min(source.duration_ms, Math.round(targetMs)));
       isScrubbingRef.current = false;
+      if (!keepSelectionStop) selectionPlayback.cancel();
       setCurrentMs(clamped);
       if (
         source.preview_tier === 'L' &&
@@ -334,7 +434,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       playWhenLoadedRef.current = false;
       if (video) {
         video.currentTime = Math.max(0, (clamped - mediaOriginMs) / 1000);
-        if (isPlaying && video.paused) void video.play();
+        if (isPlaying && video.paused) startPlaying(video);
       }
     },
     [
@@ -344,6 +444,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       previewPath,
       previewWindow,
       requestPreview,
+      selectionPlayback,
       showPreview,
       source,
     ],
@@ -360,64 +461,96 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         !isTargetInPreviewWindow(clamped, previewWindow, info.duration_ms)
       ) {
         isScrubbingRef.current = true;
+        selectionPlayback.cancel();
         videoRef.current?.pause();
         setCurrentMs(clamped);
         return;
       }
       seekTo(clamped);
     },
-    [previewWindow, seekTo, source],
+    [previewWindow, seekTo, selectionPlayback, source],
   );
+
+  /** The time of the picture on screen. `currentMs` lags behind a video that plays. */
+  const shownMs = useCallback(() => {
+    const video = videoRef.current;
+    const isPlaying = video !== null && !video.paused;
+    return isPlaying ? mediaOriginMs + video.currentTime * 1000 : currentMs;
+  }, [currentMs, mediaOriginMs]);
 
   const stepFrame = useCallback(
     (delta: -1 | 1) => {
       const info = source;
       if (!info) return;
-      const video = videoRef.current;
-      // `currentMs` lags behind a video that plays.
-      const isPlaying = video !== null && !video.paused;
-      const fromMs = isPlaying ? mediaOriginMs + video.currentTime * 1000 : currentMs;
-      video?.pause();
+      const fromMs = shownMs();
+      videoRef.current?.pause();
       seekTo(stepFrameMs(fromMs, info.fps_milli, delta, info.duration_ms), false);
     },
-    [currentMs, mediaOriginMs, seekTo, source],
+    [seekTo, shownMs, source],
   );
 
-  const loadTranscriptForSource = useCallback(async (info: SourceInfo, langOverride?: string) => {
-    const targetLang = langOverride ?? info.subtitles[0]?.lang ?? '';
-    setTranscriptLang(targetLang);
-    try {
-      const existing = await invoke<Cue[]>('transcript_get', {
-        sourceKey: info.source_key,
-        lang: targetLang,
-        range: null,
-      });
-      setCues(existing);
-      return;
-    } catch {
-      // Fetch when not cached yet.
-    }
-    if (info.subtitles.length === 0) return;
-    try {
-      const jobId = await invoke<string>('fetch_transcripts', {
-        items: [{ source_key: info.source_key, lang: targetLang || null }],
-      });
-      pendingTranscriptJobIdRef.current = jobId;
-    } catch (err: unknown) {
-      setErrorCode(parseAppError(err));
-    }
-  }, []);
+  const playSelection = useCallback(
+    (edge: 'in' | 'out' | null) => {
+      if (!source || inMs === null || outMs === null) return;
+      const span = selectionPlaySpan(inMs, Math.min(outMs, source.duration_ms), edge);
+      if (!span) return;
+      selectionPlayback.cancel();
+      seekTo(span.fromMs, true, true);
+      // With the A-B loop on, the whole selection repeats instead.
+      if (!abLoop || edge !== null) selectionPlayback.start(span.fromMs, span.toMs);
+    },
+    [abLoop, inMs, outMs, seekTo, selectionPlayback, source],
+  );
+
+  const snapToPauses = useMemo(() => {
+    if (!source || !waveform || inMs === null || outMs === null) return null;
+    const snapped = snapRangeToSilences(
+      waveform.silences,
+      inMs,
+      outMs,
+      source.duration_ms,
+      waveform,
+    );
+    if (!snapped) return null;
+    return () => {
+      setStartText(formatTime(snapped.inMs));
+      setEndText(formatTime(snapped.outMs));
+      seekTo(activeHandle === 'in' ? snapped.inMs : snapped.outMs);
+    };
+  }, [activeHandle, inMs, outMs, seekTo, source, waveform]);
+
+  const sentences = useSentenceJump(cues, waveform, seekTo, source?.source_key);
+
+  const applySentOptions = useCallback(
+    (sent: SentRange) => {
+      persistPrefs(sent.cut, sent.quality);
+      setFormat(sent.format);
+      setTargetSize(sent.targetSize);
+      setCrop(sent.crop);
+      setNormalizeLoudness(sent.normalizeLoudness);
+      setSpeed(sent.speedPct);
+      setStartText(formatTime(sent.inMs));
+      setEndText(formatTime(sent.outMs));
+    },
+    [persistPrefs],
+  );
 
   const loadSource = useCallback(
-    async (rawUrl: string) => {
+    async (rawUrl: string, restore?: SentRange | RecentVideo) => {
       const trimmed = rawUrl.trim();
       if (!trimmed) return;
-      const requestId = `req_${Date.now()}`;
+      const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      if (lookupRef.current) {
+        void invoke('request_cancel', { requestId: lookupRef.current });
+      }
+      lookupRef.current = requestId;
+      const isNewest = () => lookupRef.current === requestId;
       setProbingId(requestId);
-      storyboardRequestRef.current = requestId;
       setErrorCode(null);
       setNotice(null);
       setPendingSwitchUrl(null);
+      // The banner about several links belongs to the first of them.
+      setLinks((prev) => (prev[0] === trimmed ? prev : []));
       setPreviewToken(null);
       notStreamableRef.current = null;
       setPreviewPath(null);
@@ -426,30 +559,63 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       activeWaveformJobIdRef.current = null;
       setWaveform(null);
       setStoryboards([]);
-      setCues([]);
+      resetTranscript();
       setTranscriptHits([]);
       setAiPreview(null);
       setAiResult(null);
       pendingSeekMsRef.current = null;
       playWhenLoadedRef.current = false;
       cancelPendingPreview();
+      // Not awaited: the lookup must not wait for the picture.
+      void invoke<string | null>('lookup_picture', { url: trimmed })
+        .then((token) => {
+          if (token && isNewest()) {
+            setLookupPicture({ id: requestId, src: mediaUrlForToken(bootstrap.os, token) });
+          }
+        })
+        .catch(() => {});
       try {
         const info = await invoke<SourceInfo>('probe_source', {
           requestId,
-          url: trimmed,
-          sourceKey: null,
+          url: restore ? null : trimmed,
+          sourceKey: restore?.sourceKey ?? null,
         });
+        if (!isNewest()) return;
+        const draft = restore
+          ? null
+          : await invoke<{ in_ms?: number; out_ms?: number } | null>('quick_draft_get', {
+              sourceKey: info.source_key,
+            });
+        if (!isNewest()) return;
+        if (sourceRef.current?.source_key !== info.source_key) setSpeed(100);
         setSource(info);
+        setLastExport((prev) => (prev?.sourceKey === info.source_key ? prev : null));
+        // A jump in the old video during the lookup may have shown a part of it again.
+        setPreviewToken(null);
+        setPreviewPath(null);
+        setPreviewWindow(null);
+        setMediaOriginMs(0);
+        setWaveform(null);
         setCrop((prev) => prev && { ...prev, position: 500 });
-        setTranscriptLang(info.subtitles[0]?.lang ?? '');
-        const draft = await invoke<{ in_ms?: number; out_ms?: number } | null>('quick_draft_get', {
-          sourceKey: info.source_key,
-        });
-        const initialStart = draft?.in_ms ?? info.start_hint_ms ?? 0;
-        const initialEnd = draft?.out_ms ?? info.duration_ms;
+        const initialStart = restore?.inMs ?? draft?.in_ms ?? info.start_hint_ms ?? 0;
+        const initialEnd = restore?.outMs ?? draft?.out_ms ?? info.duration_ms;
+        // A recent video brings back its range only, not the options.
+        if (restore && 'cut' in restore) applySentOptions(restore);
         setStartText(formatTime(initialStart));
         setEndText(formatTime(initialEnd));
         setCurrentMs(initialStart);
+        setRecent((prev) =>
+          rememberVideo(prev, {
+            sourceKey: info.source_key,
+            url: info.url,
+            title: info.title,
+            channel: info.channel,
+            durationMs: info.duration_ms,
+            thumbToken: info.thumb_token,
+            inMs: initialStart,
+            outMs: initialEnd,
+          }),
+        );
         pendingSeekMsRef.current = initialStart > 0 ? initialStart : null;
         const lWindow =
           info.preview_tier === 'L' ? previewWindowForTarget(initialStart, info.duration_ms) : null;
@@ -457,18 +623,25 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         if (info.preview_tier === 'L' && info.has_storyboard) {
           void invoke<StoryboardSprite[]>('fetch_storyboard', { sourceKey: info.source_key })
             .then((sprites) => {
-              if (storyboardRequestRef.current === requestId) setStoryboards(sprites);
+              if (isNewest()) setStoryboards(sprites);
             })
             .catch(() => {});
         }
       } catch (err: unknown) {
-        setErrorCode(parseAppError(err));
+        if (isNewest()) setErrorCode(parseAppError(err));
       } finally {
-        setProbingId(null);
+        if (isNewest()) setProbingId(null);
       }
     },
-    [cancelPendingPreview, requestPreview],
+    [applySentOptions, bootstrap.os, cancelPendingPreview, requestPreview, resetTranscript],
   );
+
+  // An open panel follows the video. A running lookup still shows the video before it.
+  useEffect(() => {
+    if (showTranscript && source && !probingId && transcript.state.status === 'idle') {
+      void loadTranscriptForSource(source);
+    }
+  }, [loadTranscriptForSource, probingId, showTranscript, source, transcript.state.status]);
 
   const restoreQuickJobs = useCallback(async () => {
     try {
@@ -479,29 +652,80 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     }
   }, []);
 
-  const sendToWorkbench = useCallback(async () => {
+  const sendToWorkbench = useCallback(() => {
     if (!source || !rangeValid || inMs === null || outMs === null) return;
     setErrorCode(null);
+    const key = `${source.source_key} ${inMs} ${outMs}`;
+    const add = async () => {
+      const board = await invoke<{ rev: number; edl: ClipEdl }>('edl_get_board');
+      // The same range again is a slip, unless it has left the board in the meantime.
+      const isRepeat =
+        lastAddedRef.current === key &&
+        boardRangesOfSource(board.edl, source).some(
+          (range) => range.in_ms === inMs && range.out_ms === outMs,
+        );
+      if (!isRepeat) {
+        await invoke('edl_apply_ops', {
+          baseRev: board.rev,
+          ops: [
+            {
+              op: 'add_clip',
+              source: { source_key: source.source_key },
+              in_ms: inMs,
+              out_ms: outMs,
+              label: null,
+              before_clip_id: null,
+            },
+          ],
+        });
+        lastAddedRef.current = key;
+      }
+      const count = board.edl.clips.length + (isRepeat ? 0 : 1);
+      setNotice({ text: `${t.boardAdded} ${count}`, opensBoard: true });
+    };
+    addQueueRef.current = addQueueRef.current
+      .then(add)
+      .catch((err: unknown) => setErrorCode(parseAppError(err)));
+  }, [inMs, outMs, rangeValid, source, t.boardAdded]);
+
+  const boardAdd: BoardAddHandlers = {
+    onAdded: (message) => setNotice({ text: message, opensBoard: true }),
+    onError: (err) => setErrorCode(parseAppError(err)),
+    enqueue: (add) => {
+      addQueueRef.current = addQueueRef.current.then(add);
+    },
+  };
+
+  const chapterBoardClips = useMemo(
+    () => (source ? chapterClips(source.chapters, source.duration_ms) : []),
+    [source],
+  );
+
+  const savePicture = useCallback(async () => {
+    if (!source) return;
+    // Rounded down, apart from the error of the player's seconds.
+    const atMs = Math.max(0, Math.min(source.duration_ms, Math.floor(shownMs() + 0.01)));
+    setErrorCode(null);
+    setNotice(null);
     try {
-      const board = await invoke<{ rev: number }>('edl_get_board');
-      await invoke('edl_apply_ops', {
-        baseRev: board.rev,
-        ops: [
-          {
-            op: 'add_clip',
-            source: { source_key: source.source_key },
-            in_ms: inMs,
-            out_ms: outMs,
-            label: null,
-            before_clip_id: null,
-          },
-        ],
+      const jobId = await invoke<string>('quick_export', {
+        idempotencyKey: `qe_${source.source_key}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+        sourceKey: source.source_key,
+        range: null,
+        quality,
+        cut,
+        normalizeLoudness: false,
+        targetSize: null,
+        crop: activeCrop,
+        format: 'png' satisfies ExportFormat,
+        atMs,
       });
-      await invoke('window_open_workbench', { route: 'board' });
+      setJobLabels((prev) => ({ ...prev, [jobId]: `${source.title} · ${formatTime(atMs)}` }));
+      setLastExport({ jobId, sourceKey: source.source_key });
     } catch (err: unknown) {
       setErrorCode(parseAppError(err));
     }
-  }, [inMs, outMs, rangeValid, source]);
+  }, [activeCrop, cut, quality, shownMs, source]);
 
   const startExport = useCallback(
     async (fullVideo: boolean) => {
@@ -521,17 +745,37 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           targetSize: fullVideo ? null : activeTargetSize,
           crop: fullVideo ? null : activeCrop,
           format: fullVideo ? 'video' : format,
+          speedPct: fullVideo || activeSpeed === 100 ? null : activeSpeed,
         });
+        if (!fullVideo && inMs !== null && outMs !== null) {
+          const sent: SentRange = {
+            sourceKey: source.source_key,
+            url: source.url,
+            inMs,
+            outMs,
+            cut,
+            quality,
+            format,
+            targetSize: activeTargetSize,
+            crop: activeCrop,
+            normalizeLoudness: canNormalize && normalizeLoudness,
+            speedPct: activeSpeed,
+          };
+          setSentRanges((prev) => keepNewest(prev, jobId, sent, MAX_SENT_RANGES));
+        }
+        const speedPart = activeSpeed === 100 ? '' : ` · ${speedLabel(activeSpeed)}`;
         const range = fullVideo
           ? t.exportFull
-          : `${formatTime(inMs ?? 0)}–${formatTime(outMs ?? 0)}`;
+          : `${formatTime(inMs ?? 0)}–${formatTime(outMs ?? 0)}${speedPart}`;
         setJobLabels((prev) => ({ ...prev, [jobId]: `${source.title} · ${range}` }));
+        setLastExport({ jobId, sourceKey: source.source_key });
       } catch (err: unknown) {
         setErrorCode(parseAppError(err));
       }
     },
     [
       activeCrop,
+      activeSpeed,
       activeTargetSize,
       canNormalize,
       cut,
@@ -577,17 +821,83 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     [loadSource],
   );
 
-  const hideQuick = useCallback(() => {
+  const saveDraft = useCallback(() => {
     if (source && inMs !== null && outMs !== null) {
       void invoke('quick_draft_save', {
         sourceKey: source.source_key,
         draft: { in_ms: inMs, out_ms: outMs },
       });
     }
+  }, [source, inMs, outMs]);
+
+  const hideQuick = useCallback(() => {
+    saveDraft();
     playWhenLoadedRef.current = false;
+    selectionPlayback.cancel();
     videoRef.current?.pause();
     void invoke('window_hide_quick');
-  }, [source, inMs, outMs]);
+  }, [saveDraft, selectionPlayback]);
+
+  const adjustRange = (jobId: string) => {
+    const sent = sentRanges[jobId];
+    if (!sent) return;
+    saveDraft();
+    setUrlInput(sent.url);
+    setPendingSwitchUrl(null);
+    // A running lookup has already cleared the preview and would replace the range.
+    if (!probingId && source?.source_key === sent.sourceKey) {
+      applySentOptions(sent);
+      seekTo(sent.inMs);
+    } else {
+      void loadSource(sent.url, sent);
+    }
+  };
+
+  useEffect(() => {
+    if (!source || !rangeValid || inMs === null || outMs === null) return;
+    setRecent((prev) => rememberRange(prev, source.source_key, inMs, outMs));
+  }, [source, rangeValid, inMs, outMs]);
+
+  const openRecent = (video: RecentVideo) => {
+    saveDraft();
+    setShowRecent(false);
+    setUrlInput(video.url);
+    setPendingSwitchUrl(null);
+    void loadSource(video.url, video);
+  };
+
+  const clearRecent = () => {
+    setRecent([]);
+    setShowRecent(false);
+  };
+
+  // The video that is open is not offered, unless another one is being looked up.
+  const offeredRecent = recent.filter(
+    (video) => probingId !== null || video.sourceKey !== source?.source_key,
+  );
+
+  const retryJob = async (jobId: string) => {
+    // Before the call, so that an error of the new job is not cleared.
+    setErrorCode(null);
+    try {
+      const retried = await invoke<{ job_id: string }>('job_retry_failed', {
+        idempotencyKey: `retry_${jobId}_${Date.now()}`,
+        jobId,
+      });
+      setJobLabels((prev) => {
+        const label = prev[jobId];
+        return label ? { ...prev, [retried.job_id]: label } : prev;
+      });
+      setSentRanges((prev) => {
+        const sent = prev[jobId];
+        return sent ? keepNewest(prev, retried.job_id, sent, MAX_SENT_RANGES) : prev;
+      });
+      const sourceKey = sentRanges[jobId]?.sourceKey ?? source?.source_key;
+      if (sourceKey) setLastExport({ jobId: retried.job_id, sourceKey });
+    } catch (err: unknown) {
+      setErrorCode(parseAppError(err));
+    }
+  };
 
   const requestQuickAiPreview = useCallback(
     async (excludeInspected: boolean) => {
@@ -645,6 +955,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         start_ms: event.payload.start_ms,
         end_ms: event.payload.end_ms,
         peaks: event.payload.peaks,
+        silences: event.payload.silences,
       });
     });
     const unlistenJob = listen<JobSummary>('job://state', (event) => {
@@ -652,22 +963,6 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         setJobs((prev) => upsertJob(prev, event.payload));
         if (event.payload.error) {
           setErrorCode(event.payload.error.code);
-        }
-      } else if (
-        event.payload.kind === 'transcripts' &&
-        event.payload.job_id === pendingTranscriptJobIdRef.current &&
-        event.payload.state === 'COMPLETED'
-      ) {
-        pendingTranscriptJobIdRef.current = null;
-        const current = sourceRef.current;
-        if (current) {
-          void invoke<Cue[]>('transcript_get', {
-            sourceKey: current.source_key,
-            lang: transcriptLangRef.current,
-            range: null,
-          })
-            .then((loaded) => setCues(loaded))
-            .catch(() => {});
         }
       } else if (
         event.payload.kind === 'preview' &&
@@ -678,11 +973,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         previewPendingRef.current = false;
         requestedWindowRef.current = null;
         pendingSeekMsRef.current = null;
+        selectionPlayback.cancel();
         setPreviewLoading(false);
         if (event.payload.state !== 'CANCELLED' && event.payload.error) {
           setErrorCode(event.payload.error.code);
         }
       }
+    });
+    const unlistenCopied = listen<{ job_id: string }>('job://copied', (event) => {
+      setAutoCopiedJobId(event.payload.job_id);
     });
     const unlistenProg = listen<JobProgressEvent>('job://progress', (event) => {
       setJobProgressById((prev) => ({
@@ -715,16 +1014,38 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       void unlistenWaveform.then((fn) => fn());
       void unlistenJob.then((fn) => fn());
       void unlistenProg.then((fn) => fn());
+      void unlistenCopied.then((fn) => fn());
       void unlistenDoctor.then((fn) => fn());
       void unlistenAi.then((fn) => fn());
     };
-  }, [restoreQuickJobs, runDetect, showPreview]);
+  }, [restoreQuickJobs, runDetect, selectionPlayback, showPreview]);
 
   useEffect(() => {
     if (videoRef.current) {
       videoRef.current.playbackRate = playbackRate;
     }
   }, [playbackRate]);
+
+  const nudge = useCallback(
+    (edge: 'in' | 'out', deltaMs: number) => {
+      if (!source || inMs === null || outMs === null) return;
+      const next = nudgeRangeEdge(inMs, outMs, edge, deltaMs, source.duration_ms);
+      setStartText(formatTime(next.inMs));
+      setEndText(formatTime(next.outMs));
+      seekTo(edge === 'in' ? next.inMs : next.outMs);
+    },
+    [inMs, outMs, seekTo, source],
+  );
+
+  const applyTimeEdit = (edge: 'in' | 'out', text: string) => {
+    if (!source) return;
+    const durationMs = source.duration_ms;
+    const next = resolveTimeInput(text, { edge, inMs, outMs, durationMs });
+    if (!next) return;
+    setStartText(formatTime(next.inMs));
+    setEndText(formatTime(next.outMs));
+    seekTo(edge === 'in' ? next.inMs : next.outMs);
+  };
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -745,6 +1066,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       );
       if (!action) return;
       event.preventDefault();
+      // A held key must not export, add or save over and over.
+      if (
+        event.repeat &&
+        (action.kind === 'export_now' ||
+          action.kind === 'send_to_workbench' ||
+          action.kind === 'save_picture')
+      ) {
+        return;
+      }
       switch (action.kind) {
         case 'close_quick':
           if (showShortcuts) {
@@ -763,7 +1093,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           setPlaybackRate((prev) => stepPlaybackRate(prev, action.delta));
           break;
         case 'toggle_cut_mode':
-          if (isVideo) persistPrefs(cut === 'fast' ? 'precise' : 'fast', quality);
+          if (isVideo) chooseCut(cut === 'fast' ? 'precise' : 'fast');
           break;
         case 'set_in':
           setActiveHandle('in');
@@ -773,29 +1103,28 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           setActiveHandle('out');
           setEndText(formatTime(Math.round(currentMs)));
           break;
-        case 'nudge_handle': {
-          if (!source || inMs === null || outMs === null) break;
-          const next = nudgeRangeEdge(
-            inMs,
-            outMs,
-            activeHandle,
-            action.deltaMs,
-            source.duration_ms,
-          );
-          setStartText(formatTime(next.inMs));
-          setEndText(formatTime(next.outMs));
-          seekTo(activeHandle === 'in' ? next.inMs : next.outMs);
+        case 'nudge_handle':
+          nudge(activeHandle, action.deltaMs);
           break;
-        }
         case 'toggle_play': {
           const el = videoRef.current;
           if (!el) break;
+          selectionPlayback.cancel();
           if (previewPendingRef.current && pendingSeekMsRef.current !== null) {
             playWhenLoadedRef.current = !playWhenLoadedRef.current;
-          } else if (el.paused) void el.play();
+          } else if (el.paused) startPlaying(el);
           else el.pause();
           break;
         }
+        case 'play_selection':
+          playSelection(action.edgeOnly ? activeHandle : null);
+          break;
+        case 'snap_to_pauses':
+          snapToPauses?.();
+          break;
+        case 'jump_sentence':
+          sentences.jump(shownMs(), action.direction);
+          break;
         case 'seek':
           seekTo(currentMs + action.deltaMs);
           break;
@@ -806,7 +1135,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           if (canExportClip) void startExport(false);
           break;
         case 'send_to_workbench':
-          if (canSendToWorkbench) void sendToWorkbench();
+          if (canSendToWorkbench) sendToWorkbench();
+          break;
+        case 'save_picture':
+          void savePicture();
           break;
         default:
           break;
@@ -822,15 +1154,18 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     currentMs,
     cut,
     hideQuick,
-    inMs,
     isVideo,
-    outMs,
-    persistPrefs,
-    quality,
+    nudge,
+    chooseCut,
+    playSelection,
     seekTo,
+    selectionPlayback,
     sendToWorkbench,
+    sentences.jump,
+    shownMs,
+    savePicture,
+    snapToPauses,
     showShortcuts,
-    source,
     startExport,
     stepFrame,
   ]);
@@ -840,7 +1175,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     const text = formatCitation(source, inMs ?? currentMs);
     if (!text) return;
     await navigator.clipboard.writeText(text);
-    setNotice(t.citationCopied);
+    setNotice({ text: t.citationCopied });
   };
 
   const jumpPeak = (direction: -1 | 1) => {
@@ -863,9 +1198,29 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     [aiResult, source],
   );
 
+  const sourceKey = source?.source_key;
+  useEffect(() => {
+    if (!sourceKey) return;
+    const loadBoard = () =>
+      void invoke<{ edl: ClipEdl }>('edl_get_board')
+        .then((view) => setBoardEdl(view.edl))
+        // Without the board, there are just no marks.
+        .catch(() => setBoardEdl(null));
+    loadBoard();
+    const unlistenBoard = listen('edl://changed', loadBoard);
+    return () => {
+      void unlistenBoard.then((fn) => fn());
+    };
+  }, [sourceKey]);
+
+  const boardMarks = useMemo(
+    () => (source && boardEdl ? boardRangesOfSource(boardEdl, source) : []),
+    [boardEdl, source],
+  );
+
   useEffect(() => {
     if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 3500);
+    const timer = window.setTimeout(() => setNotice(null), notice.opensBoard ? 6000 : 3500);
     return () => window.clearTimeout(timer);
   }, [notice]);
 
@@ -873,7 +1228,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const showMkvWarning = isVideo && isMkv;
   const qualityValue = quality === 'original' ? 'original' : String(quality.max_short_edge);
   const quickCoverage = aiResult?.coverage?.[0];
-  const hasAdvancedActive = activeTargetSize !== null || (canNormalize && normalizeLoudness);
+  const hasAdvancedActive =
+    activeTargetSize !== null || activeSpeed !== 100 || (canNormalize && normalizeLoudness);
   const activePresetId = isVideo ? matchQuickExportPreset(cut, quality, targetSize) : null;
   const presetLabel = (id: QuickExportPresetId): string => {
     switch (id) {
@@ -889,6 +1245,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   };
   const applyPreset = (preset: QuickExportPreset) => {
     persistPrefs(preset.cut, preset.quality);
+    if (preset.cut === 'fast') resetSpeed();
     setTargetSize(preset.targetSize);
     setFormat('video');
   };
@@ -901,14 +1258,27 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           ? t.detectViaManual
           : null;
 
+  const pasteTimes = (event: React.ClipboardEvent) =>
+    pasteIntoTimeField(
+      event,
+      (nextIn, nextOut) => {
+        if (!source) return;
+        setStartText(formatTime(nextIn));
+        setEndText(formatTime(Math.min(nextOut, source.duration_ms)));
+      },
+      pastedRanges.offer,
+    );
+
   const handleDropUrl = (event: React.DragEvent<HTMLElement>) => {
     event.preventDefault();
     setIsDragOver(false);
     const raw =
       event.dataTransfer.getData('text/uri-list') || event.dataTransfer.getData('text/plain');
-    const urls = extractDroppedUrls(raw, 1);
-    const dropped = urls[0];
+    const found = supportedLinks(raw);
+    // Without a supported link the first one is opened, which then says why it cannot be.
+    const dropped = found[0] ?? extractDroppedUrls(raw, 1)[0];
     if (!dropped) return;
+    setLinks(found);
     if (sourceRef.current && sourceRef.current.url !== dropped.replace(/[?&]t=\d+$/i, '')) {
       setPendingSwitchUrl(dropped);
       return;
@@ -920,9 +1290,13 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   /** Keeps the shown time, the loop and the parts of a long video in step with the player. */
   const followPlayback = (video: HTMLVideoElement, hasEnded = false) => {
     if (!source || pendingSeekMsRef.current !== null || isScrubbingRef.current) return;
+    if (selectionPlayback.stopIfReached(video)) return;
     const ms = mediaOriginMs + Math.round(video.currentTime * 1000);
     setCurrentMs(ms);
-    const loop = abLoop && inMs !== null && outMs !== null ? { in_ms: inMs, out_ms: outMs } : null;
+    const loop =
+      abLoop && !selectionPlayback.isActive() && inMs !== null && outMs !== null
+        ? { in_ms: inMs, out_ms: outMs }
+        : null;
     // `onEnded` follows and knows whether the video was playing.
     if (video.ended && !hasEnded) return;
     if (!hasEnded && loop) {
@@ -935,7 +1309,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     const jump = nextPlaybackJump(ms, previewWindow, source.duration_ms, loop);
     if (!jump) return;
     if (hasEnded || (ms >= jump.atMs && !video.paused)) {
-      seekTo(jump.targetMs, true);
+      seekTo(jump.targetMs, true, true);
     } else if (
       !video.paused &&
       jump.window &&
@@ -944,6 +1318,58 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       nextPreview.prepare(source.source_key, jump.window, previewPath === 'proxy');
     }
   };
+
+  const cancelJob = (jobId: string) => void invoke('job_cancel', { jobId });
+  const revealJob = (jobId: string) => void invoke('job_reveal_output', { jobId });
+  const copyJob = (jobId: string) =>
+    invoke('job_copy_output', { jobId }).then(
+      () => true,
+      (err: unknown) => {
+        setErrorCode(parseAppError(err));
+        return false;
+      },
+    );
+  const bar =
+    source &&
+    exportBarState({
+      rangeValid,
+      isTooLongForTarget,
+      isTooLongForGif,
+      jobs,
+      last: lastExport,
+      sourceKey: source.source_key,
+    });
+  const blockReasons: Record<ExportBlock, string> = {
+    invalid_range: t.barInvalidRange,
+    too_long_for_size: activeTargetSize
+      ? `${t.barTooLongForSize} ${formatTime(targetSizeMaxMs(activeTargetSize))}`
+      : '',
+    too_long_for_gif: t.barTooLongForGif,
+  };
+  const toast = notice && (
+    <div className="toast-bar" role="status">
+      <span>{notice.text}</span>
+      <div className="row row-tight">
+        {notice.opensBoard && (
+          <button
+            type="button"
+            className="btn-sm"
+            onClick={() => void invoke('window_open_workbench', { route: 'board' })}
+          >
+            {t.quickOpenWorkbench}
+          </button>
+        )}
+        <button
+          type="button"
+          className="btn-ghost btn-sm"
+          aria-label={t.dismissNotice}
+          onClick={() => setNotice(null)}
+        >
+          ×
+        </button>
+      </div>
+    </div>
+  );
 
   return (
     <main
@@ -1041,6 +1467,39 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         </div>
       )}
 
+      {links.length > 1 && (
+        <div className="banner">
+          <span role="status">{t.severalLinks.replace('{n}', String(links.length))}</span>
+          <div className="row">
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              onClick={() => {
+                setLinks([]);
+                void invoke('window_open_workbench', { route: 'board', urls: links }).catch(
+                  (err: unknown) => setErrorCode(parseAppError(err)),
+                );
+              }}
+            >
+              {t.openAllInWorkbench}
+            </button>
+            <button type="button" className="btn-sm" onClick={() => setLinks([])}>
+              {t.close}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {pastedRanges.pasted && (
+        <PastedRangesBar
+          key={pastedRanges.pasted.id}
+          pasted={pastedRanges.pasted}
+          t={t}
+          onDismiss={pastedRanges.dismiss}
+          {...boardAdd}
+        />
+      )}
+
       <form
         className="row"
         onSubmit={(event) => {
@@ -1061,10 +1520,11 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               (input.selectionStart === 0 && input.selectionEnd === input.value.length);
             if (!replacesAll) return;
             const pasted = event.clipboardData.getData('text/plain');
-            const urls = extractDroppedUrls(pasted, 1);
-            const single = urls[0];
+            const found = supportedLinks(pasted);
+            const single = found[0] ?? extractDroppedUrls(pasted, 1)[0];
             if (!single) return;
             event.preventDefault();
+            setLinks(found);
             setUrlInput(single);
             if (probingId) return;
             const cleanSingle = single.replace(/[?&]t=\d+$/i, '');
@@ -1077,6 +1537,19 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           placeholder={t.urlPlaceholder}
           aria-label={t.urlPlaceholder}
         />
+        {source && offeredRecent.length > 0 && (
+          <button
+            type="button"
+            className={`pill-btn ${showRecent ? 'pill-active' : ''}`}
+            tabIndex={0}
+            aria-expanded={showRecent}
+            aria-label={t.recentVideos}
+            title={t.recentVideos}
+            onClick={() => setShowRecent((prev) => !prev)}
+          >
+            &#9662;
+          </button>
+        )}
         <button type="button" onClick={() => void runDetect(false)}>
           {t.detectUrl}
         </button>
@@ -1095,6 +1568,18 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         )}
       </form>
 
+      {source && showRecent && offeredRecent.length > 0 && (
+        <section className="card">
+          <RecentVideoList
+            os={bootstrap.os}
+            videos={offeredRecent}
+            t={t}
+            onOpen={openRecent}
+            onClear={clearRecent}
+          />
+        </section>
+      )}
+
       {errorCode && (
         <ErrorAlert
           code={errorCode}
@@ -1102,26 +1587,31 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           isYtDlpOld={isYtDlpOld}
           t={t}
           onOpenDoctor={openDoctor}
+          onOpenGetStarted={() => void invoke('window_open_workbench', { route: 'onboarding' })}
         />
       )}
-      {notice && (
-        <div className="toast-bar" role="status">
-          <span>{notice}</span>
-          <button
-            type="button"
-            className="btn-ghost btn-sm"
-            aria-label={t.dismissNotice}
-            onClick={() => setNotice(null)}
-          >
-            ×
-          </button>
-        </div>
-      )}
+      {!source && toast}
 
       {probingId && (
         <section className="loading-card" aria-busy="true">
           <div className="header-row">
-            <span className="muted">{t.probingSource}</span>
+            <div className="row">
+              <span className="muted">{t.probingSource}</span>
+              {/* Keeps its size without a picture, so that nothing moves when one arrives. */}
+              <div className="loading-picture">
+                {lookupPicture?.id === probingId && (
+                  <img
+                    src={lookupPicture.src}
+                    alt=""
+                    hidden
+                    // An unknown id has a grey placeholder that is 120 pixels wide.
+                    onLoad={(event) => {
+                      event.currentTarget.hidden = event.currentTarget.naturalWidth <= 120;
+                    }}
+                  />
+                )}
+              </div>
+            </div>
             <button
               type="button"
               className="btn-sm btn-danger"
@@ -1150,6 +1640,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               {t.quickOpenWorkbench}
             </button>
           </div>
+          {recent.length > 0 && (
+            <RecentVideoList
+              os={bootstrap.os}
+              videos={recent}
+              t={t}
+              onOpen={openRecent}
+              onClear={clearRecent}
+            />
+          )}
         </section>
       )}
 
@@ -1172,7 +1671,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
 
           <div className="crop-stage">
             <video
-              ref={videoRef}
+              ref={playerVolume.playerRef}
+              onVolumeChange={playerVolume.onVolumeChange}
               className="player"
               controls
               src={previewToken ? mediaUrlForToken(bootstrap.os, previewToken) : undefined}
@@ -1183,7 +1683,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 wasPlayingRef.current = true;
                 setPlaying(true);
               }}
+              onSeeking={(event) => selectionPlayback.handleSeeking(event.currentTarget)}
               onPause={(event) => {
+                selectionPlayback.handlePause(event.currentTarget);
                 if (!event.currentTarget.ended) wasPlayingRef.current = false;
                 setPlaying(false);
               }}
@@ -1201,11 +1703,12 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                   source.preview_tier !== 'L' ||
                   isTargetInPreviewWindow(target, previewWindow, source.duration_ms)
                 ) {
+                  selectionPlayback.expectSeek(target);
                   event.currentTarget.currentTime = Math.max(0, (target - mediaOriginMs) / 1000);
                   pendingSeekMsRef.current = null;
                   if (playWhenLoadedRef.current) {
                     playWhenLoadedRef.current = false;
-                    void event.currentTarget.play();
+                    startPlaying(event.currentTarget);
                   }
                 }
               }}
@@ -1237,6 +1740,19 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             >
               <track kind="captions" />
             </video>
+            <ScenePicture
+              os={bootstrap.os}
+              t={t}
+              videoRef={videoRef}
+              pendingSeekMsRef={pendingSeekMsRef}
+              sourceKey={source.source_key}
+              mediaToken={previewToken}
+              sprites={storyboards}
+              atMs={currentMs}
+              isPreparing={previewLoading}
+              isScrubbingOutside={isScrubbingRef.current}
+              isPlaying={playing}
+            />
             {activeCrop && (
               <CropFrame
                 videoRef={videoRef}
@@ -1255,12 +1771,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             inMs={inMs ?? 0}
             outMs={outMs ?? source.duration_ms}
             activeHandle={activeHandle}
+            locale={bootstrap.locale}
+            onNudge={nudge}
             heatmap={source.heatmap}
             waveform={waveform}
             chapters={source.chapters}
             previewWindow={previewPath === 'stream' ? null : previewWindow}
             storyboards={storyboards}
             markers={timelineMarkers}
+            boardMarks={boardMarks}
             t={t}
             onActiveHandleChange={setActiveHandle}
             onSeek={seekTo}
@@ -1278,10 +1797,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               setEndText(formatTime(Math.round(currentMs)));
             }}
             onStepFrame={stepFrame}
-            onPlaySelection={() => {
-              if (inMs === null) return;
-              seekTo(inMs, true);
-            }}
+            onPlaySelection={() => playSelection(null)}
+            onSnapToPauses={snapToPauses}
+            keyNotice={sentences.isMissed ? t.sentenceNone : null}
             onMarkerClick={(marker) => {
               setStartText(formatTime(marker.in_ms));
               setEndText(formatTime(marker.out_ms));
@@ -1304,6 +1822,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 ))}
               </select>
             </label>
+            <button
+              type="button"
+              className="pill-btn"
+              title={`${t.savePicture} (F)`}
+              onClick={() => void savePicture()}
+            >
+              {t.savePicture}
+            </button>
             <button
               type="button"
               className={`pill-btn ${abLoop ? 'pill-active' : ''}`}
@@ -1335,13 +1861,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               <button
                 type="button"
                 className={`pill-btn ${showTranscript ? 'pill-active' : ''}`}
-                onClick={() => {
-                  const nextOpen = !showTranscript;
-                  setShowTranscript(nextOpen);
-                  if (nextOpen && cues.length === 0) {
-                    void loadTranscriptForSource(source);
-                  }
-                }}
+                onClick={() => setShowTranscript((prev) => !prev)}
               >
                 {t.transcriptSection}
               </button>
@@ -1369,21 +1889,39 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               <div className="row wrap">
                 <label className="row row-tight">
                   <span className="field-label">{t.startTime}</span>
-                  <input
-                    className="mono time-input"
+                  <TimeInput
+                    {...timeFieldProps(
+                      'in',
+                      inMs,
+                      source.duration_ms,
+                      bootstrap.locale,
+                      setActiveHandle,
+                      nudge,
+                    )}
+                    title={t.timeInputHint}
                     value={startText}
-                    onFocus={() => setActiveHandle('in')}
-                    onChange={(e) => setStartText(e.target.value)}
+                    onText={setStartText}
+                    onEdit={(text) => applyTimeEdit('in', text)}
+                    onPaste={pasteTimes}
                   />
                 </label>
                 <span className="muted">–</span>
                 <label className="row row-tight">
                   <span className="field-label">{t.endTime}</span>
-                  <input
-                    className="mono time-input"
+                  <TimeInput
+                    {...timeFieldProps(
+                      'out',
+                      outMs,
+                      source.duration_ms,
+                      bootstrap.locale,
+                      setActiveHandle,
+                      nudge,
+                    )}
+                    title={t.timeInputHint}
                     value={endText}
-                    onFocus={() => setActiveHandle('out')}
-                    onChange={(e) => setEndText(e.target.value)}
+                    onText={setEndText}
+                    onEdit={(text) => applyTimeEdit('out', text)}
+                    onPaste={pasteTimes}
                   />
                 </label>
               </div>
@@ -1400,128 +1938,95 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                   <option value="mp3">{t.formatSound} · MP3</option>
                   <option value="gif">GIF</option>
                 </select>
-                {format !== 'gif' && (
-                  <button
-                    type="button"
-                    className={`pill-btn ${showAdvanced ? 'pill-active' : ''}`}
-                    onClick={() => setShowAdvanced((prev) => !prev)}
-                  >
-                    {t.quickOptionsToggle}
-                    {hasAdvancedActive && <span className="dot-indicator" />}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className={`pill-btn ${showAdvanced ? 'pill-active' : ''}`}
+                  onClick={() => setShowAdvanced((prev) => !prev)}
+                >
+                  {t.quickOptionsToggle}
+                  {hasAdvancedActive && <span className="dot-indicator" />}
+                </button>
               </div>
             </div>
 
             {!rangeValid && <p className="warn">{t.invalidRange}</p>}
 
-            <div className="header-row wrap">
-              {isVideo ? (
-                <div className="row wrap">
-                  <fieldset
-                    className="segmented"
-                    aria-label={t.cutMode}
-                    title={`${t.shortcutToggleCut} (C)`}
-                  >
-                    <button
-                      type="button"
-                      className={`segmented-btn ${cut === 'fast' ? 'segmented-active' : ''}`}
-                      onClick={() => persistPrefs('fast', quality)}
-                    >
-                      {t.cutFast}
-                    </button>
-                    <button
-                      type="button"
-                      className={`segmented-btn ${cut === 'precise' ? 'segmented-active' : ''}`}
-                      onClick={() => persistPrefs('precise', quality)}
-                    >
-                      {t.cutPrecise}
-                    </button>
-                  </fieldset>
-                  <select
-                    aria-label={t.quality}
-                    value={qualityValue}
-                    onChange={(event) => {
-                      const raw = event.target.value;
-                      const next: Quality =
-                        raw === 'original'
-                          ? 'original'
-                          : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
-                      persistPrefs(cut, next);
-                    }}
-                  >
-                    <option value="original">{t.qualityOriginal}</option>
-                    {SHORT_EDGE_PRESETS.map((edge) => (
-                      <option key={edge} value={String(edge)}>
-                        {edge}p
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    aria-label={t.crop}
-                    title={cut === 'precise' ? t.crop : t.cropNeedsPrecise}
-                    disabled={cut !== 'precise'}
-                    value={activeCrop?.aspect ?? 'none'}
-                    onChange={(event) => {
-                      const aspect = CROP_ASPECTS.find((name) => name === event.target.value);
-                      setCrop(aspect ? { aspect, position: crop?.position ?? 500 } : null);
-                    }}
-                  >
-                    <option value="none">{t.cropNone}</option>
-                    {CROP_ASPECTS.map((aspect) => (
-                      <option key={aspect} value={aspect}>
-                        {aspect}
-                      </option>
-                    ))}
-                  </select>
-                  {activeCrop && (
-                    <input
-                      type="range"
-                      min={0}
-                      max={1000}
-                      step={10}
-                      aria-label={t.cropPosition}
-                      title={t.cropPosition}
-                      value={activeCrop.position}
-                      onChange={(event) =>
-                        setCrop({ ...activeCrop, position: Number(event.target.value) })
-                      }
-                    />
-                  )}
-                </div>
-              ) : (
-                <p className="muted">{isSound ? t.formatSoundHint : t.formatGifHint}</p>
-              )}
-
+            {isVideo ? (
               <div className="row wrap">
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={!canExportClip}
-                  title={`${t.exportClip} (${bootstrap.os === 'macos' ? '⌘' : 'Ctrl'}+Enter)`}
-                  onClick={() => void startExport(false)}
+                <fieldset
+                  className="segmented"
+                  aria-label={t.cutMode}
+                  title={`${t.shortcutToggleCut} (C)`}
                 >
-                  {t.exportClip}
-                </button>
-                <button
-                  type="button"
-                  disabled={!canSendToWorkbench}
-                  title={isTooLongForWorkbench ? t.boardClipTooLong : `${t.sendToWorkbench} (W)`}
-                  onClick={() => void sendToWorkbench()}
-                >
-                  {t.sendToWorkbench}
-                </button>
-                {isVideo && (
                   <button
                     type="button"
-                    className="btn-ghost"
-                    onClick={() => void startExport(true)}
+                    className={`segmented-btn ${cut === 'fast' ? 'segmented-active' : ''}`}
+                    onClick={() => chooseCut('fast')}
                   >
-                    {t.exportFull}
+                    {t.cutFast}
                   </button>
+                  <button
+                    type="button"
+                    className={`segmented-btn ${cut === 'precise' ? 'segmented-active' : ''}`}
+                    onClick={() => chooseCut('precise')}
+                  >
+                    {t.cutPrecise}
+                  </button>
+                </fieldset>
+                <select
+                  aria-label={t.quality}
+                  value={qualityValue}
+                  onChange={(event) => {
+                    const raw = event.target.value;
+                    const next: Quality =
+                      raw === 'original'
+                        ? 'original'
+                        : { max_short_edge: Number(raw) as 2160 | 1440 | 1080 | 720 | 480 };
+                    persistPrefs(cut, next);
+                  }}
+                >
+                  <option value="original">{t.qualityOriginal}</option>
+                  {SHORT_EDGE_PRESETS.map((edge) => (
+                    <option key={edge} value={String(edge)}>
+                      {edge}p
+                    </option>
+                  ))}
+                </select>
+                <select
+                  aria-label={t.crop}
+                  title={cut === 'precise' ? t.crop : t.cropNeedsPrecise}
+                  disabled={cut !== 'precise'}
+                  value={activeCrop?.aspect ?? 'none'}
+                  onChange={(event) => {
+                    const aspect = CROP_ASPECTS.find((name) => name === event.target.value);
+                    setCrop(aspect ? { aspect, position: crop?.position ?? 500 } : null);
+                  }}
+                >
+                  <option value="none">{t.cropNone}</option>
+                  {CROP_ASPECTS.map((aspect) => (
+                    <option key={aspect} value={aspect}>
+                      {aspect}
+                    </option>
+                  ))}
+                </select>
+                {activeCrop && (
+                  <input
+                    type="range"
+                    min={0}
+                    max={1000}
+                    step={10}
+                    aria-label={t.cropPosition}
+                    title={t.cropPosition}
+                    value={activeCrop.position}
+                    onChange={(event) =>
+                      setCrop({ ...activeCrop, position: Number(event.target.value) })
+                    }
+                  />
                 )}
               </div>
-            </div>
+            ) : (
+              <p className="muted">{isSound ? t.formatSoundHint : t.formatGifHint}</p>
+            )}
 
             {isTooLongForWorkbench && <p className="muted">{t.boardClipTooLong}</p>}
 
@@ -1533,9 +2038,34 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             {isTooLongForGif && <p className="warn">{t.gifTooLong}</p>}
             {showMkvWarning && <p className="warn">{t.mkvWarning}</p>}
 
-            {showAdvanced && format !== 'gif' && (
+            {showAdvanced && (
               <div className="disclosure-body">
+                <label className="row">
+                  <input
+                    type="checkbox"
+                    checked={copyWhenDone}
+                    onChange={(event) => {
+                      copyWhenDoneRef.current = event.target.checked;
+                      setCopyWhenDone(event.target.checked);
+                      persistPrefs(cut, quality);
+                    }}
+                  />
+                  <span>{t.copyWhenDone}</span>
+                </label>
                 {isVideo && cut === 'fast' && <p className="muted">{t.cutFastHint}</p>}
+                <div className="row wrap row-tight">
+                  <span className="field-label">{t.savedSpeed}</span>
+                  {SAVED_SPEEDS.map((pct) => (
+                    <button
+                      key={pct}
+                      type="button"
+                      className={`pill-btn mono ${activeSpeed === pct ? 'pill-active' : ''}`}
+                      onClick={() => chooseSpeed(pct)}
+                    >
+                      {speedLabel(pct)}
+                    </button>
+                  ))}
+                </div>
                 {canNormalize && (
                   <div className="row wrap">
                     {isVideo && (
@@ -1576,6 +2106,17 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
 
           {showChapters && source.chapters.length > 0 && (
             <div className="chapters disclosure-body">
+              {chapterBoardClips.length > 0 && (
+                <div className="row">
+                  <AddClipsButton
+                    {...boardAdd}
+                    source={source}
+                    clips={chapterBoardClips}
+                    label={t.addChaptersToBoard.replace('{n}', String(chapterBoardClips.length))}
+                    t={t}
+                  />
+                </div>
+              )}
               <div className="row wrap">
                 {source.chapters.map((chapter) => (
                   <button
@@ -1601,6 +2142,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           {showTranscript && (
             <TranscriptPanel
               cues={cues}
+              state={transcript.state}
+              locale={bootstrap.locale}
+              onRetry={() => void loadTranscriptForSource(source, transcriptLang)}
               subtitles={source.subtitles}
               selectedLang={transcriptLang}
               currentMs={currentMs}
@@ -1608,6 +2152,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               durationMs={source.duration_ms}
               inMs={inMs}
               outMs={outMs}
+              source={source}
+              onQuoteCopied={() => setNotice({ text: t.quoteCopied })}
+              boardAdd={boardAdd}
               searchQuery={transcriptQuery}
               hits={transcriptHits}
               rangeActionLabel={t.transcriptSelectRange}
@@ -1625,7 +2172,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                   .then((h) => setTranscriptHits(h))
                   .catch(() => {});
               }}
-              onSelectTrack={(lang) => void loadTranscriptForSource(source, lang)}
+              onSelectTrack={(lang) => {
+                setTranscriptHits([]);
+                void loadTranscriptForSource(source, lang);
+              }}
               onSeek={seekTo}
               onSelectRange={(nextIn, nextOut) => {
                 setStartText(formatTime(nextIn));
@@ -1806,23 +2356,20 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         </section>
       )}
 
+      <JobAnnouncer jobs={jobs} labels={jobLabels} locale={bootstrap.locale} t={t} />
       <JobList
         jobs={jobs}
         progressById={jobProgressById}
         labels={jobLabels}
+        ranges={sentRanges}
+        autoCopiedJobId={autoCopiedJobId}
+        onRetryFailed={retryJob}
+        onAdjustRange={adjustRange}
         locale={bootstrap.locale}
         t={t}
-        onCancel={(jobId) => void invoke('job_cancel', { jobId })}
-        onReveal={(jobId) => void invoke('job_reveal_output', { jobId })}
-        onCopy={(jobId) =>
-          invoke('job_copy_output', { jobId }).then(
-            () => true,
-            (err: unknown) => {
-              setErrorCode(parseAppError(err));
-              return false;
-            },
-          )
-        }
+        onCancel={cancelJob}
+        onReveal={revealJob}
+        onCopy={copyJob}
       />
 
       {(status?.active_jobs ?? 0) > 0 && (
@@ -1831,6 +2378,33 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             {t.activeJobs}: {status?.active_jobs ?? 0}
           </span>
         </footer>
+      )}
+
+      {bar && (
+        <ExportBar
+          os={bootstrap.os}
+          locale={bootstrap.locale}
+          t={t}
+          range={rangeSummary(inMs, outMs, activeSpeed, t.lengthAtSpeed)}
+          reason={bar.block && blockReasons[bar.block]}
+          job={bar.job}
+          jobLabel={bar.job ? jobLabels[bar.job.job.job_id] : undefined}
+          progress={bar.job ? (jobProgressById[bar.job.job.job_id] ?? null) : null}
+          isAutoCopied={bar.job?.job.job_id === autoCopiedJobId}
+          isVideo={isVideo}
+          canExport={canExportClip}
+          canSendToWorkbench={canSendToWorkbench}
+          isTooLongForWorkbench={isTooLongForWorkbench}
+          onExport={() => void startExport(false)}
+          onSendToWorkbench={sendToWorkbench}
+          onExportFull={() => void startExport(true)}
+          onCancel={cancelJob}
+          onReveal={revealJob}
+          onCopy={copyJob}
+          onRetry={retryJob}
+          onDismiss={() => setLastExport(null)}
+          notice={toast}
+        />
       )}
 
       <ShortcutsModal

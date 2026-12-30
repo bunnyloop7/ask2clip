@@ -43,9 +43,9 @@
 | --- | --- |
 | 실행 파일 형식 | **Windows**: `.cmd`/`.bat`/`.ps1` 래퍼(npm·Scoop 등의 심 포함)는 거부한다(`cmd.exe` 인자 재해석으로 인자 주입 위험). 심볼릭 링크는 실제 대상까지 따라가 네이티브 `.exe`인지 확인하며, 거부(`TOOL_REJECTED_SHIM`) 시 공식 네이티브 설치 경로 또는 `.exe` 직접 지정을 안내한다. **macOS**: Mach-O 실행 파일 또는 셔뱅 스크립트를 허용한다(`execve`는 인자를 다시 해석하지 않는다). 누구나 쓸 수 있는 파일·폴더에 있는 실행 파일은 변조 위험으로 거부한다 |
 | 버전 | `yt-dlp --version`, `ffmpeg -version`, `ffprobe -version`, `deno --version` |
-| 기능 프로브 | `yt-dlp --help`에 `--js-runtimes`, `--download-sections`, `--downloader-args`, `--format-sort`, `--ignore-config`, `--no-plugin-dirs`, `--no-remote-components`가 모두 있어야 한다. `ffmpeg -filters`로 `scale`·`pad`·`crop`·`boxblur`·`overlay`·`fps`·`split`·`setsar`·`setparams`·`format`·`tpad`·`trim`·`aresample`·`aformat`·`apad`·`atrim`·`anullsrc`·`setpts`·`asetpts` 존재를 확인한다. `zscale`·`tonemap`은 HDR 소스의 정밀 컷·합본에만 필요하므로 없으면 그 기능만 제한한다. `freezedetect`·`blackdetect`·`astats`·`silencedetect`는 경고용 출력 검사에만 쓰므로 없으면 해당 QC 항목을 `skipped(filter_missing)`로 기록한다. `ffmpeg -h protocol=http`에 `-request_size`가 있는지도 확인하며, 없어도 기능은 제한하지 않는다 |
+| 기능 프로브 | `yt-dlp --help`에 `--js-runtimes`, `--download-sections`, `--downloader-args`, `--format-sort`, `--ignore-config`, `--no-plugin-dirs`, `--no-remote-components`가 모두 있어야 한다. `ffmpeg -filters`로 `scale`·`pad`·`crop`·`boxblur`·`overlay`·`fps`·`split`·`setsar`·`setparams`·`format`·`tpad`·`trim`·`aresample`·`aformat`·`apad`·`atrim`·`anullsrc`·`setpts`·`asetpts`·`atempo` 존재를 확인한다. `zscale`·`tonemap`은 HDR 소스의 정밀 컷·합본에만 필요하므로 없으면 그 기능만 제한한다. `freezedetect`·`blackdetect`·`astats`·`silencedetect`는 경고용 출력 검사에만 쓰므로 없으면 해당 QC 항목을 `skipped(filter_missing)`로 기록한다. `ffmpeg -h protocol=http`에 `-request_size`가 있는지도 확인하며, 없어도 기능은 제한하지 않는다 |
 | 인코더 시험 | `ffmpeg -encoders`에 보이는 H.264 인코더마다 0.5초 합성 영상을 실제로 인코딩해 본다. 성공한 것만 사용 가능으로 기록한다. 도구 지문이나 GPU 드라이버가 바뀌면 다시 시험한다 |
-| 지문 | SHA-256 + 크기 + 수정 시각 + 버전. 바뀌면 캐시된 상태를 무효화하고 무료 진단을 다시 한다 |
+| 지문 | SHA-256 + 크기 + 수정 시각 + 앞뒤 8 KiB 샘플 해시 + 버전. 캐시된 진단 결과는 크기·수정 시각(나노초)·샘플 해시가 같으면 그대로 쓰고, 다르면 전체 SHA-256으로 판정한다(미디어 파일과 같은 규칙). 바뀌었으면 캐시를 무효화하고 무료 진단을 다시 한다. 설치 계획과 도구를 바꾸기 전의 확인은 항상 전체 SHA-256이다 |
 
 - `yt-dlp`의 버전 날짜가 90일을 넘으면 두 창에서 업데이트를 권한다. 버전 문자열과 PC 시계만 비교하고 통신은 하지 않으며, 업데이트는 사용자가 실행한다. 저장만 되는 설정 `check_updates_weekly`는 아직 쓰지 않는다.
 - 진단 명령 하나의 제한 시간은 15초(초기값)다. 첫 실행은 백신 검사로 느릴 수 있어 초과하면 `missing`이 아니라 `unknown`으로 둔다. 인코더 시험은 인코더당 10초다.
@@ -118,6 +118,8 @@
 | `--encoding utf-8` | Windows 코드 페이지와 무관하게 출력을 읽는다. 빼면 한·일·중 글자가 깨진다(문서 04 §6.3) |
 | `--no-mtime` | 결과 파일 시각을 업로드 날짜로 바꾸지 않는다(정리기·캐시가 수정 시각을 쓴다) |
 | `--socket-timeout 15 --retries 3 --fragment-retries 3 --extractor-retries 1` | 기본 재시도(10회)는 취소·제한 시간보다 오래 걸릴 수 있다. 모두 초기값 |
+| `--abort-on-unavailable-fragments` | 재시도 뒤에도 못 받은 조각을 건너뛰지 않고 실패로 끝낸다. 건너뛰면 중간이 빠진 파일이 정상 결과로 남는다. 모든 받기에 넣고, 실패는 다시 시도할 수 있는 네트워크 오류로 알린다 |
+| `--concurrent-fragments 4` | 전체 받기에서 조각을 4개씩 받는다(실측: 59초 영상 6.0→3.2초, 3.5분 영상 7.8→4.3초). 구간 받기와 여러 영상을 잇달아 처리하는 작업에는 넣지 않는다 |
 | `--sleep-requests 1`, `--sleep-subtitles 2` | 조회 요청 사이, 자막 다운로드 사이 지연(초기값). 두 옵션은 적용 대상이 달라 함께 쓴다. **여러 영상을 잇달아 처리하는 작업(자막 일괄, 후보 상세 조회)에만** 넣는다. 사용자가 기다리는 단건 조회에 넣으면 조회 1회가 요청 수만큼 느려진다 |
 
 ### 3.3 명령 템플릿
@@ -181,18 +183,27 @@
 | 정밀 컷 (프레임 간격이 넓은 소스) | `-ss <앞 프레임 시각> -i <소스> MAP -enc_time_base:v 1:120000 -vf <VF-S> -af <AF-S> <인코더 인자> -c:a aac -b:a 192k -movflags +faststart <결과>` |
 | 소리(M4A·MP3) | `-ss <in> -i <소스> -map 0:a:0 -map_metadata -1 -map_chapters -1 -af <AF> -c:a <aac 또는 libmp3lame> -b:a 192k [-movflags +faststart] <결과>` |
 | GIF | `-ss <in> -t <out - in> -i <소스> -map 0:v:0 -map_metadata -1 -map_chapters -1 -vf <GIF> <결과.gif>` |
+| 장면 저장(PNG) | `-ss <프레임 시각> -i <소스> -map 0:v:0 -map_metadata -1 -map_chapters -1 -vf <PNG> -frames:v 1 -update 1 <결과.png>` |
 | 합본 Stage B | `-ss <첫 프레임 시각> -i <소스> -filter_complex "[0:v:0]<FIT>,<POST>[v];[0:a:0]<AUD>[a]" -map [v] -map [a] -map_metadata -1 -map_chapters -1 <인코더 인자> -g <GOP> -video_track_timescale 120000 -c:a pcm_s16le clip_NNN.mov` |
 | 합본 Stage B (소리 없는 소스) | 위에 `-f lavfi -i anullsrc=channel_layout=stereo:sample_rate=48000`을 두 번째 입력으로 넣고 오디오 그래프를 `[1:a:0]atrim=end_sample=<S>[a]`로 바꿈 |
 | 합본 Stage C | `-f concat -safe 1 -i list.txt -map 0:v:0 -map 0:a:0 -map_metadata -1 -map_chapters -1 -c:v copy -video_track_timescale 120000 -c:a aac -b:a 192k -movflags +faststart <결과>` |
+| 합본 Stage C (챕터 2개 이상) | 위에서 `-i list.txt` 뒤에 `-f ffmetadata -i chapters.txt`를 넣고 `-map_metadata -1 -map_chapters -1`을 `-map_metadata:g -1 -map_metadata:s -1 -map_chapters 1`로 바꿈(문서 02 §6.2) |
 | 디코딩 검사 | `-xerror -i <결과> -map 0:v:0 -map 0:a:0? -f null -`(소리 파일은 `-map 0:a:0`만) |
 | 미리보기 프록시 | `-i <소스> MAP -vf <COLOR 변환을 포함한 scale=W:H>,setsar=1,format=yuv420p -fps_mode passthrough -enc_time_base:v 1:120000 <프록시 인코더 인자> -g 30 -c:a aac -b:a 128k -ac 2 -movflags +faststart <프록시>` |
 | MKV → WebM 다시 담기 | `-i <소스.mkv> MAP -c copy <미리보기.webm>` |
 | MPEG-TS → MP4 다시 담기 (정밀 컷·합본 전, 문서 02 §6.1) | `-i <소스.ts> MAP -c copy -movflags +faststart <소스.mp4>` |
 
+- **소리가 한 채널이면** 정밀 컷과 소리 저장의 `-b:a`는 `128k`다. FFmpeg 9.1의 AAC 인코더는 한 채널에 `192k`를 주면 조용하다가 소리가 시작되는 곳에서 끝나지 않는다(문서 04 §6.18).
+- 소스의 표본율이 32kHz보다 낮으면 MP3 저장에 `-ar 48000`을 넣는다. FFmpeg 9.1은 이런 MP3에 인코더 지연을 잘못 적어 소리가 약 24ms 늦게 재생된다(문서 04 §6.18).
 - `VF` = `[crop=<W>:<H>:<X>:<Y>,][<HDR 변환>,]<색 변환·짝수 맞춤>,format=yuv420p,<setparams>`. 색 변환·`setparams`·HDR 변환 문자열은 문서 02 §6.2가 정본이다.
 - `AF` = `aresample=async=1:first_pts=0,apad=whole_dur=<길이>,atrim=duration=<길이>,asetpts=PTS-STARTPTS`
 - `VF-S` = `setpts=PTS-STARTPTS,fps=<fps>,trim=start=<OFF>,setpts=PTS-STARTPTS,tpad=stop_mode=clone:stop=5,trim=end_frame=<N>,` + `VF`, `AF-S` = `atrim=start=<OFF>,asetpts=PTS-STARTPTS,` + `AF`
 - `GIF` = `[<HDR 변환>,]fps=<F>:start_time=0,tpad=stop_mode=clone:stop=5,trim=end_frame=<N>,scale=<W:H와 색 변환>,setsar=1,<setparams>,format=bgra,split[all][some];[some]fps=3,palettegen[palette];[all][palette]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle`. 길이는 입력에서 제한한다. 결과에 `-t`를 넣으면 `palettegen`이 구간 뒤의 화면까지 읽어 느려지고 색이 나빠진다(문서 04 §6.15).
+- `PNG` = `[crop=<W>:<H>:<X>:<Y>,][<HDR 변환>,]scale=<W:H와 색 변환>,setsar=1,format=rgb24,setparams=color_primaries=unknown:color_trc=unknown`. 색 태그가 없는 그림은 어느 뷰어에서나 같은 색으로 보인다.
+- 저장 속도가 1배가 아니면(문서 02 §6.1) 다음과 같이 바꾼다. `<길이>`는 결과 길이, `<구간>`은 원본 구간 길이, `<M>`은 결과 프레임 수다.
+  - 정밀 컷: `VF`나 `VF-S`의 `trim=end_frame=<N>` 바로 뒤에 `setpts=(PTS-STARTPTS)*100/<speed_pct>,fps=<fps>,tpad=stop_mode=clone:stop=5,trim=end_frame=<M>,`를 넣는다.
+  - 정밀 컷과 소리의 `AF`: `aresample=async=1:first_pts=0,apad=whole_dur=<구간>,atrim=duration=<구간>,asetpts=PTS-STARTPTS,atempo=<배속>,[<음량 정규화>,aresample=48000,]apad=whole_dur=<길이>,atrim=duration=<길이>,asetpts=PTS-STARTPTS`
+  - `GIF`: `fps` 앞에 `setpts=(PTS-STARTPTS)*100/<speed_pct>,`를 넣고 `N`은 결과 길이로 센다. 입력의 `-t`는 원본 구간 길이 그대로다.
 - `list.txt`에는 클립마다 `file 'clip_NNN.mov'`와 `duration <초, 소수 6자리>` 두 줄을 쓴다.
 - `FIT`·`POST`·`AUD`와 프레임 간격이 넓은 소스의 Stage B 변형은 문서 02 §6.2를 따른다.
 - 소리가 없는 소스의 개별 내보내기에서는 `-af`와 `-c:a` 인자를 뺀다.
@@ -200,7 +211,7 @@
 
 #### 그 밖의 규칙
 
-- **자막 언어**는 `probe_source`가 돌려준 실제 언어 태그 1개만 지정한다. 수동 자막 → 영상 원어의 자동 자막 순으로 고른다. 기계 번역 자막은 요청이 크게 늘고 오역이 섞이므로 받지 않는다. YouTube의 조회 결과에는 자동 자막이 모든 언어의 번역본으로 들어 있으므로, `<언어>-orig` 항목이 함께 있는 원어만 언어 목록에 남긴다. 요청 언어와 자막 언어가 다를 수 있다는 점은 §5.6에서 다룬다.
+- **자막 언어**는 `probe_source`가 돌려준 실제 언어 태그 1개만 지정한다. 영상 원어의 수동 자막 → 원어의 자동 자막 → 그 밖의 수동 자막 순으로 고른다. 기계 번역 자막은 요청이 크게 늘고 오역이 섞이므로 받지 않는다. YouTube의 조회 결과에는 자동 자막이 모든 언어의 번역본으로 들어 있으므로, `<언어>-orig` 항목이 함께 있는 원어만 언어 목록에 남긴다. 요청 언어와 자막 언어가 다를 수 있다는 점은 §5.6에서 다룬다.
 - 조회 결과(`-J`)는 잘리면 안 되는 데이터이므로 로그용 링 버퍼와 분리해 읽는다(문서 02 §2.4).
 - 조회 결과의 라이브 여부(`is_live`, `live_status`)가 진행 중 라이브면 `SOURCE_LIVE_UNSUPPORTED`로 거부한다.
 - 스토리보드는 조회 결과의 `format_note`가 `storyboard`인 형식에서 `rows`·`columns`·`width`·`height`와 `fragments[].url`·`duration`을 읽어 만든다. 이미지는 `yt-dlp`가 아니라 Rust가 문서 02 §5.3의 SSRF 방어를 거쳐 받는다. 창이 필요로 하는 시트만 받고 동시에 2개까지 요청한다.
@@ -215,14 +226,15 @@
 | 1 | `not a bot` | `SOURCE_BOT_CHECK` | 있음(자동 재시도 없음) |
 | 2 | `rate-limited`, `HTTP Error 429` | `SOURCE_RATE_LIMITED` | 있음(자동 재시도 없음) |
 | 3 | `DRM protect` | `SOURCE_DRM_PROTECTED` | 없음 |
-| 4 | `not available from your location`, `geo restriction`, `IP address is blocked` | `SOURCE_GEO_BLOCKED` | 없음 |
-| 5 | `confirm your age`, `age-restricted`, `registered users`, `requires authentication`, `not authorized to view`, `do not have permission to view`, `account is private`, `Private video` | `SOURCE_LOGIN_REQUIRED` | 없음 |
+| 4 | `not available from your location`, `geo restriction`, `IP address is blocked`, `made this video available in your country`, `blocked it in your country` | `SOURCE_GEO_BLOCKED` | 없음 |
+| 5 | `confirm your age`, `age-restricted`, `registered users`, `requires authentication`, `not authorized to view`, `do not have permission to view`, `account is private`, `Private video`, `members-only content`, `available to this channel's members`, `limits who can view their Posts` | `SOURCE_LOGIN_REQUIRED` | 없음 |
 | 6 | `Requested format is not available`, `No video formats found`, `No video could be found`, `is not a video` | `SOURCE_FORMAT_UNAVAILABLE` | 없음 |
 | 7 | `No supported JavaScript runtime` | `JS_RUNTIME_MISSING` | 없음(Tool Doctor 안내) |
 | 8 | `Unsupported URL`, `No suitable extractor` | `URL_UNSUPPORTED` | 없음 |
-| 9 | `no longer available`, `has been removed`, `Video unavailable` | `SOURCE_UNAVAILABLE` | 없음 |
-| 10 | `getaddrinfo`, `timed out`, `Connection refused`, `Connection reset`, `Network is unreachable`, 연결이 끊긴 `ffmpeg exited with code <n>`(아래) | `NETWORK_UNAVAILABLE` | 있음(자동 1회, §3.3) |
-| 11 | `No space left` | `DISK_SPACE_LOW` | 있음 |
+| 9 | `This live event will begin`, `Premieres in` | `SOURCE_LIVE_UNSUPPORTED` | 없음 |
+| 10 | `no longer available`, `has been removed`, `Video unavailable`, `This video is unavailable`, `isn't available anymore`, `live stream recording is not available`, `This video does not exist`, `Video not available, status code`, `Requested tweet is unavailable`, `This Post was deleted`, `This Post is from an account that no longer exists`, `This Post is from a suspended account`, `This live event has ended` | `SOURCE_UNAVAILABLE` | 없음 |
+| 11 | `getaddrinfo`, `timed out`, `Connection refused`, `Connection reset`, `Network is unreachable`, 조각을 받지 못해 끝낸 `not found, unable to continue`·`Giving up after 3 fragment retries`·`Giving up after 3 retries`, 연결이 끊긴 `ffmpeg exited with code <n>`(아래) | `NETWORK_UNAVAILABLE` | 있음(자동 1회, §3.3) |
+| 12 | `No space left` | `DISK_SPACE_LOW` | 있음 |
 | — | 그 밖 전부 | `EXTRACTOR_FAILED` | 있음 + 도구 업데이트 안내 |
 
 - **받기 주소 거부**: 다운로드·구간 확보에서 마지막 줄에 `HTTP Error 403`이나 `HTTP Error 404`가 있거나, 구간 확보가 `ffmpeg exited with code <n>`으로 끝난 경우다. 표보다 먼저 확인하고 §3.3의 규칙대로 한 번만 다시 시도한다.
@@ -231,6 +243,7 @@
 - **끊긴 연결의 FFmpeg 종료 코드**: Windows `4294967291`(입출력 오류), `4294967158`(시간 초과), `3753488571`(응답이 중간에 끝남)은 실측, `4294957242`(재설정)와 `4294957243`(중단)은 계산값이다. macOS는 차례로 `251`, `196`, `187`, `202`, `203`과 연결 거부 `195`다(모두 계산값, 미확인).
 - 추출기의 언어 인자(`youtube:lang` 등)는 넣지 않는다. 플랫폼 오류 문구가 번역되어 위 표와 맞지 않게 된다.
 - `Private video`, `Video unavailable`, `has been removed`는 `yt-dlp`가 아니라 플랫폼이 돌려주는 문구다. 언어나 문구가 달라질 수 있어 Slice 1 실측에서 다시 확인한다.
+- TikTok은 삭제된 영상에도 `Your IP address is blocked from accessing this post`를 돌려주므로 `SOURCE_GEO_BLOCKED` 안내는 삭제됐을 수 있다고도 알린다.
 - 앱이 스스로 끊은 경우는 표를 쓰지 않는다: 제한 시간 초과 `REQUEST_TIMED_OUT`, 사용자 취소 `REQUEST_CANCELLED`·`JOB_CANCELLED`, 정체 `JOB_STALLED`.
 - 종료 코드가 0이지만 JSON이 깨졌거나 필수 필드(`id`, `title`, `duration`)가 없으면 `TOOL_OUTPUT_INVALID`다. `duration`만 없으면 라이브 여부를 먼저 확인하고, 라이브가 아니면 `SOURCE_FORMAT_UNAVAILABLE`이다(X의 GIF 게시물). 영상 형식이 하나도 없을 때도 같다(TikTok 사진 게시물은 소리만 나온다).
 - FFmpeg는 원문을 해석하지 않고 **단계**로 분류한다: 디스크 부족(`No space left`)은 `DISK_SPACE_LOW`, 구간 확보·컷·정규화 실패는 `OUTPUT_WRITE_FAILED`, 검사 실패는 `OUTPUT_VERIFY_FAILED`. 재시도 버튼은 모두 있다. 원문 마지막 줄은 마스킹해 `detail_redacted`에 넣는다.

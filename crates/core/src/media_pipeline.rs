@@ -19,11 +19,12 @@ use crate::engine::failure::{Private, Stage, ffmpeg_error, is_address_refused, y
 use crate::engine::ffmpeg::{self, BudgetPass, Color, Encoder};
 use crate::engine::ffprobe::{self, MediaInfo, StreamKind};
 use crate::engine::progress::{
-    DownloadLine, DownloadProgress, EncodeProgress, Encoded, ExpectedSize,
+    DownloadLine, DownloadProgress, EncodeProgress, Encoded, ExpectedSize, RemainingTime,
 };
 use crate::engine::ytdlp::{Fetch, Pick, YtDlp};
 use crate::jobs::engine::DEFAULT_STALL_TIMEOUT;
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind};
+use crate::look_ahead::{Ahead, CLIPS_AHEAD, LookAhead, Request};
 use crate::loudness;
 use crate::preview::{
     CodecSupport, MediaFile, PreviewPath, decide_preview_path, preview_mime_for_ext,
@@ -33,18 +34,25 @@ use crate::qc::{ExtendedQcInput, evaluate_stream_start, run_extended_qc};
 use crate::remote_media::{RemoteMedia, single_file_address};
 use crate::sound_and_gif;
 use crate::source::SourceUrl;
+use crate::still;
 use crate::storage::cache::{CacheKey, CacheKind, CacheLease, CacheLookup, CacheStore};
 use crate::storage::{StoragePaths, now_utc_secs};
 use crate::target_size;
-use crate::time::{PreciseCut, SourceFrame, TimeBase, precise_cut};
+use crate::time::{PreciseCut, SourceFrame, Speed, TimeBase, precise_cut};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const LOUDNESS_MEASURE_TIMEOUT: Duration = Duration::from_secs(60);
 const WAVEFORM_TIMEOUT: Duration = Duration::from_secs(8);
-const WAVEFORM_SAMPLE_RATE: u32 = 1_000;
+const WAVEFORM_SAMPLE_RATE: u32 = 8_000;
 const WAVEFORM_MAX_SECS: u32 = 600;
 const WAVEFORM_BUCKETS: usize = 200;
 const WAVEFORM_SILENCE_FLOOR: u16 = 64;
+const SILENCE_WINDOW_MS: u64 = 10;
+const MIN_SILENCE_MS: u64 = 250;
+const MAX_SILENCES: usize = 2_000;
+/// How far below the mean level a pause lies, and the range that this may give, in dBFS.
+const SILENCE_BELOW_MEAN_DB: f64 = 12.0;
+const SILENCE_THRESHOLD_DB: (f64, f64) = (-50.0, -28.0);
 /// Also has to cover the start of a file and the last pass over it, which show no progress.
 const FFMPEG_STALL_TIMEOUT: Duration = Duration::from_secs(300);
 /// About one minute of libx264 on a common desktop processor.
@@ -161,6 +169,7 @@ fn written_bytes(folder: &Path) -> u64 {
 }
 
 pub type RenewLookup = Arc<dyn Fn(&CancelToken) -> Result<Vec<u8>, AppError> + Send + Sync>;
+pub type IsLookupFresh = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// The output of an earlier lookup, which spares a download its own.
 #[derive(Clone, Default)]
@@ -169,24 +178,35 @@ pub enum SavedLookup {
     Missing,
     /// Read, and renewed if it has expired, only when something has to be downloaded. A job may
     /// have waited in the queue until then.
-    Known(RenewLookup),
+    Known {
+        renew: RenewLookup,
+        is_fresh: IsLookupFresh,
+    },
 }
 
 impl fmt::Debug for SavedLookup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Missing => "Missing",
-            Self::Known(_) => "Known",
+            Self::Known { .. } => "Known",
         })
     }
 }
 
 impl SavedLookup {
+    /// Whether a download can use it as it is, so that nothing is asked of the platform.
+    pub(crate) fn is_fresh(&self) -> bool {
+        match self {
+            Self::Missing => false,
+            Self::Known { is_fresh, .. } => is_fresh(),
+        }
+    }
+
     /// Without a result the download looks the video up itself.
     fn load(&self, cancel: &CancelToken) -> Result<Option<Vec<u8>>, AppError> {
         match self {
             Self::Missing => Ok(None),
-            Self::Known(renew) => match renew(cancel) {
+            Self::Known { renew, .. } => match renew(cancel) {
                 Ok(raw) => Ok(Some(raw)),
                 Err(error)
                     if cancel.is_cancelled() || error.code == ErrorCode::SourceRateLimited =>
@@ -221,14 +241,18 @@ pub struct SourceDescriptor {
 pub struct QuickExportParams {
     pub source: SourceDescriptor,
     pub range: Option<(u64, u64)>,
+    /// The time of a picture. Only for `Png`, which has no range.
+    pub at_ms: Option<u64>,
     pub cut: Cut,
     pub quality: Quality,
-    /// `cut`, `quality` and `target_size` only matter for `Video`.
+    /// `cut` and `target_size` only matter for `Video`, `quality` also for `Png`.
     pub format: ExportFormat,
     /// Only for precise cuts.
     pub target_size: Option<TargetSize>,
     /// Only for precise cuts.
     pub crop: Option<Crop>,
+    /// Only for precise cuts, GIFs and sound.
+    pub speed: Speed,
     pub normalize_loudness: bool,
     pub cookie_file: Option<PathBuf>,
     pub output_dir: PathBuf,
@@ -272,6 +296,13 @@ pub struct WaveformData {
     pub start_ms: u64,
     pub end_ms: u64,
     pub peaks: Vec<u16>,
+    pub silences: Vec<SilentSpan>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct SilentSpan {
+    pub start_ms: u64,
+    pub end_ms: u64,
 }
 
 /// Downsamples signed 16-bit little-endian mono PCM into normalized `0..=1000` peaks.
@@ -306,6 +337,51 @@ pub fn bucket_pcm_s16le(pcm: &[u8], buckets: usize) -> Vec<u16> {
     raw.into_iter()
         .map(|peak| ((u32::from(peak) * 1000) / u32::from(max_peak)).min(1000) as u16)
         .collect()
+}
+
+/// Pauses in signed 16-bit little-endian mono PCM, on the clock that starts at `start_ms`. The
+/// threshold follows the mean level, because loudness differs a lot between videos.
+fn find_silences(pcm: &[u8], sample_rate: u32, start_ms: u64) -> Vec<SilentSpan> {
+    let window = (u64::from(sample_rate) * SILENCE_WINDOW_MS / 1_000).max(1) as usize;
+    let energies: Vec<(f64, usize)> = pcm
+        .chunks(window * 2)
+        .map(|chunk| {
+            let squares = chunk.as_chunks::<2>().0.iter().map(|&pair| {
+                let sample = f64::from(i16::from_le_bytes(pair)) / 32_768.0;
+                sample * sample
+            });
+            (squares.sum(), chunk.len() / 2)
+        })
+        .collect();
+    let samples = pcm.len() / 2;
+    let mean = energies.iter().map(|(sum, _)| sum).sum::<f64>() / samples.max(1) as f64;
+    let (low, high) = SILENCE_THRESHOLD_DB;
+    let threshold_db = (10.0 * mean.log10() - SILENCE_BELOW_MEAN_DB).clamp(low, high);
+    let threshold = 10f64.powf(threshold_db / 10.0);
+    let is_quiet = |&(sum, count): &(f64, usize)| sum < threshold * count as f64;
+    // Without any sound above the threshold there is no speech to pause in.
+    if energies.iter().all(is_quiet) {
+        return Vec::new();
+    }
+
+    let audio_ms = (samples as u64 * 1_000).div_ceil(u64::from(sample_rate.max(1)));
+    let mut silences = Vec::new();
+    let mut from = None;
+    for index in 0..=energies.len() {
+        let at = (index as u64 * SILENCE_WINDOW_MS).min(audio_ms);
+        if energies.get(index).is_some_and(is_quiet) {
+            from.get_or_insert(at);
+        } else if let Some(from) = from.take()
+            && at - from >= MIN_SILENCE_MS
+        {
+            silences.push(SilentSpan {
+                start_ms: start_ms.saturating_add(from),
+                end_ms: start_ms.saturating_add(at),
+            });
+        }
+    }
+    silences.truncate(MAX_SILENCES);
+    silences
 }
 
 /// Extracts normalized audio amplitude peaks from a prepared local preview file.
@@ -347,6 +423,7 @@ pub fn extract_preview_waveform(
         start_ms,
         end_ms: start_ms.saturating_add(audio_ms),
         peaks,
+        silences: find_silences(&finished.stdout, WAVEFORM_SAMPLE_RATE, start_ms),
     })
 }
 
@@ -387,6 +464,10 @@ pub fn run_quick_export(
     cache: &CacheStore,
     params: &QuickExportParams,
 ) -> Result<ItemOutcome, AppError> {
+    run_queued_export(ctx, cache, params, &[], &mut LookAhead::default())
+}
+
+pub(crate) fn check_params(params: &QuickExportParams) -> Result<(), AppError> {
     if params.source.login_required && params.cookie_file.is_none() {
         return Err(AppError {
             code: ErrorCode::SourceLoginRequired,
@@ -407,13 +488,38 @@ pub fn run_quick_export(
         });
     }
 
+    let is_picture = params.format == ExportFormat::Png;
+    if is_picture != params.at_ms.is_some()
+        || (is_picture && params.range.is_some())
+        || params
+            .at_ms
+            .is_some_and(|at| at > params.source.duration_ms)
+    {
+        return Err(AppError {
+            code: ErrorCode::RangeInvalid,
+            retryable: false,
+            detail_redacted: "a picture needs one time and nothing else does".into(),
+        });
+    }
+
+    let is_copied = params.format == ExportFormat::Video && params.cut == Cut::Fast;
+    if params.speed != Speed::NORMAL && (params.range.is_none() || is_copied) {
+        return Err(AppError {
+            code: ErrorCode::RangeInvalid,
+            retryable: false,
+            detail_redacted: "another speed needs a range that is encoded again".into(),
+        });
+    }
+
     if params.format != ExportFormat::Video {
-        return sound_and_gif::run(ctx, cache, params, params.format);
+        return Ok(());
     }
 
     let precise_range = params.range.filter(|_| params.cut == Cut::Precise);
     if let Some(target) = params.target_size
-        && precise_range.is_none_or(|(in_ms, out_ms)| out_ms - in_ms > target.max_length_ms())
+        && precise_range.is_none_or(|(in_ms, out_ms)| {
+            params.speed.output_length(out_ms - in_ms) > target.max_length_ms()
+        })
     {
         return Err(AppError {
             code: ErrorCode::RangeInvalid,
@@ -432,33 +538,69 @@ pub fn run_quick_export(
             detail_redacted: "no working H.264 encoder available".into(),
         });
     }
+    Ok(())
+}
 
-    let pick = if precise_range.is_some() {
+/// The formats that the download of a video export asks for.
+pub(crate) fn export_pick(params: &QuickExportParams) -> Pick {
+    if params.range.is_some() && params.cut == Cut::Precise {
         Pick::Encode(params.quality)
     } else {
         Pick::Copy(params.quality)
-    };
+    }
+}
+
+/// `run_quick_export` for a job with several clips: sources of the clips in `later`, which run
+/// after this one, are fetched early.
+pub fn run_queued_export(
+    ctx: &mut ItemContext<'_>,
+    cache: &CacheStore,
+    params: &QuickExportParams,
+    later: &[&QuickExportParams],
+    look_ahead: &mut LookAhead,
+) -> Result<ItemOutcome, AppError> {
+    check_params(params)?;
+    if params.format != ExportFormat::Video {
+        // These fetch by their own rules, and may have to wait for a fetch that runs.
+        ctx.set_stage(JobState::Fetching)?;
+        let _alone = look_ahead.hold_back(ctx)?;
+        return match params.format {
+            ExportFormat::Png => still::run(ctx, cache, params),
+            format => sound_and_gif::run(ctx, cache, params, format),
+        };
+    }
 
     ctx.set_stage(JobState::Fetching)?;
-    let _net_permit = ctx.acquire_slot(SlotKind::Download)?;
+    let request = Request::of(params);
+    let early: Vec<_> = later
+        .iter()
+        .take(CLIPS_AHEAD)
+        .map(|next| {
+            look_ahead
+                .is_wanted(params, next)
+                .then(|| Request::of(next))
+        })
+        .collect();
+    let is_needed_again = later
+        .iter()
+        .any(|next| Request::of(next).is_same_file(&request));
+    let fetched = look_ahead.fetch(ctx, cache, &request, &early, Ahead::Clips, is_needed_again)?;
+    let (downloaded_path, lease) = &*fetched;
+    let protected_inputs: Vec<PathBuf> = lease
+        .iter()
+        .map(|lease| lease.path().to_path_buf())
+        .collect();
 
-    let mut protected_inputs: Vec<PathBuf> = Vec::new();
-    let (downloaded_path, _lease_guard) = acquire_source_for_cut(
-        ctx,
-        cache,
-        &params.source,
-        params.range,
-        params.cut,
-        pick,
-        params.cookie_file.as_deref(),
-        &params.tools,
-        &params.paths,
-    )?;
-    if let Some(ref lease) = _lease_guard {
-        protected_inputs.push(lease.path().to_path_buf());
-    }
-    drop(_net_permit);
+    export_fetched(ctx, params, downloaded_path.clone(), &protected_inputs)
+}
 
+/// Cuts, checks and saves the clip from the file that was fetched for it.
+fn export_fetched(
+    ctx: &mut ItemContext<'_>,
+    params: &QuickExportParams,
+    downloaded_path: PathBuf,
+    protected_inputs: &[PathBuf],
+) -> Result<ItemOutcome, AppError> {
     ctx.set_stage(JobState::Processing)?;
     let _encode_permit = ctx.acquire_slot(SlotKind::ExportEncode)?;
 
@@ -476,11 +618,7 @@ pub fn run_quick_export(
     let mut expected_precise_frames: Option<u64> = None;
     let (actual_in_ms, mut actual_out_ms, staged, final_name) = match params.range {
         None => {
-            let ext = working_source
-                .extension()
-                .and_then(|s| s.to_str())
-                .filter(|s| matches!(*s, "mp4" | "mkv" | "webm"))
-                .unwrap_or("mp4");
+            let ext = copy_extension(&working_source, &info);
             let staged = ctx.workspace_dir().join(format!("staged.{ext}"));
             let res = run_ffmpeg(
                 ctx,
@@ -523,11 +661,7 @@ pub fn run_quick_export(
 
             match params.cut {
                 Cut::Fast => {
-                    let ext = working_source
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .filter(|s| matches!(*s, "mp4" | "mkv" | "webm"))
-                        .unwrap_or("mp4");
+                    let ext = copy_extension(&working_source, &info);
                     let staged = ctx.workspace_dir().join(format!("staged.{ext}"));
                     let start_us = info.start_us.unwrap_or(0);
                     let in_us = i128::from(in_ms) * 1000;
@@ -600,7 +734,8 @@ pub fn run_quick_export(
                     let src = params
                         .crop
                         .and_then(|crop| src.cropped(&info, crop.aspect.ratio(), crop.position))
-                        .unwrap_or(src);
+                        .unwrap_or(src)
+                        .at_speed(&info, params.speed);
                     if src.color == Color::Hdr && !params.tools.hdr_available {
                         return Err(AppError {
                             code: ErrorCode::HdrConversionUnavailable,
@@ -637,7 +772,8 @@ pub fn run_quick_export(
                         detail_redacted: "no displayable video frames in requested range".into(),
                     })?;
 
-                    expected_precise_frames = Some(cut_plan.frames);
+                    let (frames, length_us) = src.output_length(&cut_plan);
+                    expected_precise_frames = Some(frames);
                     let norm_filter = if params.normalize_loudness
                         && src.has_audio
                         && params.tools.loudnorm_available
@@ -670,13 +806,13 @@ pub fn run_quick_export(
                         )?,
                         None => {
                             let (width, height) = video.size;
-                            let pixels = u64::from(width) * u64::from(height) * cut_plan.frames;
+                            let pixels = u64::from(width) * u64::from(height) * frames;
                             let encoders = params.tools.encoders_for(pixels);
                             encode_with_first_working(
                                 ctx,
                                 &params.tools.ffmpeg,
                                 &encoders,
-                                cut_plan.length_us,
+                                length_us,
                                 &staged,
                                 |encoder| {
                                     ffmpeg::precise_cut_with_audio(
@@ -783,7 +919,7 @@ pub fn run_quick_export(
     }
 
     let committed =
-        ctx.commit_output(&staged, &params.output_dir, &final_name, &protected_inputs)?;
+        ctx.commit_output(&staged, &params.output_dir, &final_name, protected_inputs)?;
 
     Ok(ItemOutcome {
         output_name: Some(committed.file_name),
@@ -802,9 +938,11 @@ fn encode_with_first_working(
     args_for: impl Fn(Encoder) -> Args,
 ) -> Result<(), AppError> {
     let mut result = Ok(());
+    let clock = EncodeClock::start();
     for &encoder in encoders {
         let args = args_for(encoder);
-        result = encode_and_check(ctx, ffmpeg_path, args, planned_us, (0.0, 1.0), staged);
+        let whole = (0.0, 1.0);
+        result = encode_and_check(ctx, ffmpeg_path, args, planned_us, whole, &clock, staged);
         match &result {
             Err(error) if error.code != ErrorCode::JobCancelled => {
                 tracing::warn!(
@@ -826,10 +964,11 @@ fn encode_and_check(
     args: Args,
     planned_us: u64,
     share: (f64, f64),
+    clock: &EncodeClock,
     staged: &Path,
 ) -> Result<(), AppError> {
     let private = Private::default();
-    let encoded = run_encoder(ctx, ffmpeg_path, args, planned_us, share)?;
+    let encoded = run_encoder(ctx, ffmpeg_path, args, planned_us, share, clock)?;
     if !encoded.status.success() {
         return Err(ffmpeg_error(&encoded.log, Stage::Write, &private));
     }
@@ -840,20 +979,44 @@ fn encode_and_check(
     Ok(())
 }
 
+/// Measures one encoding stage for its remaining time. Start it once the slot is there.
+#[derive(Clone)]
+pub(crate) struct EncodeClock {
+    started: Instant,
+    remaining: Arc<Mutex<RemainingTime>>,
+}
+
+impl EncodeClock {
+    pub(crate) fn start() -> Self {
+        Self {
+            started: Instant::now(),
+            remaining: Arc::default(),
+        }
+    }
+
+    pub(crate) fn seconds_left(&self, share: f64) -> Option<u64> {
+        let mut remaining = self.remaining.lock().unwrap_or_else(|e| e.into_inner());
+        remaining.update(share, self.started.elapsed())
+    }
+}
+
 pub(crate) fn run_encoder(
     ctx: &mut ItemContext<'_>,
     ffmpeg_path: &Path,
     args: Args,
     planned_us: u64,
     (from, to): (f64, f64),
+    clock: &EncodeClock,
 ) -> Result<Finished, AppError> {
     let reporter = ctx.progress_reporter();
+    let clock = clock.clone();
     run_ffmpeg(ctx, ffmpeg_path, args, move |state| {
+        let share = from + (to - from) * state.share(planned_us);
         reporter.report(
             JobState::Processing,
-            Some(from + (to - from) * state.share(planned_us)),
+            Some(share),
             Some(state.total_size),
-            None,
+            clock.seconds_left(share),
         );
     })
 }
@@ -870,8 +1033,11 @@ fn encode_within(
 ) -> Result<(), AppError> {
     let private = Private::default();
     let mut budget = target_size::budget(target, source, cut);
+    let (_, length_us) = source.output_length(cut);
     let measure = ffmpeg::precise_cut_within(source, cut, &budget, BudgetPass::Measure);
-    let measured = run_encoder(ctx, ffmpeg_path, measure, cut.length_us, (0.0, 0.4))?;
+    let clock = EncodeClock::start();
+    let first = (0.0, 0.4);
+    let measured = run_encoder(ctx, ffmpeg_path, measure, length_us, first, &clock)?;
     if !measured.status.success() {
         return Err(ffmpeg_error(&measured.log, Stage::Write, &private));
     }
@@ -881,7 +1047,8 @@ fn encode_within(
             output: staged,
         };
         let write = ffmpeg::precise_cut_within(source, cut, &budget, pass);
-        encode_and_check(ctx, ffmpeg_path, write, cut.length_us, (0.4, 1.0), staged)?;
+        let rest = (0.4, 1.0);
+        encode_and_check(ctx, ffmpeg_path, write, length_us, rest, &clock, staged)?;
         let bytes = fs::metadata(staged).map_or(u64::MAX, |file| file.len());
         if bytes <= target.bytes() {
             return Ok(());
@@ -1087,12 +1254,14 @@ fn open_stream(
         return Ok(None);
     }
     let saved = source.saved_lookup.load(ctx.cancel_token())?;
-    let Some(address) = saved.as_deref().and_then(single_file_address) else {
+    let Some((address, available_at)) = saved.as_deref().and_then(single_file_address) else {
         return Ok(None);
     };
-    let media = match RemoteMedia::open(runtime, address) {
+    let media = match RemoteMedia::open(runtime, address, available_at, ctx.cancel_token()) {
         Ok(media) => media,
         Err(error) => {
+            // A cancelled job must not go on to the download.
+            ctx.check_cancelled()?;
             tracing::warn!(detail = %error.detail_redacted, "could not play without a download");
             return Ok(None);
         }
@@ -1660,6 +1829,7 @@ fn download_source(
         if !res.status.success() {
             if !has_fresh_address && is_address_refused(&res.log) {
                 has_fresh_address = true;
+                ctx.go_alone()?;
                 let _ = fs::remove_dir_all(&dl_dir);
                 dl_dir = allocate_download_dir(ctx.workspace_dir())?;
                 continue;
@@ -2000,6 +2170,15 @@ pub fn probe_keyframe_before_ms(
     run(Some((in_ms, in_ms.saturating_add(1_000)))).or_else(|| run(None))
 }
 
+/// The extension of a copy without encoding. A file from the cache has none of its own.
+fn copy_extension(source: &Path, info: &MediaInfo) -> &'static str {
+    match (info.is_matroska, source.extension()) {
+        (true, Some(ext)) if ext == "webm" => "webm",
+        (true, _) => "mkv",
+        (false, _) => "mp4",
+    }
+}
+
 pub(crate) fn replace_extension(name: &str, ext: &str) -> String {
     match name.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => format!("{stem}.{ext}"),
@@ -2041,14 +2220,15 @@ pub(crate) mod tests {
 
     #[test]
     fn only_a_rate_limit_keeps_a_failed_renewal_from_trying_the_address() {
-        let failing = |code| {
-            SavedLookup::Known(Arc::new(move |_: &CancelToken| {
+        let failing = |code| SavedLookup::Known {
+            is_fresh: Arc::new(|| false),
+            renew: Arc::new(move |_: &CancelToken| {
                 Err(AppError {
                     code,
                     retryable: true,
                     detail_redacted: "renewal failed".into(),
                 })
-            }))
+            }),
         };
         let cancel = CancelToken::default();
         let other = failing(ErrorCode::ExtractorFailed).load(&cancel);
@@ -2243,6 +2423,202 @@ pub(crate) mod tests {
             Ok(())
         });
         assert_eq!(state, JobState::Completed);
+    }
+
+    #[test]
+    fn a_fast_cut_from_the_cache_keeps_the_container() {
+        let tools = offline_tools();
+        let source = long_source();
+        for ext in ["mkv", "mp4"] {
+            let name = format!("cached_{ext}");
+            let output_dir = std::env::temp_dir()
+                .join(format!("ask2clip_{name}_{}", std::process::id()))
+                .join("output");
+            let state = run_job(&name, |ctx, cache, paths| {
+                let file = ctx.workspace_dir().join(format!("section.{ext}"));
+                make_video(&tools.ffmpeg, &file, 5);
+                let key = CacheKey {
+                    platform: source.platform,
+                    media_id: source.media_id.clone(),
+                    format_key: quality_format_key(Pick::Copy(Quality::Original)),
+                    range_ms: Some((0, 5_000)),
+                };
+                let now = now_utc_secs();
+                cache
+                    .put(CacheKind::Sources, key, None, Some(ext.into()), &file, now)
+                    .unwrap();
+                let params = QuickExportParams {
+                    source: source.clone(),
+                    range: Some((2_000, 4_000)),
+                    at_ms: None,
+                    cut: Cut::Fast,
+                    quality: Quality::Original,
+                    format: ExportFormat::Video,
+                    target_size: None,
+                    crop: None,
+                    speed: Speed::NORMAL,
+                    normalize_loudness: false,
+                    cookie_file: None,
+                    output_dir: output_dir.clone(),
+                    output_name: "clip.mp4".into(),
+                    tools: tools.clone(),
+                    paths: paths.clone(),
+                };
+                let outcome = run_quick_export(ctx, cache, &params)?;
+                assert_eq!(outcome.output_name, Some(format!("clip.{ext}")));
+                Ok(())
+            });
+            assert_eq!(state, JobState::Completed);
+        }
+    }
+
+    #[test]
+    fn another_speed_needs_an_encoded_range_and_limits_apply_to_the_output() {
+        let mut source = long_source();
+        source.duration_ms = 1_000_000;
+        let root = std::env::temp_dir().join("ask2clip_speed_params");
+        let params = QuickExportParams {
+            source,
+            range: Some((1_000, 2_000)),
+            at_ms: None,
+            cut: Cut::Precise,
+            quality: Quality::Original,
+            format: ExportFormat::Video,
+            target_size: None,
+            crop: None,
+            speed: Speed::new(200).unwrap(),
+            normalize_loudness: false,
+            cookie_file: None,
+            output_dir: root.clone(),
+            output_name: "clip.mp4".into(),
+            tools: offline_tools(),
+            paths: StoragePaths::under_root(&root),
+        };
+        let code = |change: &dyn Fn(&mut QuickExportParams)| {
+            let mut params = params.clone();
+            change(&mut params);
+            check_params(&params).err().map(|error| error.code)
+        };
+        let refused = Some(ErrorCode::RangeInvalid);
+
+        assert_eq!(code(&|_| {}), None);
+        assert_eq!(code(&|p| p.cut = Cut::Fast), refused);
+        assert_eq!(code(&|p| p.range = None), refused);
+        for format in [ExportFormat::M4a, ExportFormat::Mp3, ExportFormat::Gif] {
+            let change = |p: &mut QuickExportParams| (p.format, p.cut) = (format, Cut::Fast);
+            assert_eq!(code(&change), None, "{format:?}");
+        }
+        let picture = |p: &mut QuickExportParams| {
+            (p.format, p.range, p.at_ms) = (ExportFormat::Png, None, Some(1_000));
+        };
+        assert_eq!(code(&picture), refused);
+
+        let target = TargetSize::Mb10;
+        let longest = target.max_length_ms();
+        let sized = |length_ms, pct| {
+            code(&|p| {
+                p.range = Some((0, length_ms));
+                p.speed = Speed::new(pct).unwrap();
+                p.target_size = Some(target);
+            })
+        };
+        assert_eq!(sized(2 * longest, 200), None);
+        assert_eq!(sized(2 * longest + 2, 200), refused);
+        assert_eq!(sized(longest / 2, 50), None);
+        assert_eq!(sized(longest / 2 + 1, 50), refused);
+    }
+
+    #[test]
+    fn a_retried_export_keeps_its_speed() {
+        use crate::dto::JobKind;
+        use crate::jobs::{JobEngine, JobRequest, JobSnapshot, JobSnapshotItem};
+        use crate::storage::log::{LogRing, RedactionConfig};
+
+        let root = std::env::temp_dir().join(format!("ask2clip_retry_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let paths = StoragePaths::under_root(&root);
+        let output_dir = root.join("output");
+        fs::create_dir_all(&output_dir).unwrap();
+        let engine = JobEngine::new(paths.clone(), LogRing::new(RedactionConfig::default()));
+        let cache = CacheStore::new(paths.clone());
+        let params = QuickExportParams {
+            source: long_source(),
+            range: Some((2_000, 4_000)),
+            at_ms: None,
+            cut: Cut::Precise,
+            quality: Quality::Original,
+            format: ExportFormat::Video,
+            target_size: None,
+            crop: None,
+            speed: Speed::new(200).unwrap(),
+            normalize_loudness: false,
+            cookie_file: None,
+            output_dir: output_dir.clone(),
+            output_name: "clip.mp4".into(),
+            tools: offline_tools(),
+            paths: paths.clone(),
+        };
+        let request = JobRequest {
+            idempotency_key: None,
+            parent_job_id: None,
+            snapshot: JobSnapshot {
+                kind: JobKind::QuickExport,
+                edl_rev: None,
+                items: vec![JobSnapshotItem {
+                    index: 0,
+                    clip_id: None,
+                    source_key: None,
+                    output_dir: output_dir.clone(),
+                    output_name: "clip.mp4".into(),
+                    estimated_bytes: None,
+                    payload: r#"{"speed_pct":200}"#.into(),
+                }],
+            },
+            available_space_override: Some(1 << 30),
+        };
+        let run = |job_id: &str| {
+            engine.execute_registered(job_id, None, |ctx, _| {
+                run_quick_export(ctx, &cache, &params)
+            })
+        };
+        // Nothing is in the cache and nothing can be downloaded yet.
+        let (first, _) = engine.register(&request).unwrap();
+        assert_eq!(run(&first).state, JobState::Failed);
+
+        let file = root.join("section.mp4");
+        make_video(&params.tools.ffmpeg, &file, 5);
+        let key = CacheKey {
+            platform: params.source.platform,
+            media_id: params.source.media_id.clone(),
+            format_key: quality_format_key(Pick::Encode(Quality::Original)),
+            range_ms: Some((0, 5_000)),
+        };
+        cache
+            .put(
+                CacheKind::Sources,
+                key,
+                None,
+                Some("mp4".into()),
+                &file,
+                now_utc_secs(),
+            )
+            .unwrap();
+        let retry = engine.build_retry_failed_request(&first, None).unwrap();
+        assert_eq!(retry.snapshot.items[0].payload, r#"{"speed_pct":200}"#);
+        let (second, _) = engine.register(&retry).unwrap();
+        let summary = run(&second);
+        assert_eq!(summary.state, JobState::Completed, "{:?}", summary.error);
+        let name = summary.items[0].output_name.as_ref().unwrap();
+        let info = probe_media_info(
+            &params.tools.ffprobe,
+            &output_dir.join(name),
+            &root,
+            &CancelToken::default(),
+        )
+        .unwrap();
+        let length = info.duration_us.unwrap();
+        assert!((length - 1_000_000).abs() <= 50_000, "{length}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2527,6 +2903,7 @@ pub(crate) mod tests {
     fn approx_eof_adjustment_only_triggers_within_one_second_near_end() {
         let info = MediaInfo {
             is_mpeg_ts: false,
+            is_matroska: false,
             start_us: Some(0),
             duration_us: Some(59_400_000),
             video: vec![ffprobe::VideoStream {

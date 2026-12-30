@@ -20,9 +20,10 @@ const BYTES_PER_FRAME: f64 = 16.0;
 const AUDIO_INDEX_BYTES_PER_SECOND: f64 = 470.0;
 
 pub fn budget(target: TargetSize, source: &Source, cut: &PreciseCut) -> Budget {
-    let length = (cut.length_us as f64 / 1e6).max(0.001);
-    let rate = cut.frames as f64 / length;
-    let mut index = HEADER_BYTES + cut.frames as f64 * BYTES_PER_FRAME;
+    let (frames, length_us) = source.output_length(cut);
+    let length = (length_us as f64 / 1e6).max(0.001);
+    let rate = frames as f64 / length;
+    let mut index = HEADER_BYTES + frames as f64 * BYTES_PER_FRAME;
     if source.has_audio {
         index += length * AUDIO_INDEX_BYTES_PER_SECOND;
     }
@@ -75,15 +76,22 @@ mod tests {
 
     use super::*;
     use crate::engine::ffmpeg::Color;
+    use crate::time::{Retime, Speed};
 
     fn plan(target: TargetSize, seconds: u64, short_edge: u32) -> Budget {
+        plan_at(target, seconds, short_edge, Speed::NORMAL)
+    }
+
+    fn plan_at(target: TargetSize, seconds: u64, short_edge: u32, speed: Speed) -> Budget {
         let source = Source {
             file: Path::new("source.mp4"),
             shape: (16, 9),
             short_edge,
             color: Color::Tagged,
             has_audio: true,
+            is_mono: false,
             crop: None,
+            retime: Retime::new(speed, (30, 1)),
         };
         let cut = PreciseCut {
             seek_us: 0,
@@ -92,6 +100,24 @@ mod tests {
             held: None,
         };
         budget(target, &source, &cut)
+    }
+
+    #[test]
+    fn the_bits_are_planned_for_the_length_of_the_output() {
+        let half = Speed::new(50).unwrap();
+        let double = Speed::new(200).unwrap();
+        for target in [TargetSize::Mb10, TargetSize::Mb50] {
+            assert_eq!(
+                plan_at(target, 30, 1080, half),
+                plan(target, 60, 1080),
+                "{target:?}"
+            );
+            assert_eq!(
+                plan_at(target, 120, 1080, double),
+                plan(target, 60, 1080),
+                "{target:?}"
+            );
+        }
     }
 
     #[test]

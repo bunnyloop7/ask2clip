@@ -60,6 +60,11 @@ export function checkPrivateData(files) {
   ]);
 }
 
+/** U+FFFD is what is left of text that went through a tool with another encoding. */
+export function checkEncoding(files) {
+  return files.flatMap(({ file, text }) => findAll(file, text, [['broken character', /\ufffd+/g]]));
+}
+
 export function checkShellUse(files) {
   return files
     .filter(({ file }) => CODE_FILE.test(file))
@@ -248,6 +253,7 @@ export function checkFiles(root) {
   const files = readRepoFiles(root);
   return [
     ...checkPrivateData(files),
+    ...checkEncoding(files),
     ...checkShellUse(files),
     ...checkDocs(files, (file) => existsSync(path.join(root, file))),
     ...checkIpcCommands(files),

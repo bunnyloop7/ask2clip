@@ -271,7 +271,8 @@ fn parse_quick_prefs(
         warn_field("quick_prefs", warnings);
         return *default;
     };
-    check_unknown_keys(map, "quick_prefs", &["cut", "quality"], warnings);
+    let known = ["cut", "quality", "copy_when_done"];
+    check_unknown_keys(map, "quick_prefs", &known, warnings);
     let mut out = *default;
     if let Some(v) = map.get("cut") {
         out.cut = parse_or_default::<Cut>(v, "quick_prefs.cut", default.cut, warnings);
@@ -279,6 +280,10 @@ fn parse_quick_prefs(
     if let Some(v) = map.get("quality") {
         out.quality =
             parse_or_default::<Quality>(v, "quick_prefs.quality", default.quality, warnings);
+    }
+    if let Some(v) = map.get("copy_when_done") {
+        let field = "quick_prefs.copy_when_done";
+        out.copy_when_done = parse_or_default(v, field, default.copy_when_done, warnings);
     }
     out
 }
@@ -528,6 +533,29 @@ mod tests {
         assert_eq!(loaded.settings.ai.provider, None);
         assert_eq!(loaded.settings.ai.token_budget, 12000);
         assert!(loaded.warnings.len() >= 5);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_when_done_is_optional_and_off() {
+        let dir = temp_dir("copy");
+        let path = dir.join("settings.json");
+        let store = SettingsStore::new(&path);
+        let load = |prefs: &str| {
+            let text = format!(r#"{{ "schema_version": 1, "quick_prefs": {prefs} }}"#);
+            fs::write(&path, text).unwrap();
+            store.load().unwrap()
+        };
+        let old = load(r#"{ "cut": "precise", "quality": "original" }"#);
+        assert!(old.warnings.is_empty(), "{:?}", old.warnings);
+        assert!(!old.settings.quick_prefs.copy_when_done);
+        let on = load(r#"{ "copy_when_done": true }"#);
+        assert!(on.settings.quick_prefs.copy_when_done);
+        store.save(&on.settings).unwrap();
+        assert_eq!(store.load().unwrap().settings, on.settings);
+        let bad = load(r#"{ "copy_when_done": "yes" }"#);
+        assert!(!bad.settings.quick_prefs.copy_when_done);
+        assert_eq!(bad.warnings.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

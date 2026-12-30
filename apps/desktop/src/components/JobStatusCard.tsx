@@ -1,13 +1,18 @@
 import {
+  canRetryJob,
   errorGuidance,
+  formatRemaining,
   formatTime,
+  hasJobOutput,
   isJobFinished,
-  type JobKind,
   type JobSummary,
+  jobKindLabel,
   type Locale,
   type MessageCatalog,
   type QcCheck,
   type QcCheckId,
+  qcMessage,
+  speedLabel,
 } from '@ask2clip/core';
 import { useState } from 'react';
 
@@ -22,6 +27,10 @@ export interface JobStatusCardProps {
   job: JobSummary;
   /** Shown until there is a file name. */
   label?: string;
+  /** Of the saved file, in percent. The range stays that of the source. */
+  speedPct?: number;
+  /** The clips of a joined video as text, to be copied once the video is there. */
+  clipList?: string;
   locale: Locale;
   progress: JobProgressView | null;
   t: MessageCatalog;
@@ -29,7 +38,11 @@ export interface JobStatusCardProps {
   onReveal: (jobId: string) => void;
   /** Resolves to whether the files are on the clipboard. */
   onCopy: (jobId: string) => Promise<boolean>;
-  onRetryFailed?: (jobId: string) => void;
+  /** Resolves when the command has run. */
+  onRetryFailed?: (jobId: string) => Promise<void>;
+  onAdjustRange?: (jobId: string) => void;
+  /** The app has copied the files on its own. */
+  isAutoCopied?: boolean;
 }
 
 function formatBytesShort(bytes: number): string {
@@ -45,20 +58,7 @@ function summarizeQc(checks: readonly QcCheck[]): { warnings: QcCheck[]; failure
   };
 }
 
-function labelJobKind(kind: JobKind, t: MessageCatalog): string {
-  switch (kind) {
-    case 'quick_export':
-      return t.jobKindQuickExport;
-    case 'board_individual':
-      return t.jobKindBoardIndividual;
-    case 'board_composite':
-      return t.jobKindBoardComposite;
-    default:
-      return kind;
-  }
-}
-
-function labelJobState(state: string, t: MessageCatalog): string {
+export function labelJobState(state: string, t: MessageCatalog): string {
   switch (state.toUpperCase()) {
     case 'QUEUED':
     case 'PENDING':
@@ -136,9 +136,93 @@ function labelQcCheck(id: QcCheckId, t: MessageCatalog): string {
   }
 }
 
+export function JobProgressBlock({
+  job,
+  progress,
+  t,
+}: Pick<JobStatusCardProps, 'job' | 'progress' | 't'>) {
+  const pct = progress?.pct ?? null;
+  return (
+    <div className="progress-block">
+      <div className="progress-bar-track">
+        <div
+          className={`progress-bar-fill ${pct === null ? 'progress-indeterminate' : ''}`}
+          style={pct !== null ? { width: `${Math.round(pct * 100)}%` } : undefined}
+        />
+      </div>
+      <div className="row wrap muted mono">
+        <span>{labelJobState(progress?.stage ?? job.state, t)}</span>
+        {pct !== null && <span>{Math.round(pct * 100)}%</span>}
+        {progress?.bytes != null && <span>{formatBytesShort(progress.bytes)}</span>}
+        {/* An estimate of a stage that is over says nothing about this one. */}
+        {progress?.eta_s != null && progress.stage === job.state && (
+          <span>{formatRemaining(progress.eta_s, t)}</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/** Copy the files and show them, for a job that has made some. */
+export function JobOutputButtons({
+  jobId,
+  t,
+  onCopy,
+  onReveal,
+  isAutoCopied,
+  canCopy = true,
+}: Pick<JobStatusCardProps, 't' | 'onCopy' | 'onReveal' | 'isAutoCopied'> & {
+  jobId: string;
+  canCopy?: boolean;
+}) {
+  const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
+  return (
+    <>
+      {canCopy && (
+        <button
+          type="button"
+          className="btn-sm btn-primary"
+          onClick={() =>
+            void onCopy(jobId).then((isCopied) => setCopiedJobId(isCopied ? jobId : null))
+          }
+        >
+          {isAutoCopied || copiedJobId === jobId ? t.outputCopied : t.copyOutput}
+        </button>
+      )}
+      <button type="button" className="btn-sm" onClick={() => onReveal(jobId)}>
+        {t.revealOutput}
+      </button>
+    </>
+  );
+}
+
+export function JobRetryButton({
+  job,
+  t,
+  onRetry,
+}: Pick<JobStatusCardProps, 'job' | 't'> & { onRetry: (jobId: string) => Promise<void> }) {
+  const [isRetrying, setIsRetrying] = useState(false);
+  const failedCount = job.items.filter((item) => item.state === 'failed').length;
+  return (
+    <button
+      type="button"
+      className="btn-sm"
+      disabled={isRetrying}
+      onClick={() => {
+        setIsRetrying(true);
+        void onRetry(job.job_id).finally(() => setIsRetrying(false));
+      }}
+    >
+      {job.state === 'FAILED' ? t.jobRetry : `${t.jobRetryFailed} (${failedCount})`}
+    </button>
+  );
+}
+
 export function JobStatusCard({
   job,
   label,
+  speedPct = 100,
+  clipList,
   locale,
   progress,
   t,
@@ -146,20 +230,19 @@ export function JobStatusCard({
   onReveal,
   onCopy,
   onRetryFailed,
+  onAdjustRange,
+  isAutoCopied,
 }: JobStatusCardProps) {
-  const [copiedJobId, setCopiedJobId] = useState<string | null>(null);
+  const [isListCopied, setIsListCopied] = useState(false);
   const isTerminal = isJobFinished(job.state);
-  const pct = progress?.pct ?? null;
   const completedCount = job.items.filter((item) => item.state === 'completed').length;
-  const failedCount = job.items.filter((item) => item.state === 'failed').length;
-  const hasOutput =
-    job.state === 'COMPLETED' || (job.state === 'PARTIALLY_COMPLETED' && completedCount > 0);
+  const hasOutput = hasJobOutput(job);
 
   return (
     <section className="job-card">
       <div className="header-row wrap">
         <div className="row">
-          <span className="badge">{labelJobKind(job.kind, t)}</span>
+          <span className="badge">{jobKindLabel(job.kind, t)}</span>
           <span className={`badge ${badgeToneForState(job.state)}`}>
             {labelJobState(job.state, t)}
           </span>
@@ -180,47 +263,40 @@ export function JobStatusCard({
             </button>
           )}
           {hasOutput && (
+            <JobOutputButtons
+              jobId={job.job_id}
+              t={t}
+              onCopy={onCopy}
+              onReveal={onReveal}
+              isAutoCopied={isAutoCopied}
+            />
+          )}
+          {hasOutput && job.kind === 'board_composite' && clipList && (
             <button
               type="button"
-              className="btn-sm btn-primary"
+              className="btn-sm"
               onClick={() =>
-                void onCopy(job.job_id).then((isCopied) =>
-                  setCopiedJobId(isCopied ? job.job_id : null),
+                void navigator.clipboard.writeText(clipList).then(
+                  () => setIsListCopied(true),
+                  () => setIsListCopied(false),
                 )
               }
             >
-              {copiedJobId === job.job_id ? t.outputCopied : t.copyOutput}
+              {isListCopied ? t.clipListCopied : t.copyClipList}
             </button>
           )}
-          {hasOutput && (
-            <button type="button" className="btn-sm" onClick={() => onReveal(job.job_id)}>
-              {t.revealOutput}
-            </button>
+          {canRetryJob(job) && onRetryFailed && (
+            <JobRetryButton job={job} t={t} onRetry={onRetryFailed} />
           )}
-          {job.state === 'PARTIALLY_COMPLETED' && failedCount > 0 && onRetryFailed && (
-            <button type="button" className="btn-sm" onClick={() => onRetryFailed(job.job_id)}>
-              {t.jobRetryFailed} ({failedCount})
+          {isTerminal && onAdjustRange && (
+            <button type="button" className="btn-sm" onClick={() => onAdjustRange(job.job_id)}>
+              {t.jobAdjustRange}
             </button>
           )}
         </div>
       </div>
 
-      {!isTerminal && (
-        <div className="progress-block">
-          <div className="progress-bar-track">
-            <div
-              className={`progress-bar-fill ${pct === null ? 'progress-indeterminate' : ''}`}
-              style={pct !== null ? { width: `${Math.round(pct * 100)}%` } : undefined}
-            />
-          </div>
-          <div className="row wrap muted mono">
-            <span>{labelJobState(progress?.stage ?? job.state, t)}</span>
-            {pct !== null && <span>{Math.round(pct * 100)}%</span>}
-            {progress?.bytes != null && <span>{formatBytesShort(progress.bytes)}</span>}
-            {progress?.eta_s != null && <span>ETA {progress.eta_s}s</span>}
-          </div>
-        </div>
-      )}
+      {!isTerminal && <JobProgressBlock job={job} progress={progress} t={t} />}
 
       {job.error && <p className="warn">{errorGuidance(job.error.code, locale).cause}</p>}
 
@@ -242,7 +318,12 @@ export function JobStatusCard({
               <p className="muted mono">
                 {t.actualCutRange}: {formatTime(item.actual_in_ms)} –{' '}
                 {formatTime(item.actual_out_ms)}
+                {speedPct !== 100 && ` · ${speedLabel(speedPct)}`}
               </p>
+            )}
+            {/* A picture has a time and no range. */}
+            {item.actual_in_ms != null && item.actual_out_ms == null && (
+              <p className="muted mono">{formatTime(item.actual_in_ms)}</p>
             )}
             {qcSummary && (
               <div className="qc-block">
@@ -256,13 +337,10 @@ export function JobStatusCard({
                       <li
                         key={`${item.index}-${check.id}`}
                         className={check.result === 'fail' ? 'qc-fail' : 'warn'}
+                        // The developer text, for a bug report.
+                        title={[labelQcCheck(check.id, t), check.reason].filter(Boolean).join(': ')}
                       >
-                        <strong>{labelQcCheck(check.id, t)}</strong>
-                        {check.measured != null && check.id === 'start_shift'
-                          ? ` (${check.measured}s)`
-                          : check.reason
-                            ? ` — ${check.reason}`
-                            : ''}
+                        {qcMessage(check, locale)}
                       </li>
                     ))}
                   </ul>

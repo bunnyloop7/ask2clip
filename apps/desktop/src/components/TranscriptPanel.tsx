@@ -1,19 +1,31 @@
 import {
   type Cue,
+  errorGuidance,
   findActiveCueIndex,
+  findOccurrences,
+  formatQuote,
   formatTime,
   type Hit,
+  isSearchablePhrase,
+  type Locale,
   MAX_BOARD_CLIP_MS,
   type MessageCatalog,
+  occurrenceClips,
+  type SourceInfo,
   type SubtitleTrack,
   spansToRange,
   splitHighlightSegments,
   type TimeSpan,
 } from '@ask2clip/core';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { TranscriptState } from '../useTranscript';
+import { AddClipsButton, type BoardAddHandlers } from './AddClipsButton';
 
 export interface TranscriptPanelProps {
   cues: readonly Cue[];
+  state: TranscriptState;
+  locale: Locale;
+  onRetry: () => void;
   subtitles: readonly SubtitleTrack[];
   selectedLang: string;
   currentMs: number;
@@ -21,6 +33,12 @@ export interface TranscriptPanelProps {
   durationMs: number;
   inMs?: number | null;
   outMs?: number | null;
+  /** What a copied quote names as its source. */
+  source: SourceInfo;
+  /** Without it, the button itself says that the quote was copied. */
+  onQuoteCopied?: () => void;
+  /** For adding every place where the searched phrase is said. */
+  boardAdd: BoardAddHandlers;
   searchQuery: string;
   hits?: readonly Hit[];
   rangeActionLabel?: string;
@@ -84,6 +102,9 @@ const CueText = memo(function CueText({ cue, query, anchorWord, inMs, outMs }: C
 
 export function TranscriptPanel({
   cues,
+  state,
+  locale,
+  onRetry,
   subtitles,
   selectedLang,
   currentMs,
@@ -91,6 +112,9 @@ export function TranscriptPanel({
   durationMs,
   inMs,
   outMs,
+  source,
+  onQuoteCopied,
+  boardAdd,
   searchQuery,
   hits,
   rangeActionLabel,
@@ -157,7 +181,10 @@ export function TranscriptPanel({
     if (elTop < viewTop || elBottom > viewBottom) {
       scroller.scrollTo({
         top: Math.max(0, elTop - scroller.clientHeight / 3),
-        behavior: playing ? 'smooth' : 'auto',
+        behavior:
+          playing && !window.matchMedia('(prefers-reduced-motion: reduce)').matches
+            ? 'smooth'
+            : 'auto',
       });
     }
   }, [activeIdx, followPlayhead, playing]);
@@ -166,28 +193,67 @@ export function TranscriptPanel({
     () => searchQuery.trim().toLowerCase().split(/\s+/).filter(Boolean),
     [searchQuery],
   );
+  const places = useMemo(() => findOccurrences(cues, searchQuery), [cues, searchQuery]);
+  const placeClips = useMemo(
+    () => occurrenceClips(cues, places, durationMs),
+    [cues, places, durationMs],
+  );
   const visibleEntries = useMemo(() => {
     const indexed = cues.map((cue, idx) => ({ cue, idx }));
     if (filterTerms.length === 0) return indexed;
-    return indexed.filter(({ cue }) => {
+    // A phrase that runs over two lines, or is written in another width, keeps its lines.
+    const held = new Set<number>();
+    for (const place of places) {
+      for (let idx = place.firstCue; idx <= place.lastCue; idx += 1) held.add(idx);
+    }
+    return indexed.filter(({ cue, idx }) => {
       const lower = cue.text.toLowerCase();
-      return filterTerms.some((term) => lower.includes(term));
+      return held.has(idx) || filterTerms.some((term) => lower.includes(term));
     });
-  }, [cues, filterTerms]);
+  }, [cues, filterTerms, places]);
+
+  const [cursor, setCursor] = useState<{ of: typeof places; at: number } | null>(null);
+  /** The first step of a search starts at the playhead, the following ones go on from there. */
+  const stepPlace = (direction: -1 | 1) => {
+    const count = places.length;
+    if (count === 0) return;
+    let at: number;
+    if (cursor?.of === places) {
+      at = (cursor.at + direction + count) % count;
+    } else {
+      const ahead = places.findIndex((place) => place.startMs >= currentMs);
+      if (direction > 0) at = Math.max(0, ahead);
+      else at = ((ahead < 0 ? count : ahead) - 1 + count) % count;
+    }
+    const place = places[at];
+    if (!place) return;
+    setCursor({ of: places, at });
+    setFollowPlayhead(true);
+    onSeek(place.startMs);
+  };
 
   const hasWords = useMemo(() => cues.some((cue) => cue.words), [cues]);
   const spanAt = (cueIdx: number, word: number | null): TimeSpan | undefined =>
     word === null ? cues[cueIdx] : cues[cueIdx]?.words?.[word];
+  const quote = useMemo(() => formatQuote(source, cues, inMs, outMs), [source, cues, inMs, outMs]);
+  const [copiedQuote, setCopiedQuote] = useState<string | null>(null);
+  const copyQuote = async (text: string) => {
+    await navigator.clipboard.writeText(text);
+    if (onQuoteCopied) onQuoteCopied();
+    else setCopiedQuote(text);
+  };
   const hitActionText = rangeActionLabel ?? t.transcriptSelectRange;
+  const isLoading = state.status === 'idle' || state.status === 'loading';
 
   return (
-    <div className="transcript-panel">
+    <div className="transcript-panel" aria-busy={isLoading}>
       <div className="header-row wrap">
         <div className="row row-tight">
           <strong>
-            {t.transcriptSection} ({cues.length})
+            {t.transcriptSection}
+            {cues.length > 0 && ` (${cues.length})`}
           </strong>
-          {filterTerms.length > 0 && (
+          {filterTerms.length > 0 && cues.length > 0 && (
             <span className="badge badge-accent mono">
               {visibleEntries.length} {t.transcriptMatchesCount}
             </span>
@@ -222,6 +288,17 @@ export function TranscriptPanel({
               {t.snapToTranscript}
             </button>
           )}
+          {cues.length > 0 && (
+            <button
+              type="button"
+              className="pill-btn"
+              disabled={quote === null}
+              title={quote === null ? t.copyQuoteUnavailable : undefined}
+              onClick={() => quote !== null && void copyQuote(quote)}
+            >
+              {quote !== null && quote === copiedQuote ? t.quoteCopied : t.copyQuote}
+            </button>
+          )}
           {onExportSrt && cues.length > 0 && (
             <button type="button" className="pill-btn" onClick={onExportSrt}>
               {t.transcriptExportSrt}
@@ -241,6 +318,13 @@ export function TranscriptPanel({
           className="grow"
           value={searchQuery}
           onChange={(e) => onSearchQueryChange(e.target.value)}
+          onKeyDown={(e) => {
+            const { isComposing, keyCode } = e.nativeEvent;
+            if (e.key !== 'Enter' || isComposing || keyCode === 229) return;
+            if (e.ctrlKey || e.metaKey || e.altKey) return;
+            // The form is still submitted, so the list of hits follows as before.
+            stepPlace(e.shiftKey ? -1 : 1);
+          }}
           placeholder={t.transcriptSearch}
           aria-label={t.transcriptSearch}
         />
@@ -258,6 +342,43 @@ export function TranscriptPanel({
           {t.transcriptSearch}
         </button>
       </form>
+
+      {cues.length > 0 && isSearchablePhrase(searchQuery) && (
+        <div className="row wrap row-tight">
+          <span className="badge mono">
+            {places.length === 1
+              ? t.transcriptPlaceOne
+              : t.transcriptPlaces.replace('{n}', String(places.length))}
+          </span>
+          <button
+            type="button"
+            className="pill-btn"
+            disabled={places.length === 0}
+            title={`${t.transcriptPrevPlace} (Shift+Enter)`}
+            aria-label={t.transcriptPrevPlace}
+            onClick={() => stepPlace(-1)}
+          >
+            &lsaquo;
+          </button>
+          <button
+            type="button"
+            className="pill-btn"
+            disabled={places.length === 0}
+            title={`${t.transcriptNextPlace} (Enter)`}
+            aria-label={t.transcriptNextPlace}
+            onClick={() => stepPlace(1)}
+          >
+            &rsaquo;
+          </button>
+          <AddClipsButton
+            {...boardAdd}
+            source={source}
+            clips={placeClips}
+            label={t.addAllToBoard}
+            t={t}
+          />
+        </div>
+      )}
 
       {hits && hits.length > 0 && (
         <div className="hit-list">
@@ -286,8 +407,19 @@ export function TranscriptPanel({
         </div>
       )}
 
-      {cues.length === 0 ? (
-        <p className="muted">{t.transcriptEmpty}</p>
+      {state.status === 'failed' ? (
+        <div className="row wrap">
+          <p className="warn" role="alert">
+            {errorGuidance(state.code, locale).cause}
+          </p>
+          <button type="button" className="btn-sm" onClick={onRetry}>
+            {t.jobRetry}
+          </button>
+        </div>
+      ) : cues.length === 0 ? (
+        <p className="muted" role="status">
+          {isLoading ? t.transcriptLoading : t.transcriptEmpty}
+        </p>
       ) : (
         <>
           <p className="muted">{hasWords ? t.transcriptWordHint : t.transcriptRangeHint}</p>

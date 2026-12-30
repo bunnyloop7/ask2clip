@@ -1,5 +1,7 @@
 //! Progress lines of `yt-dlp` and `ffmpeg` (docs/02 §2.4, docs/03 §3.3).
 
+use std::time::Duration;
+
 /// A line that the download arguments of [`super::ytdlp`] make `yt-dlp` print.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DownloadLine {
@@ -164,6 +166,58 @@ impl EncodeProgress {
     }
 }
 
+/// Before this much of a stage, the speed says little about the rest of it.
+const ESTIMATE_AFTER: Duration = Duration::from_secs(3);
+const ESTIMATE_AFTER_SHARE: f64 = 0.02;
+/// How long it takes until about two thirds of a change of speed show in the estimate.
+const SMOOTHING_SECONDS: f64 = 4.0;
+
+/// Time left of an encoding stage, from the share that is done and the time that this took. The
+/// speed that FFmpeg reports is not used: it varies too much.
+#[derive(Debug, Clone, Default)]
+pub struct RemainingTime {
+    /// Where the current measurement began: time and share.
+    from: (Duration, f64),
+    share: f64,
+    /// The smoothed length of the whole measurement, and when it was last updated.
+    total: Option<(f64, Duration)>,
+    shown: Option<u64>,
+}
+
+impl RemainingTime {
+    /// Seconds left at `share` (0 to 1), `elapsed` after the start of the stage. A share that
+    /// goes back, as after an encoder fallback, starts a new measurement.
+    pub fn update(&mut self, share: f64, elapsed: Duration) -> Option<u64> {
+        if share < self.share - 0.001 {
+            *self = Self {
+                from: (elapsed, share),
+                ..Self::default()
+            };
+        }
+        self.share = share;
+        let spent = elapsed.saturating_sub(self.from.0);
+        let done = (share - self.from.1) / (1.0 - self.from.1);
+        if share >= 1.0 || spent < ESTIMATE_AFTER || done < ESTIMATE_AFTER_SHARE {
+            return None;
+        }
+        let spent = spent.as_secs_f64();
+        let measured = spent / done;
+        let total = self.total.map_or(measured, |(total, at)| {
+            let passed = elapsed.saturating_sub(at).as_secs_f64();
+            total + (measured - total) * (1.0 - (-passed / SMOOTHING_SECONDS).exp())
+        });
+        self.total = Some((total, elapsed));
+        let left = (total - spent).max(0.0).round() as u64;
+        // Small rises are noise. Falling is what is expected.
+        let left = match self.shown {
+            Some(shown) if left > shown && left - shown <= (shown / 10).max(3) => shown,
+            _ => left,
+        };
+        self.shown = Some(left);
+        Some(left)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -280,5 +334,53 @@ mod tests {
         assert_eq!(blocks[1].total_size, 9000);
         assert_eq!(blocks[1].share(500_000), 1.0);
         assert_eq!(read("Press [q] to stop\nout_time_us=-23219\n"), []);
+    }
+
+    fn at(seconds: f64) -> Duration {
+        Duration::from_secs_f64(seconds)
+    }
+
+    #[test]
+    fn no_time_left_before_there_is_enough_to_go_by() {
+        let mut time = RemainingTime::default();
+        assert_eq!(time.update(0.5, at(2.9)), None);
+        let mut time = RemainingTime::default();
+        assert_eq!(time.update(0.019, at(60.0)), None);
+        assert_eq!(time.update(0.25, at(75.0)), Some(225));
+        assert_eq!(time.update(1.0, at(300.0)), None);
+    }
+
+    #[test]
+    fn time_left_does_not_jump_with_the_speed() {
+        let mut time = RemainingTime::default();
+        let mut shown = Vec::new();
+        // 1 % per second on average, but it arrives in steps of 2 %.
+        for tick in 200..600 {
+            let seconds = f64::from(tick) / 10.0;
+            let share = f64::from(tick / 20 * 2) / 100.0;
+            shown.push(time.update(share, at(seconds)).unwrap());
+        }
+        assert!(shown.windows(2).all(|pair| pair[1] <= pair[0]), "{shown:?}");
+        assert!(shown.last().unwrap().abs_diff(40) <= 6, "{shown:?}");
+    }
+
+    #[test]
+    fn a_real_slowdown_raises_the_time_left() {
+        let mut time = RemainingTime::default();
+        assert_eq!(time.update(0.5, at(10.0)), Some(10));
+        let later = (11..=40).filter_map(|s| time.update(0.5, at(f64::from(s))));
+        assert!(later.last().unwrap() > 25);
+    }
+
+    #[test]
+    fn a_share_that_starts_again_starts_the_estimate_again() {
+        let mut time = RemainingTime::default();
+        assert_eq!(time.update(0.6, at(60.0)), Some(40));
+        assert_eq!(time.update(0.0, at(61.0)), None);
+        assert_eq!(time.update(0.1, at(63.0)), None);
+        assert_eq!(time.update(0.1, at(71.0)), Some(90));
+        // A second pass that begins part of the way is measured from there.
+        assert_eq!(time.update(0.08, at(100.0)), None);
+        assert_eq!(time.update(0.54, at(110.0)), Some(10));
     }
 }

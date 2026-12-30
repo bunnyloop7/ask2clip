@@ -4,6 +4,7 @@ import {
   formatTime,
   fullTimelineView,
   type HeatmapPoint,
+  type Locale,
   type MessageCatalog,
   MIN_CLIP_MS,
   type Os,
@@ -11,6 +12,7 @@ import {
   panTimeline,
   type StoryboardSprite,
   slipTimelineRange,
+  spokenTime,
   storyboardTileAt,
   TIMELINE_ZOOM_STEP,
   type TimelineView,
@@ -30,6 +32,7 @@ export interface TimelineWaveform {
   start_ms: number;
   end_ms: number;
   peaks: readonly number[];
+  silences: readonly { start_ms: number; end_ms: number }[];
 }
 
 export interface TrimTimelineProps {
@@ -46,6 +49,9 @@ export interface TrimTimelineProps {
   previewWindow?: PreviewWindow | null;
   storyboards?: readonly StoryboardSprite[];
   markers?: readonly TimelineProposalMarker[];
+  /** Ranges of this video that are on the board already. */
+  boardMarks?: readonly TimelineProposalMarker[];
+  locale: Locale;
   t: MessageCatalog;
   onActiveHandleChange: (edge: 'in' | 'out') => void;
   onSeek: (targetMs: number) => void;
@@ -53,15 +59,60 @@ export interface TrimTimelineProps {
   onScrub: (targetMs: number) => void;
   onRangeChange: (inMs: number, outMs: number) => void;
   onRangeCommit?: (inMs: number, outMs: number) => void;
+  /** An arrow key on a handle. */
+  onNudge: (edge: 'in' | 'out', deltaMs: number) => void;
   onMarkerClick?: (marker: TimelineProposalMarker) => void;
   onSetIn?: () => void;
   onSetOut?: () => void;
   onStepFrame?: (delta: -1 | 1) => void;
   onPlaySelection?: () => void;
+  /** `null` if no pause is near either edge. */
+  onSnapToPauses?: (() => void) | null;
+  /** What a key could not do, shown beside the snap button. */
+  keyNotice?: string | null;
 }
 
 export function mediaUrlForToken(os: Os, token: string): string {
   return os === 'macos' ? `a2cmedia://localhost/${token}` : `http://a2cmedia.localhost/${token}`;
+}
+
+/** The step of an arrow key on a range handle or a time field, like that of `[` and `]`. */
+function arrowStepMs(event: React.KeyboardEvent): number {
+  if (event.ctrlKey || event.metaKey || event.altKey) return 0;
+  let direction = 0;
+  if (event.key === 'ArrowUp' || event.key === 'ArrowRight') direction = 1;
+  if (event.key === 'ArrowDown' || event.key === 'ArrowLeft') direction = -1;
+  return direction * (event.shiftKey ? 1000 : 100);
+}
+
+/**
+ * What makes a time field a spin button, so that a screen reader says its value in words. Up and
+ * down step the time. Left and right still move the text cursor.
+ */
+export function timeFieldProps(
+  edge: 'in' | 'out',
+  ms: number | null,
+  durationMs: number,
+  locale: Locale,
+  onActiveHandleChange: (edge: 'in' | 'out') => void,
+  onNudge: (edge: 'in' | 'out', deltaMs: number) => void,
+) {
+  return {
+    className: 'mono time-input',
+    role: 'spinbutton',
+    'aria-valuemin': 0,
+    'aria-valuemax': durationMs,
+    'aria-valuenow': ms ?? undefined,
+    'aria-valuetext': ms === null ? undefined : spokenTime(ms, locale),
+    onFocus: () => onActiveHandleChange(edge),
+    onKeyDown: (event: React.KeyboardEvent) => {
+      if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+      const deltaMs = arrowStepMs(event);
+      if (!deltaMs) return;
+      event.preventDefault();
+      onNudge(edge, deltaMs);
+    },
+  };
 }
 
 export function TrimTimeline({
@@ -78,17 +129,22 @@ export function TrimTimeline({
   previewWindow,
   storyboards,
   markers,
+  boardMarks,
+  locale,
   t,
   onActiveHandleChange,
   onSeek,
   onScrub,
   onRangeChange,
   onRangeCommit,
+  onNudge,
   onMarkerClick,
   onSetIn,
   onSetOut,
   onStepFrame,
   onPlaySelection,
+  onSnapToPauses,
+  keyNotice,
 }: TrimTimelineProps) {
   const trackRef = useRef<HTMLElement | null>(null);
   const isDraggingRef = useRef(false);
@@ -108,6 +164,7 @@ export function TrimTimeline({
   const clampedOut = Math.max(clampedIn, Math.min(safeDuration, outMs));
   const clampedCurrent = Math.max(0, Math.min(safeDuration, currentMs));
   const clipDurationMs = Math.max(0, clampedOut - clampedIn);
+  const maxLenMs = maxClipMs && maxClipMs >= MIN_CLIP_MS ? maxClipMs : safeDuration;
 
   const isInView = (ms: number) => ms >= view.startMs && ms <= view.endMs;
   const pctOf = (ms: number) => Math.max(0, Math.min(100, ((ms - view.startMs) / viewSpan) * 100));
@@ -131,6 +188,17 @@ export function TrimTimeline({
     if (isDraggingRef.current) return;
     setView((prev) => followTimelinePosition(prev, safeDuration, previousMs, clampedCurrent));
   }, [clampedCurrent, safeDuration]);
+
+  const [trackWidth, setTrackWidth] = useState(0);
+  useEffect(() => {
+    const track = trackRef.current;
+    if (!track) return;
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) setTrackWidth(entry.contentRect.width);
+    });
+    observer.observe(track);
+    return () => observer.disconnect();
+  }, []);
 
   // React listens for the wheel passively, so it could not keep the page from scrolling.
   useEffect(() => {
@@ -169,8 +237,6 @@ export function TrimTimeline({
       onActiveHandleChange(edge);
       const startBound = edge === 'in' ? clampedIn : clampedOut;
       const grabDelta = msFromClientX(event.clientX) - startBound;
-      const maxLen = maxClipMs && maxClipMs >= MIN_CLIP_MS ? maxClipMs : safeDuration;
-
       let latestIn = clampedIn;
       let latestOut = clampedOut;
       let hasMoved = false;
@@ -180,7 +246,7 @@ export function TrimTimeline({
         const raw = msFromClientX(ev.clientX) - grabDelta;
         hasMoved = true;
         if (edge === 'in') {
-          const minAllowed = Math.max(0, clampedOut - maxLen);
+          const minAllowed = Math.max(0, clampedOut - maxLenMs);
           const maxAllowed = Math.max(0, clampedOut - MIN_CLIP_MS);
           latestIn = Math.max(minAllowed, Math.min(maxAllowed, raw));
           latestOut = clampedOut;
@@ -189,7 +255,7 @@ export function TrimTimeline({
           setHoverMs(latestIn);
         } else {
           const minAllowed = Math.min(safeDuration, clampedIn + MIN_CLIP_MS);
-          const maxAllowed = Math.min(safeDuration, clampedIn + maxLen);
+          const maxAllowed = Math.min(safeDuration, clampedIn + maxLenMs);
           latestIn = clampedIn;
           latestOut = Math.max(minAllowed, Math.min(maxAllowed, raw));
           onRangeChange(latestIn, latestOut);
@@ -215,7 +281,7 @@ export function TrimTimeline({
     [
       clampedIn,
       clampedOut,
-      maxClipMs,
+      maxLenMs,
       msFromClientX,
       onActiveHandleChange,
       onRangeChange,
@@ -272,6 +338,13 @@ export function TrimTimeline({
     },
     [clampedIn, clampedOut, msFromClientX, onRangeChange, onRangeCommit, safeDuration],
   );
+
+  const onHandleKeyDown = (edge: 'in' | 'out', event: React.KeyboardEvent) => {
+    const deltaMs = arrowStepMs(event);
+    if (!deltaMs) return;
+    event.preventDefault();
+    onNudge(edge, deltaMs);
+  };
 
   const onTrackPointerDown = useCallback(
     (event: React.PointerEvent<HTMLElement>) => {
@@ -369,12 +442,27 @@ export function TrimTimeline({
             <button
               type="button"
               className="pill-btn"
-              title={t.playSelectionBtn}
+              title={`${t.playSelectionBtn} (P)`}
               onClick={onPlaySelection}
             >
               {t.playSelectionBtn}
             </button>
           )}
+          {onSnapToPauses !== undefined && (
+            <button
+              type="button"
+              className="pill-btn"
+              title={onSnapToPauses ? `${t.snapToPausesBtn} (S)` : t.snapToPausesNone}
+              disabled={!onSnapToPauses}
+              onClick={onSnapToPauses ?? undefined}
+            >
+              {t.snapToPausesBtn}
+            </button>
+          )}
+          {/* Always there, so that a screen reader announces what appears in it. */}
+          <span className="muted" role="status">
+            {keyNotice}
+          </span>
         </div>
 
         <div className="row row-tight" title={t.timelineZoomHint}>
@@ -427,6 +515,21 @@ export function TrimTimeline({
         onPointerMove={onTrackPointerMove}
         onPointerLeave={() => setHoverMs(null)}
       >
+        {waveform?.silences
+          .filter(
+            (span) =>
+              span.end_ms > view.startMs &&
+              span.start_ms < view.endMs &&
+              ((span.end_ms - span.start_ms) / viewSpan) * trackWidth >= 2,
+          )
+          .map((span) => (
+            <div
+              key={span.start_ms}
+              className="timeline-silence"
+              style={{ left: toPct(span.start_ms), width: toWidth(span.start_ms, span.end_ms) }}
+            />
+          ))}
+
         {waveform && waveform.peaks.length > 0 && waveform.end_ms > waveform.start_ms && (
           <svg
             viewBox="0 0 200 36"
@@ -508,6 +611,23 @@ export function TrimTimeline({
             />
           ))}
 
+        {boardMarks
+          ?.filter((m) => m.out_ms > view.startMs && m.in_ms < view.endMs)
+          .map((m) => (
+            <button
+              key={m.id}
+              type="button"
+              className="timeline-board-mark"
+              style={{ left: toPct(m.in_ms), width: toWidth(m.in_ms, m.out_ms) }}
+              title={`${m.label} (${formatTime(m.in_ms)} - ${formatTime(m.out_ms)})`.trim()}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                onMarkerClick?.(m);
+              }}
+            />
+          ))}
+
         {markers
           ?.filter((m) => m.out_ms > view.startMs && m.in_ms < view.endMs)
           .map((m) => (
@@ -539,7 +659,24 @@ export function TrimTimeline({
         />
 
         {isInView(clampedCurrent) && (
-          <div className="timeline-playhead" style={{ left: toPct(clampedCurrent) }} />
+          <div
+            className="timeline-playhead"
+            style={{ left: toPct(clampedCurrent) }}
+            role="slider"
+            tabIndex={0}
+            aria-label={t.playheadLabel}
+            aria-orientation="horizontal"
+            aria-valuemin={0}
+            aria-valuemax={safeDuration}
+            aria-valuenow={clampedCurrent}
+            aria-valuetext={spokenTime(clampedCurrent, locale)}
+            // Left and right seek through the shortcuts of the window.
+            onKeyDown={(e) => {
+              if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+              e.preventDefault();
+              onSeek(clampedCurrent + (e.key === 'ArrowUp' ? 1000 : -1000));
+            }}
+          />
         )}
 
         <button
@@ -547,18 +684,34 @@ export function TrimTimeline({
           className={`timeline-handle timeline-handle-in ${activeHandle === 'in' ? 'handle-active' : ''}`}
           style={{ left: toPct(clampedIn) }}
           hidden={!isInView(clampedIn)}
-          aria-label={`${t.startTime} ${formatTime(clampedIn)}`}
+          role="slider"
+          aria-label={t.startTime}
+          aria-orientation="horizontal"
+          aria-valuemin={Math.max(0, clampedOut - maxLenMs)}
+          aria-valuemax={Math.max(0, clampedOut - MIN_CLIP_MS)}
+          aria-valuenow={clampedIn}
+          aria-valuetext={spokenTime(clampedIn, locale)}
           title={`${t.startTime}: ${formatTime(clampedIn)}`}
           onPointerDown={(e) => beginHandleDrag('in', e)}
+          onFocus={() => onActiveHandleChange('in')}
+          onKeyDown={(e) => onHandleKeyDown('in', e)}
         />
         <button
           type="button"
           className={`timeline-handle timeline-handle-out ${activeHandle === 'out' ? 'handle-active' : ''}`}
           style={{ left: toPct(clampedOut) }}
           hidden={!isInView(clampedOut)}
-          aria-label={`${t.endTime} ${formatTime(clampedOut)}`}
+          role="slider"
+          aria-label={t.endTime}
+          aria-orientation="horizontal"
+          aria-valuemin={Math.min(safeDuration, clampedIn + MIN_CLIP_MS)}
+          aria-valuemax={Math.min(safeDuration, clampedIn + maxLenMs)}
+          aria-valuenow={clampedOut}
+          aria-valuetext={spokenTime(clampedOut, locale)}
           title={`${t.endTime}: ${formatTime(clampedOut)}`}
           onPointerDown={(e) => beginHandleDrag('out', e)}
+          onFocus={() => onActiveHandleChange('out')}
+          onKeyDown={(e) => onHandleKeyDown('out', e)}
         />
 
         {hoverMs !== null && (

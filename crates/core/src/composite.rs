@@ -13,10 +13,10 @@ use crate::engine::ffprobe::MediaInfo;
 use crate::engine::ytdlp::Pick;
 use crate::geometry::{display_ratio, output_size};
 use crate::jobs::{ItemContext, ItemOutcome, SlotKind, composite_output_name};
+use crate::look_ahead::{Ahead, LookAhead, Request};
 use crate::media_pipeline::{
-    SourceDescriptor, ToolRuntime, acquire_source_for_cut, list_video_frames,
-    measure_and_build_loudnorm, probe_media_info, probe_video_frames, run_ffmpeg,
-    verify_stream_coverage,
+    EncodeClock, SourceDescriptor, ToolRuntime, list_video_frames, measure_and_build_loudnorm,
+    probe_media_info, probe_video_frames, run_ffmpeg, verify_stream_coverage,
 };
 use crate::qc::{ExtendedQcInput, evaluate_fps, evaluate_stream_start, run_extended_qc};
 use crate::storage::cache::CacheStore;
@@ -48,6 +48,84 @@ pub struct CompositeExportParams {
     pub output_dir: PathBuf,
     pub tools: ToolRuntime,
     pub paths: StoragePaths,
+}
+
+const MAX_CHAPTER_TITLE_CHARS: usize = 120;
+/// The second chapter table of an MP4, which FFmpeg writes too, cuts a title after these bytes.
+const MAX_CHAPTER_TITLE_BYTES: usize = 255;
+
+/// One clip of a joined video, as the chapter marks need it.
+#[derive(Debug, Clone, Copy)]
+pub struct ChapterClip<'a> {
+    pub label: &'a str,
+    pub source_title: &'a str,
+    pub source_key: &'a str,
+    pub in_ms: u64,
+    pub out_ms: u64,
+    /// The frames that the clip has in the output.
+    pub frames: u64,
+}
+
+/// The chapter marks of a joined video as an FFmpeg metadata file: one per clip, and one for clips
+/// that simply go on. `None` if there would be only one.
+pub fn chapter_metadata(rate: FrameRate, clips: &[ChapterClip<'_>]) -> Option<String> {
+    // The title, the first frame, the end and the last clip of each chapter.
+    let mut chapters: Vec<(&str, u64, u64, ChapterClip<'_>)> = Vec::new();
+    let mut total = 0;
+    for clip in clips {
+        let title = match clip.label.trim() {
+            "" => clip.source_title.trim(),
+            label => label,
+        };
+        let end = total + clip.frames;
+        match chapters.last_mut() {
+            Some((last_title, _, last_end, last))
+                if *last_title == title
+                    && last.source_key == clip.source_key
+                    && last.out_ms == clip.in_ms =>
+            {
+                *last_end = end;
+                *last = *clip;
+            }
+            _ => chapters.push((title, total, end, *clip)),
+        }
+        total = end;
+    }
+    if chapters.len() < 2 {
+        return None;
+    }
+    let mut text = String::from(";FFMETADATA1\n");
+    for (title, start, end, _) in chapters {
+        text += &format!(
+            "[CHAPTER]\nTIMEBASE={}/{}\nSTART={start}\nEND={end}\ntitle={}\n",
+            rate.den(),
+            rate.num(),
+            chapter_title(title)
+        );
+    }
+    Some(text)
+}
+
+/// Cut to length, then escaped as the metadata format of FFmpeg asks.
+fn chapter_title(title: &str) -> String {
+    let lines = title.replace("\r\n", "\n").replace('\r', "\n");
+    let mut escaped = String::new();
+    let mut bytes = 0;
+    for c in lines
+        .chars()
+        .filter(|&c| c != '\0')
+        .take(MAX_CHAPTER_TITLE_CHARS)
+    {
+        bytes += c.len_utf8();
+        if bytes > MAX_CHAPTER_TITLE_BYTES {
+            break;
+        }
+        if matches!(c, '=' | ';' | '#' | '\\' | '\n') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 pub fn resolve_canvas(
@@ -146,28 +224,45 @@ pub fn run_composite_export(
     let mut stage_a: Vec<(PathBuf, MediaInfo, u64, u64, bool)> =
         Vec::with_capacity(params.clips.len());
     let mut protected_inputs: Vec<PathBuf> = Vec::new();
-    let mut _leases = Vec::new();
+    let mut _sources = Vec::new();
+    let requests: Vec<Request> = params
+        .clips
+        .iter()
+        .map(|clip| Request {
+            source: clip.source.clone(),
+            range: Some((clip.in_ms, clip.out_ms)),
+            cut: Cut::Precise,
+            pick,
+            cookie_file: clip.cookie_file.clone(),
+            tools: params.tools.clone(),
+            paths: params.paths.clone(),
+        })
+        .collect();
+    // Nothing is fetched early with cookies.
+    let early: Vec<Option<Request>> = requests
+        .iter()
+        .map(|request| (!request.source.login_required).then(|| request.clone()))
+        .collect();
+    let mut look_ahead = LookAhead::default();
 
-    for (idx, clip) in params.clips.iter().enumerate() {
+    for (idx, (clip, request)) in params.clips.iter().zip(&requests).enumerate() {
         ctx.check_cancelled()?;
-        let _net = ctx.acquire_slot(SlotKind::Download)?;
-        let (mut path, lease) = acquire_source_for_cut(
+        let is_needed_again = requests[idx + 1..]
+            .iter()
+            .any(|later| later.is_same_file(request));
+        let fetched = look_ahead.fetch(
             ctx,
             cache,
-            &clip.source,
-            Some((clip.in_ms, clip.out_ms)),
-            Cut::Precise,
-            pick,
-            clip.cookie_file.as_deref(),
-            &params.tools,
-            &params.paths,
+            request,
+            &early[idx + 1..],
+            Ahead::Joined,
+            is_needed_again,
         )?;
-        if let Some(l) = lease {
-            protected_inputs.push(l.path().to_path_buf());
-            _leases.push(l);
+        let mut path = fetched.0.clone();
+        if let Some(lease) = &fetched.1 {
+            protected_inputs.push(lease.path().to_path_buf());
         }
-        drop(_net);
-
+        _sources.push(fetched);
         let mut info = probe_media_info(
             &params.tools.ffprobe,
             &path,
@@ -242,11 +337,14 @@ pub fn run_composite_export(
     let any_source_has_audio = stage_a
         .iter()
         .any(|(_, info, _, _, _)| !info.audio.is_empty());
-    let total_clips = stage_a.len().max(1) as f64;
+    // By frames, so that the share, and the time left with it, is right for clips of any length.
+    let all_frames = cum_frames.max(1) as f64;
     for (attempt, &encoder) in encoders.iter().enumerate() {
         let can_retry = attempt + 1 < encoders.len();
         let mut has_failed = false;
         total_cloned_frames = 0;
+        let clock = EncodeClock::start();
+        let mut done_frames = 0u64;
         for (idx, (path, info, in_ms, eff_out_ms, _)) in stage_a.iter().enumerate() {
             ctx.check_cancelled()?;
             let src = ffmpeg::Source::new(path, info).ok_or_else(|| AppError {
@@ -333,13 +431,15 @@ pub fn run_composite_export(
             })?;
             let planned_us = cut_plan.length_us;
             let reporter = ctx.progress_reporter();
+            let timing = clock.clone();
+            let (before, frames) = (done_frames as f64, frame_counts[idx] as f64);
             let res = run_ffmpeg(ctx, &params.tools.ffmpeg, args, move |enc| {
-                let overall = (idx as f64 + enc.share(planned_us)) / total_clips;
+                let overall = ((before + frames * enc.share(planned_us)) / all_frames).min(1.0);
                 reporter.report(
                     JobState::Processing,
-                    Some(overall.min(1.0)),
+                    Some(overall),
                     Some(enc.total_size),
-                    None,
+                    timing.seconds_left(overall),
                 );
             });
             let failure = match res {
@@ -355,11 +455,13 @@ pub fn run_composite_export(
                 }
                 return Err(error);
             }
+            done_frames = done_frames.saturating_add(frame_counts[idx]);
+            let overall = done_frames as f64 / all_frames;
             ctx.report_progress(
                 JobState::Processing,
-                Some((idx + 1) as f64 / total_clips),
+                Some(overall),
                 None,
-                None,
+                clock.seconds_left(overall),
             );
         }
         if !has_failed {
@@ -384,11 +486,41 @@ pub fn run_composite_export(
         detail_redacted: "failed to write concat list".into(),
     })?;
 
+    let label_of = |clip_id: &str| {
+        let clip = params.edl.clips.iter().find(|c| c.clip_id == clip_id);
+        clip.map_or("", |clip| clip.label.as_str())
+    };
+    let chapter_clips: Vec<ChapterClip<'_>> = params
+        .clips
+        .iter()
+        .zip(&frame_counts)
+        .map(|(clip, &frames)| ChapterClip {
+            label: label_of(&clip.clip_id),
+            source_title: &clip.source.title,
+            source_key: &clip.source.source_key,
+            in_ms: clip.in_ms,
+            out_ms: clip.out_ms,
+            frames,
+        })
+        .collect();
+    let chapters_path = match chapter_metadata(canvas.rate, &chapter_clips) {
+        Some(text) => {
+            let path = ctx.workspace_dir().join("chapters.txt");
+            fs::write(&path, text).map_err(|_| AppError {
+                code: ErrorCode::OutputWriteFailed,
+                retryable: true,
+                detail_redacted: "failed to write chapter list".into(),
+            })?;
+            Some(path)
+        }
+        None => None,
+    };
+
     let staged = ctx.workspace_dir().join("composite_staged.mp4");
     let join_res = run_ffmpeg(
         ctx,
         &params.tools.ffmpeg,
-        ffmpeg::join_clips(&list_path, &staged),
+        ffmpeg::join_clips(&list_path, chapters_path.as_deref(), &staged),
         |_| {},
     )?;
     if !join_res.status.success() {
@@ -701,6 +833,7 @@ mod tests {
         };
         let info = MediaInfo {
             is_mpeg_ts: false,
+            is_matroska: false,
             start_us: Some(0),
             duration_us: Some(10_000_000),
             video: vec![ffprobe::VideoStream {
@@ -720,5 +853,85 @@ mod tests {
         let (canvas, spec) = resolve_canvas(&comp, &info).unwrap();
         assert_eq!(canvas.size, (720, 1280));
         assert_eq!((spec.fps_num, spec.fps_den), (30000, 1001));
+    }
+
+    fn chapter<'a>(
+        label: &'a str,
+        key: &'a str,
+        range: (u64, u64),
+        frames: u64,
+    ) -> ChapterClip<'a> {
+        ChapterClip {
+            label,
+            source_title: "Lecture",
+            source_key: key,
+            in_ms: range.0,
+            out_ms: range.1,
+            frames,
+        }
+    }
+
+    #[test]
+    fn chapters_start_on_the_frames_of_the_output() {
+        let rate = FrameRate::new(30_000, 1001).unwrap();
+        let clips = [
+            chapter("Intro", "youtube:a", (0, 1000), 30),
+            chapter("", "youtube:b", (5000, 6500), 45),
+            chapter("End", "youtube:a", (9000, 10_000), 30),
+        ];
+        assert_eq!(
+            chapter_metadata(rate, &clips).unwrap(),
+            ";FFMETADATA1\n\
+             [CHAPTER]\nTIMEBASE=1001/30000\nSTART=0\nEND=30\ntitle=Intro\n\
+             [CHAPTER]\nTIMEBASE=1001/30000\nSTART=30\nEND=75\ntitle=Lecture\n\
+             [CHAPTER]\nTIMEBASE=1001/30000\nSTART=75\nEND=105\ntitle=End\n"
+        );
+    }
+
+    #[test]
+    fn a_video_that_goes_on_without_a_gap_is_one_chapter() {
+        let rate = FrameRate::new(30, 1).unwrap();
+        let first = chapter("", "youtube:a", (0, 1000), 30);
+        let goes_on = chapter("", "youtube:a", (1000, 2000), 30);
+        let other = chapter("", "youtube:b", (2000, 3000), 30);
+        let text = chapter_metadata(rate, &[first, goes_on, other]).unwrap();
+        assert_eq!(text.matches("[CHAPTER]").count(), 2);
+        assert!(text.contains("START=0\nEND=60\n"), "{text}");
+        assert!(text.contains("START=60\nEND=90\n"), "{text}");
+
+        // A single chapter says nothing, so none is written.
+        assert_eq!(chapter_metadata(rate, &[first, goes_on]), None);
+        assert_eq!(chapter_metadata(rate, &[first]), None);
+        assert_eq!(chapter_metadata(rate, &[]), None);
+
+        for next in [
+            chapter("", "youtube:a", (1001, 2000), 30),
+            chapter("Named", "youtube:a", (1000, 2000), 30),
+            chapter("", "youtube:b", (1000, 2000), 30),
+        ] {
+            let text = chapter_metadata(rate, &[first, next]).unwrap();
+            assert_eq!(text.matches("[CHAPTER]").count(), 2);
+        }
+    }
+
+    #[test]
+    fn chapter_titles_are_escaped_and_cut() {
+        let rate = FrameRate::new(30, 1).unwrap();
+        let odd = "a=b;c#d\\e\r\nf\0";
+        let long = "x".repeat(200);
+        // Three bytes each: the second chapter table of an MP4 holds 255 bytes of a title.
+        let wide = "\u{ac00}".repeat(120);
+        let text = chapter_metadata(
+            rate,
+            &[
+                chapter(odd, "youtube:a", (0, 1000), 30),
+                chapter(&long, "youtube:b", (0, 1000), 30),
+                chapter(&wide, "youtube:c", (0, 1000), 30),
+            ],
+        )
+        .unwrap();
+        assert!(text.contains("title=a\\=b\\;c\\#d\\\\e\\\nf\n"), "{text}");
+        assert!(text.contains(&format!("title={}\n", "x".repeat(120))));
+        assert!(text.contains(&format!("title={}\n", "\u{ac00}".repeat(85))));
     }
 }

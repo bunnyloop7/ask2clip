@@ -432,10 +432,7 @@ impl Doctor {
         };
 
         let spec_hash = probe_spec_hash(tool);
-        let fingerprint = compute_fingerprint(&verified).ok();
-        if let Some(fp) = &fingerprint
-            && let Some(cached) = cache.get_valid(tool, &spec_hash, &verified, fp)
-        {
+        if let Some(cached) = cache.get_valid(tool, &spec_hash, &verified) {
             let mut report = cached.report.clone();
             report.found_by = Some(candidate.found_by);
             report.display_path = display_path;
@@ -444,6 +441,8 @@ impl Doctor {
             return (report, cached.capabilities.clone(), Some(verified));
         }
 
+        // Taken before the probe: a file that is replaced meanwhile is probed again next time.
+        let fingerprint = compute_fingerprint(&verified).ok();
         let probed = probe::probe_tool(tool, &verified, probe_dir, &self.timeouts);
         let mut report = base_report(tool, probed.status, prev_good.clone());
         report.version = probed.version.clone();
@@ -471,6 +470,7 @@ impl Doctor {
                     size: fp.size,
                     modified_secs: fp.modified_secs,
                     modified_nanos: fp.modified_nanos,
+                    sample_sha256: fp.sample_sha256,
                     sha256: fp.full_sha256,
                     report: report.clone(),
                     capabilities: probed.capabilities.clone(),

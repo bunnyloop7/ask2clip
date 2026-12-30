@@ -5,18 +5,22 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
+use ask2clip_core::composite::{ChapterClip, chapter_metadata};
 use ask2clip_core::dto::ErrorCode;
 use ask2clip_core::edl::Fit;
 use ask2clip_core::engine::Args;
 use ask2clip_core::engine::failure::{Private, Stage, ffmpeg_error};
-use ask2clip_core::engine::ffmpeg::{self, Canvas, ClipLength, Color, Encoder, Fades, Source};
+use ask2clip_core::engine::ffmpeg::{
+    self, Canvas, ClipLength, Color, Encoder, Fades, SoundCodec, Source,
+};
 use ask2clip_core::engine::ffprobe::{self, MediaInfo, StreamKind, VideoStream};
 use ask2clip_core::engine::progress::{EncodeProgress, Encoded};
 use ask2clip_core::geometry::display_ratio;
 use ask2clip_core::media_pipeline::extract_preview_waveform;
 use ask2clip_core::process::{CancelToken, Finished, Running};
-use ask2clip_core::time::{FrameRate, PreciseCut, precise_cut};
+use ask2clip_core::time::{FrameRate, PreciseCut, Speed, precise_cut};
 
 const X264: Encoder = Encoder::Libx264;
 const SECOND: i64 = 1_000_000;
@@ -31,11 +35,14 @@ fn find(tool: &str) -> PathBuf {
     file.unwrap_or_else(|| panic!("{tool} is not installed"))
 }
 
+const TOOL_LIMIT: Duration = Duration::from_secs(120);
+
 fn start(tool: &str, args: Args) -> Finished {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let running = Running::start(&find(tool), args, folder).unwrap();
-    let finished = running.wait_for_output(&CancelToken::default(), None);
-    finished.unwrap()
+    let running = Running::start(&find(tool), args.clone(), folder).unwrap();
+    // A tool that hangs must name its command instead of holding up the whole run.
+    let finished = running.wait_for_output(&CancelToken::default(), Some(TOOL_LIMIT));
+    finished.unwrap_or_else(|error| panic!("{tool} {args:?}\n{error:?}"))
 }
 
 fn run(tool: &str, args: Args) -> Vec<u8> {
@@ -438,6 +445,102 @@ fn waveform_extracts_peaks_and_handles_silent_media() {
     );
 }
 
+/// Mono sound from an FFmpeg source expression. `t` is the time in seconds.
+fn make_sound(dir: &Path, name: &str, expression: &str, seconds: u32) -> PathBuf {
+    let file = dir.join(name);
+    let source = format!("aevalsrc='{expression}':s=48000:d={seconds}");
+    let status = Command::new(find("ffmpeg"))
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", &source])
+        .args(["-c:a", "pcm_s16le"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(status.success(), "{source}");
+    file
+}
+
+#[test]
+fn pauses_are_found_in_quiet_and_loud_material() {
+    let dir = job("silences");
+    let ffmpeg = find("ffmpeg");
+    let cancel = CancelToken::default();
+    let find_in = |file: &Path, origin_ms: u64| {
+        extract_preview_waveform(&ffmpeg, file, origin_ms, &dir, &cancel)
+            .map(|wf| wf.silences)
+            .unwrap_or_default()
+    };
+    // Bursts over a faint hiss, with gaps at 1.0-1.6 s, 3.0-3.3 s and 4.5-5.0 s.
+    let gaps = [(1_000, 1_600), (3_000, 3_300), (4_500, 5_000)];
+    let speaking = "(1-between(t,1,1.6)-between(t,3,3.3)-between(t,4.5,5))";
+    for (name, level, hiss) in [("quiet.wav", 0.03, 0.0002), ("loud.wav", 0.8, 0.004)] {
+        let expression = format!("{level}*sin(2*PI*300*t)*{speaking}+{hiss}*(random(0)*2-1)");
+        let file = make_sound(&dir, name, &expression, 6);
+        let found = find_in(&file, 10_000);
+        assert_eq!(found.len(), gaps.len(), "{name}: {found:?}");
+        for (span, (start, end)) in found.iter().zip(gaps) {
+            assert!(
+                span.start_ms.abs_diff(10_000 + start) <= 40,
+                "{name}: {found:?}"
+            );
+            assert!(
+                span.end_ms.abs_diff(10_000 + end) <= 40,
+                "{name}: {found:?}"
+            );
+        }
+    }
+
+    // A gap shorter than 250 ms is none.
+    let short = make_sound(
+        &dir,
+        "short.wav",
+        "0.5*sin(2*PI*300*t)*(1-between(t,1,1.15))",
+        3,
+    );
+    assert_eq!(find_in(&short, 0), []);
+    for level in [0.5, 0.001] {
+        let tone = make_sound(&dir, "tone.wav", &format!("{level}*sin(2*PI*300*t)"), 3);
+        assert_eq!(find_in(&tone, 0), []);
+        fs::remove_file(tone).unwrap();
+    }
+    let still = make_sound(&dir, "still.wav", "0", 3);
+    assert_eq!(find_in(&still, 0), []);
+    assert_eq!(find_in(&Media::test("silent.mp4").file, 0), []);
+
+    cancel.cancel();
+    assert_eq!(find_in(&short, 0), []);
+}
+
+/// Every chapter begins on the frame of its clip and keeps its title, and the file has no other
+/// tags of its own.
+fn check_chapters(file: &Path, rate: FrameRate, titles: &[String], lengths: &[u64]) {
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-of",
+            "json",
+            "-show_chapters",
+            "-show_format",
+        ])
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(probe.status.success(), "{probe:?}");
+    let probe: serde_json::Value = serde_json::from_slice(&probe.stdout).unwrap();
+    let chapters = probe["chapters"].as_array().unwrap();
+    assert_eq!(chapters.len(), titles.len(), "{probe}");
+    let mut frames = 0;
+    for ((chapter, title), length) in chapters.iter().zip(titles).zip(lengths) {
+        assert_eq!(chapter["tags"]["title"], title.as_str(), "{chapter}");
+        let start: f64 = chapter["start_time"].as_str().unwrap().parse().unwrap();
+        let expected = (frames * u64::from(rate.den())) as f64 / f64::from(rate.num());
+        // An MP4 keeps chapter times in milliseconds.
+        assert!((start - expected).abs() <= 0.001, "{start} {expected}");
+        frames += length;
+    }
+    assert_eq!(probe["format"]["tags"]["title"], serde_json::Value::Null);
+}
+
 /// Joins parts of the files and checks the row "composite" of docs/02 §6.3.
 fn check_composite(name: &str, encoder: Encoder, canvas: Canvas, clips: &[(&str, (u64, u64))]) {
     let job = job(name);
@@ -484,7 +587,25 @@ fn check_composite(name: &str, encoder: Encoder, canvas: Canvas, clips: &[(&str,
     let list = job.join("list.txt");
     fs::write(&list, ffmpeg::clip_list(rate, &lengths)).unwrap();
     let output = job.join("joined.mp4");
-    ffmpeg_run(ffmpeg::join_clips(&list, &output));
+    let titles: Vec<String> = (0..lengths.len())
+        .map(|index| format!("part {index}; a=b #\\ \u{ac00}"))
+        .collect();
+    let marks: Vec<ChapterClip<'_>> = titles
+        .iter()
+        .zip(&lengths)
+        .map(|(label, &frames)| ChapterClip {
+            label,
+            source_title: "",
+            source_key: "",
+            in_ms: 0,
+            out_ms: 0,
+            frames,
+        })
+        .collect();
+    let chapters = job.join("chapters.txt");
+    fs::write(&chapters, chapter_metadata(rate, &marks).unwrap()).unwrap();
+    ffmpeg_run(ffmpeg::join_clips(&list, Some(&chapters), &output));
+    check_chapters(&output, rate, &titles, &lengths);
 
     let samples = rate.sample_at(total);
     let result = check_encoded(output, true, total, samples * 1000 / 48);
@@ -653,6 +774,153 @@ fn a_join_in_the_middle_of_a_wave_does_not_click() {
     for (plain, faded) in plain.iter().zip(&faded) {
         assert_eq!(faded.len(), 48_000);
         assert_eq!(plain[240..47_760], faded[240..47_760]);
+    }
+}
+
+/// The sound of a file as mono samples at 48 kHz.
+fn samples(file: &Path) -> Vec<i16> {
+    let mut decode = Command::new("ffmpeg");
+    decode.args(["-v", "error", "-i"]).arg(file);
+    decode.args([
+        "-map", "0:a:0", "-ac", "1", "-ar", "48000", "-f", "s16le", "-",
+    ]);
+    let bytes = decode.output().unwrap().stdout;
+    let (samples, _) = bytes.as_chunks::<2>();
+    samples.iter().map(|&two| i16::from_le_bytes(two)).collect()
+}
+
+/// Where the middle of the tone in `sound` is, and how often it swings per second.
+fn tone_middle_and_pitch(sound: &[i16]) -> (i64, f64) {
+    let is_loud = |s: &i16| s.unsigned_abs() > 3000;
+    let start = sound.iter().position(is_loud).unwrap();
+    let end = sound.iter().rposition(is_loud).unwrap();
+    // Away from both ends of the tone.
+    let steady = &sound[start + 2400..end - 2400];
+    let rises: Vec<_> = steady
+        .windows(2)
+        .enumerate()
+        .filter(|(_, two)| two[0] < 0 && two[1] >= 0)
+        .map(|(at, _)| at)
+        .collect();
+    let span = rises[rises.len() - 1] - rises[0];
+    let pitch = (rises.len() - 1) as f64 * 48_000.0 / span as f64;
+    ((start + end) as i64 / 2 * SECOND / 48_000, pitch)
+}
+
+/// Three seconds at 30 frames per second, with a tone of 440 Hz from 1.0 to 1.5 seconds.
+fn marked_source(dir: &Path) -> Media {
+    let file = dir.join("marked.mp4");
+    let picture = "nullsrc=s=320x180:r=30:d=3,format=yuv420p,\
+        geq=lum='16+mod(N*7,211)':cb=128:cr=128,\
+        setparams=colorspace=bt709:color_trc=bt709:color_primaries=bt709:range=tv";
+    let tone = "aevalsrc='between(t,1,1.5)*0.5*sin(2*PI*440*t)':s=48000:d=3";
+    let status = Command::new(find("ffmpeg"))
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", picture])
+        .args(["-f", "lavfi", "-i", tone])
+        .args(["-c:v", "libx264", "-preset", "veryfast", "-crf", "12"])
+        .args(["-c:a", "aac", "-b:a", "128k"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    Media::open(file)
+}
+
+#[test]
+fn another_speed_keeps_picture_and_sound_together_and_the_pitch() {
+    let job = job("speed");
+    let source = marked_source(&job);
+    let cut = source.plan((0, 2000)).unwrap();
+    assert_eq!((cut.frames, cut.length_us), (60, 2_000_000));
+    for (pct, frames, length_us) in [(200, 30, 1_000_000), (50, 120, 4_000_000)] {
+        let speed = Speed::new(pct).unwrap();
+        let output = job.join(format!("{pct}.mp4"));
+        let retimed = source.source().at_speed(&source.info, speed);
+        let done = ffmpeg_run(ffmpeg::precise_cut(&retimed, &cut, X264, &output));
+        let out_time = done.out_time_us as i64;
+        assert_near(out_time, length_us as i64, 100_000, "progress");
+
+        let result = check_encoded(output.clone(), true, frames, length_us);
+        assert_eq!(result.video().average_rate, (30, 1), "{pct}");
+        // Every picture tells which frame of the source it is.
+        let shown: Vec<_> = (0..frames as usize)
+            .map(|n| source.levels[n * pct as usize / 100])
+            .collect();
+        assert_same_pictures(&result.levels, &shown);
+        for (n, &time) in result.times.iter().enumerate() {
+            assert_near(time, n as i64 * SECOND / 30, 20, "frame time");
+        }
+
+        let sound_only = job.join(format!("{pct}.m4a"));
+        ffmpeg_run(ffmpeg::sound(
+            &source.file,
+            &source.info,
+            0,
+            cut.length_us,
+            speed,
+            SoundCodec::Aac,
+            None,
+            &sound_only,
+        ));
+        // The middle of the tone was 1.25 seconds into the source.
+        let expected = SECOND * 125 / i64::from(pct);
+        for file in [&output, &sound_only] {
+            let sound = samples(file);
+            let (middle, pitch) = tone_middle_and_pitch(&sound);
+            assert_near(middle, expected, SECOND / 30, "middle of the tone");
+            assert!((pitch - 440.0).abs() <= 8.8, "{pct}: {pitch} Hz");
+            let length = sound.len() as i64 * SECOND / 48_000;
+            assert_near(length, length_us as i64, SECOND / 20, "length");
+        }
+    }
+}
+
+#[test]
+fn sound_with_a_low_sample_rate_stays_in_its_place() {
+    let job = job("low-rate");
+    let source = job.join("source.wav");
+    let tone = "aevalsrc='between(t,1,1.5)*0.5*sin(2*PI*440*t)':s=22050:d=3";
+    let status = Command::new(find("ffmpeg"))
+        .args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", tone])
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let info = ffprobe::read_info(&run("ffprobe", ffprobe::info(&source))).unwrap();
+    for (name, codec) in [("mp3", SoundCodec::Mp3), ("m4a", SoundCodec::Aac)] {
+        let output = job.join(format!("sound.{name}"));
+        let length_us = 3_000_000;
+        ffmpeg_run(ffmpeg::sound(
+            &source,
+            &info,
+            0,
+            length_us,
+            Speed::NORMAL,
+            codec,
+            None,
+            &output,
+        ));
+        let (middle, _) = tone_middle_and_pitch(&samples(&output));
+        assert_near(middle, SECOND * 5 / 4, 5_000, name);
+    }
+}
+
+#[test]
+fn a_picture_that_stays_for_long_can_change_its_speed() {
+    let source = Media::test("slides.mp4");
+    let job = job("speed-held");
+    let cut = source.plan((400, 1400)).unwrap();
+    assert!(cut.held.is_some());
+    for (pct, frames) in [(200, 15), (50, 60)] {
+        let retimed = source
+            .source()
+            .at_speed(&source.info, Speed::new(pct).unwrap());
+        let output = job.join(format!("{pct}.mp4"));
+        ffmpeg_run(ffmpeg::precise_cut(&retimed, &cut, X264, &output));
+        let length_us = frames * 1_000_000 / 30;
+        let result = check_encoded(output, true, frames, length_us);
+        let still = vec![source.levels[0]; frames as usize];
+        assert_same_pictures(&result.levels, &still);
     }
 }
 

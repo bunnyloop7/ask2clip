@@ -15,14 +15,16 @@
   --border: rgba(15, 23, 42, 0.1);
   --border-strong: rgba(15, 23, 42, 0.2);
   --accent: #2563eb;
-  --accent-hover: #1d4ed8;
+  --accent-fill: #2563eb;
+  --accent-fill-hover: #1d4ed8;
   --accent-text: #ffffff;
   --accent-soft: rgba(37, 99, 235, 0.11);
-  --success: #059669;
+  --accent-on-soft: #1d4ed8;
+  --success: #065f46;
   --success-soft: rgba(16, 185, 129, 0.13);
-  --warn: #b45309;
+  --warn: #92400e;
   --warn-soft: rgba(245, 158, 11, 0.14);
-  --danger: #dc2626;
+  --danger: #b91c1c;
   --danger-soft: rgba(239, 68, 68, 0.12);
   --radius-lg: 12px;
   --radius-md: 8px;
@@ -43,9 +45,11 @@
     --border: rgba(255, 255, 255, 0.1);
     --border-strong: rgba(255, 255, 255, 0.2);
     --accent: #3b82f6;
-    --accent-hover: #60a5fa;
+    --accent-fill: #2563eb;
+    --accent-fill-hover: #1d4ed8;
     --accent-text: #ffffff;
     --accent-soft: rgba(59, 130, 246, 0.2);
+    --accent-on-soft: #93c5fd;
     --success: #34d399;
     --success-soft: rgba(16, 185, 129, 0.18);
     --warn: #fbbf24;
@@ -138,7 +142,7 @@ button:disabled {
 button[aria-current="page"] {
   background: var(--accent-soft);
   border-color: var(--accent);
-  color: var(--accent);
+  color: var(--accent-on-soft);
   font-weight: 600;
 }
 
@@ -160,7 +164,7 @@ button:active:not(:disabled) {
 }
 
 .btn-primary {
-  background: var(--accent);
+  background: var(--accent-fill);
   border-color: transparent;
   color: var(--accent-text);
   font-weight: 600;
@@ -168,7 +172,7 @@ button:active:not(:disabled) {
 }
 
 .btn-primary:hover:not(:disabled) {
-  background: var(--accent-hover);
+  background: var(--accent-fill-hover);
   border-color: transparent;
 }
 
@@ -281,6 +285,16 @@ kbd {
   position: relative;
 }
 
+/* For screen readers only. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 .drop-overlay {
   position: fixed;
   inset: 10px;
@@ -305,6 +319,21 @@ kbd {
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--surface);
+}
+
+.loading-picture {
+  flex-shrink: 0;
+  width: 112px;
+  height: 63px;
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.loading-picture > img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  vertical-align: top;
 }
 
 .shell,
@@ -452,7 +481,7 @@ kbd {
 .badge-accent {
   border-color: transparent;
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-on-soft);
 }
 
 .badge-success {
@@ -505,7 +534,7 @@ kbd {
 .pill-active {
   border-color: var(--accent);
   background: var(--accent-soft);
-  color: var(--accent);
+  color: var(--accent-on-soft);
   font-weight: 600;
 }
 
@@ -549,6 +578,12 @@ kbd {
 }
 
 .toast-bar {
+  /* Shortcuts also work further down the page. */
+  position: fixed;
+  right: 14px;
+  bottom: 12px;
+  left: 14px;
+  z-index: 30;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -556,7 +591,7 @@ kbd {
   padding: 6px 10px;
   border-radius: var(--radius-md);
   border: 1px solid transparent;
-  background: var(--success-soft);
+  background: linear-gradient(var(--success-soft), var(--success-soft)), var(--bg);
   color: var(--success);
   font-size: 0.83rem;
   font-weight: 500;
@@ -622,7 +657,41 @@ kbd {
   position: relative;
 }
 
+/* Over the video and under the crop frame. */
+.scene-picture {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: var(--radius-md);
+  background: #000;
+  pointer-events: none;
+  container-type: size;
+}
+
+.scene-tile {
+  position: relative;
+  flex: none;
+}
+
+.scene-tile > span {
+  position: absolute;
+  inset: 0;
+  background-repeat: no-repeat;
+}
+
+.scene-label {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  background: var(--surface);
+}
+
 .crop-picture {
+  z-index: 1;
   position: absolute;
   overflow: hidden;
   pointer-events: none;
@@ -681,6 +750,15 @@ kbd {
   pointer-events: none;
 }
 
+.timeline-silence {
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  background: var(--text-muted);
+  opacity: 0.1;
+  pointer-events: none;
+}
+
 .timeline-heatmap {
   position: absolute;
   inset: 2px 0;
@@ -716,6 +794,21 @@ kbd {
   border: 1px solid var(--accent);
   border-radius: 3px;
   background: var(--accent-soft);
+  cursor: pointer;
+  z-index: 4;
+}
+
+.timeline-board-mark {
+  position: absolute;
+  bottom: 1px;
+  min-width: 3px;
+  min-height: 0;
+  height: 5px;
+  padding: 0;
+  border: 0;
+  border-radius: 2px;
+  background: var(--accent);
+  opacity: 0.45;
   cursor: pointer;
   z-index: 4;
 }
@@ -1027,6 +1120,194 @@ kbd {
   background: var(--accent-soft);
 }
 
+/* The clip that is open in the player, which need not be one of the selected ones. */
+.clip-row-current {
+  box-shadow: inset 3px 0 0 var(--accent);
+}
+
+.board-clip {
+  gap: 6px;
+  /* A Shift click selects rows, not their text. */
+  user-select: none;
+  cursor: pointer;
+}
+
+.board-clip .btn-sm {
+  padding-inline: 6px;
+}
+
+.clip-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Hidden to the eye only: it stays in the tab order and known to a screen reader. */
+.clip-check {
+  opacity: 0;
+}
+
+.clip-list-multi .clip-check,
+.board-clip:hover .clip-check,
+.board-clip:focus-within .clip-check {
+  opacity: 1;
+}
+
+.export-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 25;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-popover);
+}
+
+/* A control that takes the focus must not come to rest behind the bar. */
+:root:has(.export-bar) {
+  scroll-padding-bottom: 150px;
+}
+
+.export-bar > .toast-bar {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 8px);
+  left: 0;
+}
+
+.export-bar-job {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.export-bar-job > .progress-block {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.export-bar-job .progress-bar-track {
+  flex: 1 1 60px;
+}
+
+/* The stage and the percent keep their width; the bar gives way. */
+.export-bar-job .progress-block > :last-child {
+  flex-shrink: 0;
+}
+
+.export-bar-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+}
+
+.export-bar-range {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1 1 190px;
+  min-width: 0;
+}
+
+.export-bar-actions {
+  display: flex;
+  gap: 6px;
+  max-width: 100%;
+  margin-left: auto;
+}
+
+/* Long labels are cut off before the buttons could overlap. */
+.export-bar-actions > * {
+  min-width: 0;
+}
+
+@media (hover: none) {
+  .clip-check {
+    opacity: 1;
+  }
+}
+
+.selection-bar {
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+}
+
+.adjust-panel {
+  display: grid;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.adjust-panel fieldset {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.adjust-panel input.adjust-time {
+  width: 7em;
+}
+
+.adjust-preview:empty {
+  display: none;
+}
+
+.candidate-open {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+}
+
+.recent-videos {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  width: 100%;
+  text-align: left;
+}
+
+.candidate-picture {
+  display: block;
+  flex-shrink: 0;
+  width: 56px;
+  height: 32px;
+  border-radius: 4px;
+  background: var(--border);
+}
+
+.candidate-picture > img {
+  display: block;
+}
+
+.candidate-text {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1;
+  min-width: 0;
+}
+
 .thumb-sm {
   width: 56px;
   height: 32px;
@@ -1072,10 +1353,182 @@ kbd {
     grid-template-columns: minmax(0, 1.45fr) minmax(330px, 0.95fr);
   }
 
-  .wb-rail {
-    position: sticky;
-    top: 10px;
+  /* The board is as high as the window: its parts scroll, the page does not. */
+  .shell-board {
+    display: flex;
+    flex-direction: column;
+    height: calc(100vh - 24px);
   }
+
+  .shell-board > .wb-grid {
+    flex: 1 1 0;
+    min-height: 0;
+    grid-template-rows: minmax(0, 1fr);
+    align-items: stretch;
+  }
+
+  .wb-stage {
+    align-content: start;
+    min-height: 0;
+    /* Room for focus rings, which a scroll area would cut off. */
+    margin: -4px;
+    padding: 4px;
+    overflow: hidden auto;
+  }
+
+  .wb-rail {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  /* Takes what the others leave; in it only the list scrolls. */
+  .wb-rail > .board-clips {
+    display: flex;
+    flex: 1 1 0;
+    flex-direction: column;
+  }
+
+  .wb-rail .wb-clip-list {
+    flex: 1 1 0;
+    min-height: 150px;
+    max-height: none;
+  }
+
+  .wb-rail > .wb-rail-middle {
+    flex: 0 1 auto;
+    /* The mode switch stays in sight. */
+    min-height: 100px;
+    /* Earlier jobs must not squeeze the clip list. */
+    max-height: 30%;
+    margin: -4px;
+    padding: 4px;
+    overflow-y: auto;
+  }
+
+  .wb-rail > .wb-rail-middle:has(.export-settings[open]) {
+    max-height: 60%;
+  }
+}
+
+.wb-rail-middle {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 10px;
+}
+
+.export-settings > summary {
+  color: var(--text-muted);
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.export-settings-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.board-export-bar {
+  /* In one column the page scrolls, and [Export] stays in reach. */
+  position: sticky;
+  bottom: 8px;
+  z-index: 20;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+
+/* The column is narrower than the popup: buttons wrap instead of being cut off. */
+.board-export-bar .export-bar-job {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.board-export-bar .export-bar-job > .progress-block {
+  display: grid;
+  flex: 1 1 200px;
+  gap: 4px;
+}
+
+.board-export-bar .export-bar-job > .grow {
+  flex-basis: 120px;
+}
+
+/* A reason is read in full, on its own row, with the buttons under it. */
+.board-export-bar .export-bar-job > .warn {
+  flex-basis: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.board-actions {
+  flex: 1 1 auto;
+  justify-content: flex-end;
+}
+
+.menu {
+  position: relative;
+}
+
+.menu > summary {
+  display: inline-flex;
+  align-items: center;
+  min-height: 25px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  font-size: 0.78rem;
+  font-weight: 500;
+  white-space: nowrap;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+
+.menu > summary::-webkit-details-marker {
+  display: none;
+}
+
+.menu > summary:hover,
+.menu[open] > summary {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.menu-items {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 40;
+  display: grid;
+  gap: 2px;
+  width: max-content;
+  max-width: 300px;
+  padding: 4px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: var(--shadow-popover);
+}
+
+.menu-item {
+  justify-content: flex-start;
+  text-align: left;
+  white-space: normal;
+}
+
+.menu-separated {
+  border-top-color: var(--border-strong);
+  border-radius: 0;
 }
 
 .wb-scroll-list {
@@ -1085,6 +1538,12 @@ kbd {
   overflow-y: auto;
   padding-right: 2px;
   grid-template-columns: minmax(0, 1fr);
+}
+
+/* Five clips and more at the smallest window, and more of them in a larger one. */
+.wb-clip-list {
+  max-height: clamp(340px, calc(100vh - 420px), 900px);
+  align-content: start;
 }
 
 .wb-notices-scroll {
@@ -1151,6 +1610,17 @@ kbd {
   flex-shrink: 0;
 }
 
+.clip-picture {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 44px;
+  height: 26px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--border);
+}
+
 .clip-info-col {
   display: grid;
   gap: 2px;
@@ -1158,12 +1628,24 @@ kbd {
   flex: 1 1 auto;
 }
 
+.clip-info-col .row {
+  flex-wrap: wrap;
+  row-gap: 1px;
+}
+
+.clip-info-col .badge {
+  min-height: 0;
+  padding-block: 0;
+  white-space: nowrap;
+}
+
 .clip-title-btn {
+  /* An ellipsis needs a block. */
+  display: block;
   min-height: 0;
   padding: 0;
   border: 0;
   background: transparent;
-  justify-content: flex-start;
   text-align: left;
   font-weight: 550;
   width: 100%;
@@ -1171,7 +1653,7 @@ kbd {
 
 .clip-title-btn:hover:not(:disabled) {
   background: transparent;
-  color: var(--accent);
+  color: var(--accent-on-soft);
 }
 
 .composite-stage {
@@ -1335,4 +1817,88 @@ kbd {
 
 .shortcut-row:last-child {
   border-bottom: 0;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    /* biome-ignore lint/complexity/noImportantStyles: wins over every transition */
+    transition: none !important;
+    /* biome-ignore lint/complexity/noImportantStyles: wins over every smooth scroll */
+    scroll-behavior: auto !important;
+  }
+
+  /* A still bar over the whole track, so that it does not read as a share that is done. */
+  .progress-indeterminate {
+    width: 100%;
+    opacity: 0.45;
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  :focus-visible {
+    outline-color: Highlight;
+  }
+
+  .timeline-handle {
+    border: 2px solid ButtonText;
+    background: ButtonFace;
+  }
+
+  .timeline-handle.handle-active {
+    border-color: Highlight;
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+
+  .timeline-playhead {
+    background: CanvasText;
+  }
+
+  .timeline-selection {
+    border: 2px solid Highlight;
+  }
+
+  .progress-bar-track {
+    border: 1px solid CanvasText;
+  }
+
+  .progress-bar-fill {
+    background: Highlight;
+  }
+
+  .pill-active,
+  .pill-active:hover:not(:disabled),
+  .segmented-active,
+  .segmented-active[aria-current="page"],
+  .segmented-active:hover:not(:disabled),
+  .segmented-active[aria-current="page"]:hover:not(:disabled),
+  button[aria-current="page"] {
+    border-color: Highlight;
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
+
+  .clip-row-selected,
+  .cue-active {
+    outline: 2px solid Highlight;
+    outline-offset: -2px;
+  }
+
+  .clip-row-current {
+    border-left: 4px solid Highlight;
+  }
+
+  .cue-in-range {
+    border-left-color: Highlight;
+  }
+
+  .cue-word-in-range {
+    background: Highlight;
+    color: HighlightText;
+    forced-color-adjust: none;
+  }
 }

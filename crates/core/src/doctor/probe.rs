@@ -21,7 +21,7 @@ pub const REQUIRED_YTDLP_FLAGS: [&str; 7] = [
     "--no-remote-components",
 ];
 
-pub const REQUIRED_FFMPEG_FILTERS: [&str; 19] = [
+pub const REQUIRED_FFMPEG_FILTERS: [&str; 20] = [
     "scale",
     "pad",
     "crop",
@@ -41,6 +41,7 @@ pub const REQUIRED_FFMPEG_FILTERS: [&str; 19] = [
     "anullsrc",
     "setpts",
     "asetpts",
+    "atempo",
 ];
 
 pub const HDR_FILTERS: [&str; 2] = ["zscale", "tonemap"];
