@@ -21,7 +21,12 @@ interface CacheUsageView {
   transcripts_bytes: number;
   ytdlp_bytes: number;
   total_bytes: number;
+  /** Of the drive of the output folder. `null` if the system does not say. */
+  output_free_bytes: number | null;
 }
+
+/** Below this, the next long export may not fit. */
+const LOW_FREE_BYTES = 2 * 1024 * 1024 * 1024;
 
 interface SettingsPageProps {
   bootstrap: Bootstrap;
@@ -34,7 +39,8 @@ interface SettingsPageProps {
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GiB`;
 }
 
 export function SettingsPage({ bootstrap, t, onError, onToolSettingsChanged }: SettingsPageProps) {
@@ -54,6 +60,12 @@ export function SettingsPage({ bootstrap, t, onError, onToolSettingsChanged }: S
   const savedShortcut = settings?.shortcut_global ?? bootstrap.shortcut_global;
   const [isRegistered, setIsRegistered] = useState(bootstrap.shortcut_registered);
 
+  const loadCacheUsage = useCallback(() => {
+    invoke<CacheUsageView>('cache_get_usage')
+      .then(setCacheUsage)
+      .catch((err: unknown) => onError(parseErrorCode(err)));
+  }, [onError]);
+
   useEffect(() => {
     invoke<Settings>('settings_get')
       .then((loaded) => {
@@ -61,10 +73,8 @@ export function SettingsPage({ bootstrap, t, onError, onToolSettingsChanged }: S
         setShortcutDraft(loaded.shortcut_global);
       })
       .catch((err: unknown) => onError(parseErrorCode(err)));
-    invoke<CacheUsageView>('cache_get_usage')
-      .then(setCacheUsage)
-      .catch((err: unknown) => onError(parseErrorCode(err)));
-  }, [onError]);
+    loadCacheUsage();
+  }, [onError, loadCacheUsage]);
 
   useEffect(() => {
     if (!isConfirmingReset) {
@@ -98,6 +108,8 @@ export function SettingsPage({ bootstrap, t, onError, onToolSettingsChanged }: S
       setSettings(reset);
       setShortcutDraft(reset.shortcut_global);
       setResetCount((prev) => prev + 1);
+      // The output folder may be the default one again.
+      loadCacheUsage();
       onToolSettingsChanged();
       notify('resetDone');
     });
@@ -212,7 +224,9 @@ export function SettingsPage({ bootstrap, t, onError, onToolSettingsChanged }: S
             onClick={() =>
               void attempt(onError, async () => {
                 const next = await invoke<string | null>('settings_pick_output_dir');
-                if (next) setSettings((prev) => prev && { ...prev, output_dir: next });
+                if (!next) return;
+                setSettings((prev) => prev && { ...prev, output_dir: next });
+                loadCacheUsage();
               })
             }
           >
@@ -225,6 +239,7 @@ export function SettingsPage({ bootstrap, t, onError, onToolSettingsChanged }: S
               void attempt(onError, async () => {
                 await invoke('settings_reset_output_dir');
                 setSettings((prev) => prev && { ...prev, output_dir: null });
+                loadCacheUsage();
               })
             }
           >
@@ -325,6 +340,11 @@ export function SettingsPage({ bootstrap, t, onError, onToolSettingsChanged }: S
 
       <section className="card">
         <h3>{t.settingsStorageSection}</h3>
+        {cacheUsage?.output_free_bytes != null && (
+          <p className={cacheUsage.output_free_bytes < LOW_FREE_BYTES ? 'warn' : 'muted'}>
+            {t.outputFreeSpace.replace('{size}', formatBytes(cacheUsage.output_free_bytes))}
+          </p>
+        )}
         <div className="row wrap">
           <span className="muted grow mono">
             {t.cacheSection}: {cacheUsage ? formatBytes(cacheUsage.total_bytes) : '-'}

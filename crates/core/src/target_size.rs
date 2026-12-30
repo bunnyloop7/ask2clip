@@ -76,7 +76,7 @@ mod tests {
 
     use super::*;
     use crate::engine::ffmpeg::Color;
-    use crate::time::{Retime, Speed};
+    use crate::time::{Fade, Retime, Speed};
 
     fn plan(target: TargetSize, seconds: u64, short_edge: u32) -> Budget {
         plan_at(target, seconds, short_edge, Speed::NORMAL)
@@ -92,6 +92,7 @@ mod tests {
             is_mono: false,
             crop: None,
             retime: Retime::new(speed, (30, 1)),
+            fade: Fade::NONE,
         };
         let cut = PreciseCut {
             seek_us: 0,

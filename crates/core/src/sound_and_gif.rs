@@ -170,6 +170,7 @@ pub(crate) fn run(
             speed,
             codec,
             norm.as_deref(),
+            params.fade,
             &staged,
         );
         let check = ffmpeg::sound_decode_check(&staged);
@@ -364,7 +365,7 @@ mod tests {
     use crate::media_pipeline::{quality_format_key, run_quick_export};
     use crate::storage::cache::{CacheKey, CacheKind};
     use crate::storage::now_utc_secs;
-    use crate::time::Speed;
+    use crate::time::{Fade, Speed};
 
     #[test]
     fn gif_sizes_shrink_and_never_grow_beyond_the_source() {
@@ -416,7 +417,15 @@ mod tests {
         range: Option<(u64, u64)>,
         check: impl Fn(Result<Exported, AppError>),
     ) {
-        export_at(name, section, format, range, Speed::NORMAL, check);
+        export_at(
+            name,
+            section,
+            format,
+            range,
+            Speed::NORMAL,
+            Fade::NONE,
+            check,
+        );
     }
 
     fn export_at(
@@ -425,6 +434,7 @@ mod tests {
         format: ExportFormat,
         range: Option<(u64, u64)>,
         speed: Speed,
+        fade: Fade,
         check: impl Fn(Result<Exported, AppError>),
     ) {
         let mut tools = offline_tools();
@@ -457,6 +467,7 @@ mod tests {
                 target_size: None,
                 crop: None,
                 speed,
+                fade,
                 normalize_loudness: format == ExportFormat::Mp3,
                 cookie_file: None,
                 output_dir,
@@ -499,6 +510,24 @@ mod tests {
     fn ranges_become_sound_and_gifs() {
         let sound = "sine=frequency=440:sample_rate=48000:duration=10";
         let section = make_section("sound_and_gif", &["-f", "lavfi", "-i", sound]);
+
+        let faded = Some((2_250, 9_250));
+        for format in [ExportFormat::M4a, ExportFormat::Mp3] {
+            let fade = Fade::MS_1000;
+            export_at(
+                "faded_sound",
+                &section,
+                format,
+                faded,
+                Speed::NORMAL,
+                fade,
+                |result| {
+                    let checks = result.unwrap().outcome.qc.unwrap().checks;
+                    let is_failed = |check: &QcCheck| check.result == QcResult::Fail;
+                    assert!(!checks.iter().any(is_failed), "{checks:?}");
+                },
+            );
+        }
 
         for (format, codec) in [(ExportFormat::M4a, "aac"), (ExportFormat::Mp3, "mp3")] {
             export(codec, &section, format, Some((2_250, 9_250)), |result| {
@@ -553,14 +582,22 @@ mod tests {
             ("gif_half", ExportFormat::Gif, 50, (1_000, 2_000), 2_000_000),
         ] {
             let range = Some(range);
-            export_at(name, &section, format, range, speed(pct), |result| {
-                let Exported { info, outcome, .. } = result.unwrap();
-                let length = info.duration_us.unwrap();
-                assert!((length - length_us).abs() <= 110_000, "{name}: {length}");
-                // The range stays the one in the source.
-                assert_eq!(outcome.actual_in_ms, range.map(|r| r.0), "{name}");
-                assert_eq!(outcome.actual_out_ms, range.map(|r| r.1), "{name}");
-            });
+            export_at(
+                name,
+                &section,
+                format,
+                range,
+                speed(pct),
+                Fade::NONE,
+                |result| {
+                    let Exported { info, outcome, .. } = result.unwrap();
+                    let length = info.duration_us.unwrap();
+                    assert!((length - length_us).abs() <= 110_000, "{name}: {length}");
+                    // The range stays the one in the source.
+                    assert_eq!(outcome.actual_in_ms, range.map(|r| r.0), "{name}");
+                    assert_eq!(outcome.actual_out_ms, range.map(|r| r.1), "{name}");
+                },
+            );
         }
 
         // The limit of a GIF is one of the file: 8 s at half speed are too long.
@@ -571,6 +608,7 @@ mod tests {
             ExportFormat::Gif,
             range,
             speed(50),
+            Fade::NONE,
             |result| {
                 assert_eq!(result.err().unwrap().code, ErrorCode::RangeInvalid);
             },
@@ -584,6 +622,7 @@ mod tests {
             ExportFormat::Gif,
             range,
             speed(200),
+            Fade::NONE,
             |result| {
                 assert_ne!(result.err().unwrap().code, ErrorCode::RangeInvalid);
             },

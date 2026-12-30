@@ -38,6 +38,8 @@ export interface ClipRowProps {
   isCurrent: boolean;
   isDragging: boolean;
   drop: 'before' | 'after' | null;
+  /** `false` while the list is filtered. */
+  canReorder: boolean;
   isFirst: boolean;
   isLast: boolean;
   t: MessageCatalog;
@@ -61,6 +63,7 @@ export const ClipRow = memo(function ClipRow({
   isCurrent,
   isDragging,
   drop,
+  canReorder,
   isFirst,
   isLast,
   t,
@@ -109,6 +112,7 @@ export const ClipRow = memo(function ClipRow({
           className="btn-ghost drag-grip"
           aria-label={t.dragClipHandle}
           title={t.dragClipHandle}
+          disabled={!canReorder}
           onPointerDown={(event) => {
             event.preventDefault();
             actions.drag(clipId);
@@ -163,7 +167,7 @@ export const ClipRow = memo(function ClipRow({
           className="btn-ghost btn-sm"
           aria-label={t.moveUp}
           title={t.moveUp}
-          disabled={isFirst}
+          disabled={!canReorder || isFirst}
           onClick={() => actions.move(clipId, -1)}
         >
           ↑
@@ -173,7 +177,7 @@ export const ClipRow = memo(function ClipRow({
           className="btn-ghost btn-sm"
           aria-label={t.moveDown}
           title={t.moveDown}
-          disabled={isLast}
+          disabled={!canReorder || isLast}
           onClick={() => actions.move(clipId, 1)}
         >
           ↓

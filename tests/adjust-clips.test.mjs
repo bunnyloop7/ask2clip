@@ -10,6 +10,7 @@ import {
   messagesFor,
   outsideRangeClips,
   parseTimeShift,
+  planBatchLabel,
   planFit,
   planInvert,
   planJoin,
@@ -626,5 +627,61 @@ describe('inverting clips', () => {
       tooMany: true,
       afterCount: 202,
     });
+  });
+});
+
+describe('a label for many clips', () => {
+  const edl = board([
+    ['a', 's', 0, 1_000, 'old'],
+    ['b', 's', 5_000, 6_000],
+    ['c', 's', 9_000, 10_000, 'Goal 3'],
+  ]);
+  const labels = (plan) => apply(edl, plan).map((clip) => clip.label);
+
+  test('numbers the clips in the order of the board', () => {
+    const plan = planBatchLabel(clipsOf(edl), 'Goal', true);
+    expect(labels(plan)).toEqual(['Goal 1', 'Goal 2', 'Goal 3']);
+    // The third one already has this label.
+    expect(plan.ops.map((op) => op.clip_id)).toEqual(['a', 'b']);
+    expect(plan.changed).toBe(2);
+    expect([plan.sampleFirst, plan.sampleLast]).toEqual(['Goal 1', 'Goal 2']);
+  });
+
+  test('numbers alone without a text', () => {
+    expect(labels(planBatchLabel(clipsOf(edl), '  ', true))).toEqual(['1', '2', '3']);
+  });
+
+  test('gives every clip the same text, as the board keeps it', () => {
+    const plan = planBatchLabel(clipsOf(edl), ' Best\t\tof\u202e ', false);
+    expect(labels(plan)).toEqual(['Best of', 'Best of', 'Best of']);
+    expect(plan.changed).toBe(3);
+  });
+
+  test('an empty text clears the labels', () => {
+    const plan = planBatchLabel(clipsOf(edl), '', false);
+    expect(labels(plan)).toEqual(['', '', '']);
+    expect(plan.ops.map((op) => op.clip_id)).toEqual(['a', 'c']);
+  });
+
+  test('cuts off after 120 characters, without a space at the end', () => {
+    const long = planBatchLabel(clipsOf(edl), '😀'.repeat(130), false);
+    expect(labels(long)[0]).toBe('😀'.repeat(MAX_CLIP_LABEL_CHARS));
+    const spaced = planBatchLabel(clipsOf(edl), 'x'.repeat(119), true);
+    expect(labels(spaced)[0]).toBe('x'.repeat(119));
+  });
+
+  test('does nothing if the labels are already so', () => {
+    const same = board([['a', 's', 0, 1_000, 'Goal 1']]);
+    expect(planBatchLabel(clipsOf(same), 'Goal', true)).toEqual({
+      ops: [],
+      changed: 0,
+      sampleFirst: '',
+      sampleLast: '',
+    });
+  });
+
+  test('leaves the clips that are not selected, and numbers only the selected ones', () => {
+    const plan = planBatchLabel(clipsOf(edl, ['a', 'c']), 'Cut', true);
+    expect(labels(plan)).toEqual(['Cut 1', '', 'Cut 2']);
   });
 });

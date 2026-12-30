@@ -8,7 +8,7 @@ use crate::edl::Fit;
 use crate::geometry::{
     CropArea, Ratio, blur_radius, contain, cover, crop_area, display_ratio, output_size,
 };
-use crate::time::{FrameRate, HeldFrame, PreciseCut, Retime, Speed};
+use crate::time::{Fade, FrameRate, HeldFrame, PreciseCut, Retime, Speed};
 
 /// A tick that fits all allowed frame rates.
 const TIME_BASE: &str = "1:120000";
@@ -82,6 +82,8 @@ pub struct Source<'a> {
     pub crop: Option<CropArea>,
     /// Only for precise cuts and GIFs.
     pub retime: Option<Retime>,
+    /// Only for precise cuts.
+    pub fade: Fade,
 }
 
 /// Whether the sound that a cut takes has a single channel.
@@ -109,6 +111,7 @@ impl<'a> Source<'a> {
             is_mono: is_mono(info),
             crop: None,
             retime: None,
+            fade: Fade::NONE,
         })
     }
 
@@ -119,6 +122,11 @@ impl<'a> Source<'a> {
             retime: Retime::new(speed, average),
             ..self
         }
+    }
+
+    /// The same, with a soft start and end.
+    pub fn faded(self, fade: Fade) -> Self {
+        Self { fade, ..self }
     }
 
     /// The frames and microseconds of the file that a precise cut writes.
@@ -345,7 +353,8 @@ fn precise_cut_filters(
     has_audio: bool,
 ) -> Args {
     let speed = source.retime.map_or(Speed::NORMAL, |retime| retime.speed);
-    let mut audio = exact_audio(cut.length_us, speed, audio_norm_filter);
+    let mut audio = exact_audio(cut.length_us, speed, audio_norm_filter, source.fade);
+    let fades = soft_ends("fade", source.fade, source.output_length(cut).1);
     let retime = source
         .retimed(cut)
         .map_or(String::new(), |Retime { speed, rate }| {
@@ -375,7 +384,7 @@ fn precise_cut_filters(
         format!("crop={width}:{height}:{x}:{y},")
     });
     let mut video = format!(
-        "{crop}{}{fitted},format=yuv420p,{BT709_TAGS}",
+        "{crop}{}{fitted},format=yuv420p{fades},{BT709_TAGS}",
         source.color.first(),
     );
     let mut args = first_streams(seek(source.file, cut));
@@ -400,9 +409,21 @@ fn precise_cut_filters(
     args
 }
 
+/// Fades in at the start and out at the end of a file of `output_us`, with `filter` being `fade`
+/// or `afade`. Empty without a fade. The timestamps have to start at zero.
+fn soft_ends(filter: &str, fade: Fade, output_us: u64) -> String {
+    let fade_us = fade.effective_us(output_us);
+    if fade_us == 0 {
+        return String::new();
+    }
+    let (length, out_start) = (seconds(fade_us), seconds(output_us - fade_us));
+    format!(",{filter}=t=in:st=0:d={length},{filter}=t=out:st={out_start}:d={length}")
+}
+
 /// Silence fills what is missing at either end. `length_us` is that of the source. At another
-/// speed the sound is cut to it first and then played faster or slower at the same pitch.
-fn exact_audio(length_us: u64, speed: Speed, norm_filter: Option<&str>) -> String {
+/// speed the sound is cut to it first and then played faster or slower at the same pitch. A fade
+/// comes last, on the exact length.
+fn exact_audio(length_us: u64, speed: Speed, norm_filter: Option<&str>, fade: Fade) -> String {
     let exact = |length_us| {
         let length = seconds(length_us);
         format!("apad=whole_dur={length},atrim=duration={length},{RESTART_AUDIO}")
@@ -413,9 +434,11 @@ fn exact_audio(length_us: u64, speed: Speed, norm_filter: Option<&str>) -> Strin
         format!("{},atempo={},", exact(length_us), speed.factor())
     };
     let norm = norm_filter.map_or(String::new(), |norm| format!("{norm},aresample=48000,"));
+    let output_us = speed.output_length(length_us);
     format!(
-        "aresample=async=1:first_pts=0,{tempo}{norm}{}",
-        exact(speed.output_length(length_us))
+        "aresample=async=1:first_pts=0,{tempo}{norm}{}{}",
+        exact(output_us),
+        soft_ends("afade", fade, output_us)
     )
 }
 
@@ -450,6 +473,7 @@ pub fn sound(
     speed: Speed,
     codec: SoundCodec,
     norm_filter: Option<&str>,
+    fade: Fade,
     output: &Path,
 ) -> Args {
     let encoder = match codec {
@@ -461,7 +485,7 @@ pub fn sound(
         .option("-i", source)
         .with(["-map", "0:a:0"])
         .without_tags()
-        .option("-af", exact_audio(length_us, speed, norm_filter))
+        .option("-af", exact_audio(length_us, speed, norm_filter, fade))
         .with(["-c:a", encoder, "-b:a", audio_rate(is_mono(info))]);
     let sample_rate = info.audio.first().and_then(|audio| audio.sample_rate);
     if codec == SoundCodec::Mp3 && sample_rate.is_some_and(|rate| rate < 32_000) {

@@ -1,8 +1,10 @@
 export * from './adjust-clips';
 export * from './board';
+export * from './board-filter';
 export * from './clip-list';
 export * from './errors';
 export * from './errors/qc';
+export * from './estimate';
 export * from './export-bar';
 export type * from './generated/contracts';
 export * from './geometry';

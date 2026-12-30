@@ -20,7 +20,7 @@ use ask2clip_core::engine::progress::{EncodeProgress, Encoded};
 use ask2clip_core::geometry::display_ratio;
 use ask2clip_core::media_pipeline::extract_preview_waveform;
 use ask2clip_core::process::{CancelToken, Finished, Running};
-use ask2clip_core::time::{FrameRate, PreciseCut, Speed, precise_cut};
+use ask2clip_core::time::{Fade, FrameRate, PreciseCut, Speed, precise_cut};
 
 const X264: Encoder = Encoder::Libx264;
 const SECOND: i64 = 1_000_000;
@@ -860,6 +860,7 @@ fn another_speed_keeps_picture_and_sound_together_and_the_pitch() {
             speed,
             SoundCodec::Aac,
             None,
+            Fade::NONE,
             &sound_only,
         ));
         // The middle of the tone was 1.25 seconds into the source.
@@ -898,10 +899,106 @@ fn sound_with_a_low_sample_rate_stays_in_its_place() {
             Speed::NORMAL,
             codec,
             None,
+            Fade::NONE,
             &output,
         ));
         let (middle, _) = tone_middle_and_pitch(&samples(&output));
         assert_near(middle, SECOND * 5 / 4, 5_000, name);
+    }
+}
+
+/// The loudness of the samples from `from_ms` on for `length_ms`.
+fn rms(sound: &[i16], from_ms: usize, length_ms: usize) -> f64 {
+    let part = &sound[from_ms * 48..(from_ms + length_ms) * 48];
+    let power: f64 = part.iter().map(|&s| f64::from(s).powi(2)).sum();
+    (power / part.len() as f64).sqrt()
+}
+
+/// The faded sound is quiet at both ends and unchanged in the middle.
+fn assert_soft_ends(plain: &[i16], faded: &[i16], length_us: u64, name: &str) {
+    let length_ms = length_us as usize / 1000;
+    for from_ms in [0, length_ms - 60] {
+        let (before, after) = (rms(plain, from_ms, 40), rms(faded, from_ms, 40));
+        assert!(before > 500.0, "{name}: {before} at {from_ms} ms");
+        assert!(
+            after < before * 0.25,
+            "{name}: {after} of {before} at {from_ms} ms"
+        );
+    }
+    let middle = length_ms / 2;
+    let (before, after) = (rms(plain, middle, 100), rms(faded, middle, 100));
+    assert!(
+        (after / before - 1.0).abs() < 0.05,
+        "{name}: {after} of {before}"
+    );
+}
+
+#[test]
+fn a_fade_softens_the_start_and_the_end_of_picture_and_sound() {
+    let job = job("fade");
+    let source = Media::test("cfr.mp4");
+    // Starts and ends on bright pictures at both speeds.
+    let cut = source.plan((900, 2900)).unwrap();
+    for (name, pct) in [("normal", 100), ("double", 200)] {
+        let speed = Speed::new(pct).unwrap();
+        let retimed = source.source().at_speed(&source.info, speed);
+        let (frames, length_us) = retimed.output_length(&cut);
+        let cut_to = |fade: Fade| {
+            let output = job.join(format!("{name}-{}.mp4", fade.ms()));
+            let args = ffmpeg::precise_cut(&retimed.faded(fade), &cut, X264, &output);
+            ffmpeg_run(args);
+            check_encoded(output, true, frames, length_us)
+        };
+        let (plain, faded) = (cut_to(Fade::NONE), cut_to(Fade::MS_500));
+        let (first, last) = (0, frames as usize - 1);
+        // The pictures of this range are bright at both ends, and black is 16.
+        assert!(
+            plain.levels[first] > 100 && plain.levels[last] > 100,
+            "{name}"
+        );
+        assert!(faded.levels[first] <= 20, "{name}: {}", faded.levels[first]);
+        assert!(
+            faded.levels[last] < 16 + (plain.levels[last] - 16) / 4,
+            "{name}: {} of {}",
+            faded.levels[last],
+            plain.levels[last]
+        );
+        let middle = frames as usize / 2;
+        assert_near(
+            i64::from(faded.levels[middle]),
+            i64::from(plain.levels[middle]),
+            2,
+            name,
+        );
+        assert_soft_ends(
+            &samples(&plain.file),
+            &samples(&faded.file),
+            length_us,
+            name,
+        );
+    }
+
+    for (name, codec) in [("m4a", SoundCodec::Aac), ("mp3", SoundCodec::Mp3)] {
+        let save = |fade: Fade| {
+            let output = job.join(format!("sound-{}.{name}", fade.ms()));
+            ffmpeg_run(ffmpeg::sound(
+                &source.file,
+                &source.info,
+                0,
+                cut.length_us,
+                Speed::NORMAL,
+                codec,
+                None,
+                fade,
+                &output,
+            ));
+            run("ffmpeg", ffmpeg::sound_decode_check(&output));
+            samples(&output)
+        };
+        let (plain, faded) = (save(Fade::NONE), save(Fade::MS_500));
+        let length = faded.len() as i64 * SECOND / 48_000;
+        assert_near(length, cut.length_us as i64, SECOND / 20, name);
+        assert_soft_ends(&plain, &faded, cut.length_us, name);
     }
 }
 

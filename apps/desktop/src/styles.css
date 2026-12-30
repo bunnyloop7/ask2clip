@@ -1263,8 +1263,27 @@ kbd {
   width: 7em;
 }
 
+.adjust-preview {
+  overflow-wrap: anywhere;
+}
+
 .adjust-preview:empty {
   display: none;
+}
+
+.adjust-panel input.batch-label-input {
+  flex: 1 1 12em;
+  min-width: 0;
+}
+
+.clip-filter input[type="search"] {
+  flex: 1 1 10em;
+  min-width: 0;
+}
+
+.clip-filter select {
+  flex: 0 1 14em;
+  min-width: 0;
 }
 
 .candidate-open {
@@ -1599,6 +1618,11 @@ kbd {
   touch-action: none;
   font-size: 0.85rem;
   line-height: 1;
+}
+
+/* Keeps its place, so that the rows do not move while the list is filtered. */
+.drag-grip:disabled {
+  visibility: hidden;
 }
 
 .thumb-xs {

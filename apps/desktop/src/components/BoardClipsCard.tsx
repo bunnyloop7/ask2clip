@@ -14,6 +14,17 @@ import { ClipRow, type ClipRowActions } from './ClipRow';
 import { MenuButton, type MenuItem } from './MenuButton';
 
 const NO_SPRITES: readonly StoryboardSprite[] = [];
+/** From this many clips on, the list can be searched. */
+const FILTER_FROM_CLIPS = 4;
+
+/** What of the board is shown. */
+export interface BoardFilter {
+  query: string;
+  /** Empty for the clips of all videos. */
+  sourceId: string;
+}
+
+export const NO_BOARD_FILTER: BoardFilter = { query: '', sourceId: '' };
 
 export interface BoardClipsCardProps {
   os: Os;
@@ -24,6 +35,12 @@ export interface BoardClipsCardProps {
   run: { index: number; count: number } | null;
   chosenIds: readonly string[];
   chosenDurationMs: number;
+  filter: BoardFilter;
+  isFiltered: boolean;
+  /** The clips that the filter lets through, in the order of the board. */
+  shownIds: readonly string[];
+  onFilterChange: (filter: BoardFilter) => void;
+  onSelectShown: () => void;
   currentClipId: string | null;
   draggedClipId: string | null;
   dropTarget: { clipId: string; after: boolean } | null;
@@ -58,6 +75,11 @@ export function BoardClipsCard({
   run,
   chosenIds,
   chosenDurationMs,
+  filter,
+  isFiltered,
+  shownIds,
+  onFilterChange,
+  onSelectShown,
   currentClipId,
   draggedClipId,
   dropTarget,
@@ -88,6 +110,16 @@ export function BoardClipsCard({
   const isMultiSelection = chosenIds.length >= 2;
   const mod = os === 'macos' ? '\u2318+' : 'Ctrl+';
   const playLabel = run ? t.stopBoardBtn : t.playBoardBtn;
+  const shown = new Set(shownIds);
+  const clearFilter = (
+    <button
+      type="button"
+      className="btn-ghost btn-sm"
+      onClick={() => onFilterChange(NO_BOARD_FILTER)}
+    >
+      {t.clearSearch}
+    </button>
+  );
   const [isAdjusting, setIsAdjusting] = useState(false);
   const adjustButtonRef = useRef<HTMLButtonElement>(null);
   const closeAdjust = () => {
@@ -206,6 +238,50 @@ export function BoardClipsCard({
               </button>
             </div>
           )}
+          {(sequence.length >= FILTER_FROM_CLIPS || isFiltered) && (
+            <search className="clip-filter row wrap row-tight">
+              <input
+                type="search"
+                placeholder={t.boardFilterPlaceholder}
+                aria-label={t.boardFilterPlaceholder}
+                value={filter.query}
+                onChange={(event) => onFilterChange({ ...filter, query: event.target.value })}
+              />
+              {edl.sources.length >= 2 && (
+                <select
+                  aria-label={t.boardFilterSource}
+                  value={filter.sourceId}
+                  onChange={(event) => onFilterChange({ ...filter, sourceId: event.target.value })}
+                >
+                  <option value="">{t.boardFilterAllSources}</option>
+                  {edl.sources.map((source) => (
+                    <option key={source.source_id} value={source.source_id}>
+                      {source.title || source.url}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {isFiltered && (
+                <>
+                  <span className="badge mono" role="status">
+                    {shownIds.length}/{sequence.length}
+                  </span>
+                  {shownIds.length > 0 && (
+                    <button type="button" className="btn-sm" onClick={onSelectShown}>
+                      {t.boardFilterSelectShown.replace('{n}', String(shownIds.length))}
+                    </button>
+                  )}
+                  {clearFilter}
+                </>
+              )}
+            </search>
+          )}
+          {isFiltered && shownIds.length === 0 && (
+            <div className="row wrap row-tight">
+              <span className="muted">{t.boardFilterNoMatch}</span>
+              {clearFilter}
+            </div>
+          )}
           {/* biome-ignore lint/a11y/useSemanticElements: a table cannot be laid out so. */}
           <div
             role="grid"
@@ -215,7 +291,8 @@ export function BoardClipsCard({
           >
             {sequence.map((clipId, index) => {
               const clip = clipById.get(clipId);
-              if (!clip) return null;
+              // The number stays that of the board, also while clips are hidden.
+              if (!clip || !shown.has(clipId)) return null;
               const src = edl.sources.find((s) => s.source_id === clip.source_id);
               const sourceKey = src ? `${src.platform}:${src.media_id}` : '';
               return (
@@ -237,6 +314,8 @@ export function BoardClipsCard({
                   drop={
                     dropTarget?.clipId === clipId ? (dropTarget.after ? 'after' : 'before') : null
                   }
+                  // Moving a clip past hidden ones would not do what it looks like.
+                  canReorder={!isFiltered}
                   isFirst={index === 0}
                   isLast={index === sequence.length - 1}
                   t={t}

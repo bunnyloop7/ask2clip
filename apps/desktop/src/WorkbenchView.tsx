@@ -21,6 +21,7 @@ import {
   clipListText,
   duplicateClipOps,
   extractDroppedUrls,
+  filterBoardClipIds,
   formatDurationSeconds,
   formatTime,
   formatViewCount,
@@ -70,6 +71,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AddClipsButton, type BoardAddHandlers } from './components/AddClipsButton';
+import { type BoardFilter, NO_BOARD_FILTER } from './components/BoardClipsCard';
 import { BoardRail } from './components/BoardRail';
 import type { ClipRowActions } from './components/ClipRow';
 import { ErrorAlert } from './components/ErrorAlert';
@@ -234,6 +236,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [draggedClipId, setDraggedClipId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ clipId: string; after: boolean } | null>(null);
   const [selection, setSelection] = useState<ClipSelection>(NO_SELECTION);
+  const [clipFilter, setClipFilter] = useState<BoardFilter>(NO_BOARD_FILTER);
   const [boardNotice, setBoardNotice] = useState<string | null>(null);
   /** A new object for every miss, so that the notice stays for its full time again. */
   const [splitMiss, setSplitMiss] = useState<{ text: string } | null>(null);
@@ -1600,12 +1603,27 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     () => new Map((board?.edl.clips ?? []).map((clip) => [clip.clip_id, clip])),
     [board],
   );
-  const chosenClipIds = selectedClipIds(selection, clipOrder, selectedClipId);
+  // A video that has left the board no longer filters.
+  const filterSourceId = board?.edl.sources.some((s) => s.source_id === clipFilter.sourceId)
+    ? clipFilter.sourceId
+    : '';
+  const isFiltered = clipFilter.query.trim() !== '' || filterSourceId !== '';
+  const shownIds = useMemo(
+    () =>
+      board && isFiltered
+        ? filterBoardClipIds(board.edl, clipFilter.query, filterSourceId)
+        : (board?.edl.sequence ?? NO_IDS),
+    [board, isFiltered, clipFilter.query, filterSourceId],
+  );
+  // Only clips that are shown are chosen, so that nothing hidden gets deleted or changed.
+  const chosenClipIds = selectedClipIds(selection, shownIds, selectedClipId);
   const chosenDurationMs = chosenClipIds.reduce((sum, id) => {
     const clip = clipById.get(id);
     return clip ? sum + Math.max(0, clip.out_ms - clip.in_ms) : sum;
   }, 0);
-  const selectionContext = { order: clipOrder, currentId: selectedClipId };
+  const selectionContext = { order: shownIds, currentId: selectedClipId };
+  const selectShown = () =>
+    setSelection((prev) => selectionReducer(prev, { type: 'all' }, selectionContext));
 
   const showRow = (clipId: string) => {
     const row = document.querySelector<HTMLElement>(`[data-clip-id="${CSS.escape(clipId)}"]`);
@@ -1647,8 +1665,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       if (playing) showRow(playing);
       return;
     }
-    const lead = selection.lead && clipById.has(selection.lead) ? selection.lead : selectedClipId;
-    const id = stepClipId(clipOrder, lead, to);
+    const lead =
+      selection.lead && shownIds.includes(selection.lead) ? selection.lead : selectedClipId;
+    const id = stepClipId(shownIds, lead, to);
     if (!id) return;
     if (id !== selectedClipId) void selectClipForEdit(id);
     showRow(id);
@@ -1680,7 +1699,10 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     if (clipIds.length === 0) return Promise.resolve(false);
     setSelection(NO_SELECTION);
     if (selectedClipId && clipIds.includes(selectedClipId)) {
-      const next = clipAfterRemoval(clipOrder, clipIds, selectedClipId);
+      // The next one that is shown, if there is one.
+      const next =
+        clipAfterRemoval(shownIds, clipIds, selectedClipId) ??
+        clipAfterRemoval(clipOrder, clipIds, selectedClipId);
       if (next) {
         void selectClipForEdit(next);
       } else {
@@ -1736,8 +1758,10 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     return true;
   };
 
-  const clearBoard = () =>
+  const clearBoard = () => {
+    setClipFilter(NO_BOARD_FILTER);
     void removeClips(clipOrder).then((isCleared) => isCleared && setBoardNotice(t.boardCleared));
+  };
 
   /** Undo while the board plays ends playing and selects the clip that comes back. */
   const stepHistory = async (command: 'edl_undo' | 'edl_redo') => {
@@ -1760,14 +1784,14 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   };
 
   boardActionsRef.current = {
-    takes: (key) =>
-      key === 'collapse_selection' ? selection.ids.length > 0 : clipOrder.length > 0,
+    takes: (key) => (key === 'collapse_selection' ? selection.ids.length > 0 : shownIds.length > 0),
     select: selectByKey,
-    selectAll: () =>
-      setSelection((prev) => selectionReducer(prev, { type: 'all' }, selectionContext)),
+    selectAll: selectShown,
     collapse: () => setSelection(NO_SELECTION),
     deleteKey: deleteByKey,
-    move: (direction) => moveClips(chosenClipIds, direction),
+    move: (direction) => {
+      if (!isFiltered) moveClips(chosenClipIds, direction);
+    },
     history: (command) => void stepHistory(command),
   };
 
@@ -3098,6 +3122,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               run: boardRun ? { index: boardRun.index, count: boardRun.clips.length } : null,
               chosenIds: chosenClipIds,
               chosenDurationMs,
+              filter: { query: clipFilter.query, sourceId: filterSourceId },
+              isFiltered,
+              shownIds,
+              onFilterChange: setClipFilter,
+              onSelectShown: selectShown,
               currentClipId: selectedClipId,
               draggedClipId,
               dropTarget,

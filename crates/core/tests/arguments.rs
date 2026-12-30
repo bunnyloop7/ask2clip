@@ -16,7 +16,7 @@ use ask2clip_core::engine::ffprobe::{self, AudioStream, MediaInfo, StreamKind};
 use ask2clip_core::engine::ytdlp::{Fetch, Pick, YtDlp};
 use ask2clip_core::geometry::CropArea;
 use ask2clip_core::source::SourceUrl;
-use ask2clip_core::time::{FrameRate, HeldFrame, PreciseCut, Retime, Speed};
+use ask2clip_core::time::{Fade, FrameRate, HeldFrame, PreciseCut, Retime, Speed};
 
 type Cases = Vec<(String, Args)>;
 
@@ -194,6 +194,7 @@ fn ffmpeg_cases() -> Cases {
         is_mono: false,
         crop: None,
         retime: None,
+        fade: Fade::NONE,
     };
     let silent = Source {
         has_audio: false,
@@ -384,6 +385,7 @@ fn ffmpeg_cases() -> Cases {
                 Speed::NORMAL,
                 SoundCodec::Aac,
                 None,
+                Fade::NONE,
                 Path::new("<job>/out.m4a"),
             ),
         ),
@@ -397,6 +399,7 @@ fn ffmpeg_cases() -> Cases {
                 Speed::NORMAL,
                 SoundCodec::Mp3,
                 Some("<loudness>"),
+                Fade::NONE,
                 Path::new("<job>/out.mp3"),
             ),
         ),
@@ -410,6 +413,7 @@ fn ffmpeg_cases() -> Cases {
                 Speed::NORMAL,
                 SoundCodec::Mp3,
                 None,
+                Fade::NONE,
                 Path::new("<job>/out.mp3"),
             ),
         ),
@@ -483,6 +487,7 @@ fn ffmpeg_cases() -> Cases {
             speed(pct),
             codec,
             norm,
+            Fade::NONE,
             Path::new("<job>/out.mp3"),
         )
     };
@@ -529,6 +534,42 @@ fn ffmpeg_cases() -> Cases {
         ),
         case("GIF, 2x", gif(&faster)),
         case("GIF, 0.5x, HDR", gif(&retimed(hdr, 50))),
+        case(
+            "precise cut, fade 0.5s",
+            ffmpeg::precise_cut(&source.faded(Fade::MS_500), &cut, x264, mp4),
+        ),
+        case(
+            "precise cut, 0.5x, held frame, fade 1s",
+            ffmpeg::precise_cut(&slower.faded(Fade::MS_1000), &held, x264, mp4),
+        ),
+        case(
+            "sound, M4A, fade 0.5s",
+            ffmpeg::sound(
+                source.file,
+                &with_sound(48_000),
+                10_250_000,
+                5_000_000,
+                Speed::NORMAL,
+                SoundCodec::Aac,
+                None,
+                Fade::MS_500,
+                Path::new("<job>/out.m4a"),
+            ),
+        ),
+        case(
+            "sound, MP3, 1.5x, loudness, fade 1s",
+            ffmpeg::sound(
+                Path::new("<job>/source.mp4"),
+                &with_sound(48_000),
+                10_250_000,
+                2_400_000,
+                speed(150),
+                SoundCodec::Mp3,
+                Some("<loudness>"),
+                Fade::MS_1000,
+                Path::new("<job>/out.mp3"),
+            ),
+        ),
     ]);
     cases
 }

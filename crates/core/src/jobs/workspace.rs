@@ -145,6 +145,12 @@ pub fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The free bytes of the drive that `path` is on, also before the folder has been made. `None` if
+/// the system does not say.
+pub fn free_space(path: &Path) -> Option<u64> {
+    fs4::available_space(nearest_existing_dir(path)?).ok()
+}
+
 pub fn check_disk_space(
     path: &Path,
     estimated_bytes: Option<u64>,
@@ -211,6 +217,19 @@ mod tests {
         assert_eq!(required_free_bytes(Some(100)), 250);
         assert_eq!(required_free_bytes(Some(101)), 253);
         assert_eq!(required_free_bytes(Some(0)), 0);
+    }
+
+    #[test]
+    fn free_space_is_known_also_for_a_folder_that_does_not_exist_yet() {
+        let here = std::env::temp_dir();
+        let missing = here.join(format!("ask2clip_missing_{}/not/made", std::process::id()));
+        assert!(!missing.exists());
+        assert_eq!(nearest_existing_dir(&missing), Some(here.clone()));
+        for path in [&here, &missing] {
+            assert!(free_space(path).is_some_and(|bytes| bytes > 0), "{path:?}");
+        }
+        assert!(!missing.exists());
+        assert_eq!(free_space(Path::new("")), None);
     }
 
     #[test]

@@ -18,6 +18,7 @@ use ask2clip_core::dto::{
 use ask2clip_core::edl::ExportMode;
 use ask2clip_core::engine::failure::{Private, ytdlp_error};
 use ask2clip_core::engine::ytdlp::YtDlp;
+use ask2clip_core::jobs::workspace::free_space;
 use ask2clip_core::jobs::{
     ItemContext, ItemOutcome, JobRequest, JobSnapshot, JobSnapshotItem, JobWorkspace,
     board_clip_output_name, clip_output_name, composite_output_name, still_output_name,
@@ -36,9 +37,9 @@ use ask2clip_core::source::{
     youtube_picture_url,
 };
 use ask2clip_core::storage::atomic::write_atomic;
-use ask2clip_core::storage::cache::CacheKind;
+use ask2clip_core::storage::cache::{CacheKind, CacheUsage};
 use ask2clip_core::storage::{now_utc_secs, sha256_hex};
-use ask2clip_core::time::Speed;
+use ask2clip_core::time::{Fade, Speed};
 use ask2clip_core::transcript::{
     parse_search_candidates, parse_storyboard_sheet_at, parse_storyboard_sheets, parse_vtt,
     pick_subtitle_lang, search_local_transcript, search_thumbnail_urls,
@@ -901,6 +902,7 @@ pub fn quick_export(
     format: Option<ExportFormat>,
     at_ms: Option<u64>,
     speed_pct: Option<u32>,
+    fade_ms: Option<u32>,
 ) -> Result<String, AppError> {
     check_window_allowed(window.label(), WindowScope::QuickOnly)?;
     state.require_onboarding()?;
@@ -908,6 +910,11 @@ pub fn quick_export(
         code: ErrorCode::RangeInvalid,
         retryable: false,
         detail_redacted: "this speed is not offered".into(),
+    })?;
+    let fade = Fade::new(fade_ms.unwrap_or(0)).ok_or_else(|| AppError {
+        code: ErrorCode::RangeInvalid,
+        retryable: false,
+        detail_redacted: "this fade is not offered".into(),
     })?;
     let source = describe_source(&app, &state, &source_key).ok_or_else(|| AppError {
         code: ErrorCode::SourceNotProbed,
@@ -919,6 +926,14 @@ pub fn quick_export(
     let output_dir = state.resolve_output_dir();
     let range_tuple = range.map(|r| (r.in_ms, r.out_ms));
     let format = format.unwrap_or_default();
+    // Only what is encoded again can fade, and only a range has ends of its own.
+    let can_fade = range_tuple.is_some()
+        && match format {
+            ExportFormat::Video => cut == Cut::Precise,
+            ExportFormat::M4a | ExportFormat::Mp3 => true,
+            ExportFormat::Gif | ExportFormat::Png => false,
+        };
+    let fade = if can_fade { fade } else { Fade::NONE };
     let output_name = match at_ms {
         Some(at_ms) => still_output_name(
             &source.title,
@@ -962,6 +977,7 @@ pub fn quick_export(
                     "format": format,
                     "at_ms": at_ms,
                     "speed_pct": speed.pct(),
+                    "fade_ms": fade.ms(),
                 })
                 .to_string(),
             }],
@@ -981,6 +997,7 @@ pub fn quick_export(
             target_size,
             crop,
             speed,
+            fade,
             normalize_loudness: norm_loudness,
             cookie_file,
             output_dir: output_dir.clone(),
@@ -2077,6 +2094,7 @@ pub fn export_board(
                 target_size: None,
                 crop: None,
                 speed: Speed::NORMAL,
+                fade: Fade::NONE,
                 normalize_loudness: edl.export.normalize_loudness.unwrap_or(false),
                 cookie_file: cookie_file.clone(),
                 output_dir: output_dir.clone(),
@@ -2204,20 +2222,25 @@ pub fn job_retry_failed(
     Ok(serde_json::json!({ "job_id": new_id, "parent_job_id": job_id }))
 }
 
+/// The size of the cache, and the free space where the files are saved.
+fn cache_usage_json(state: &AppState, usage: CacheUsage) -> Value {
+    serde_json::json!({
+        "sources_bytes": usage.sources_bytes,
+        "proxies_bytes": usage.proxies_bytes,
+        "transcripts_bytes": usage.transcripts_bytes,
+        "ytdlp_bytes": usage.ytdlp_bytes,
+        "total_bytes": usage.total_bytes(),
+        "output_free_bytes": free_space(&state.resolve_output_dir()),
+    })
+}
+
 #[tauri::command]
 pub fn cache_get_usage(
     window: WebviewWindow,
     state: State<'_, AppState>,
 ) -> Result<Value, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
-    let usage = state.cache_usage();
-    Ok(serde_json::json!({
-        "sources_bytes": usage.sources_bytes,
-        "proxies_bytes": usage.proxies_bytes,
-        "transcripts_bytes": usage.transcripts_bytes,
-        "ytdlp_bytes": usage.ytdlp_bytes,
-        "total_bytes": usage.total_bytes(),
-    }))
+    Ok(cache_usage_json(&state, state.cache_usage()))
 }
 
 #[tauri::command]
@@ -2227,14 +2250,7 @@ pub fn cache_clear(
     kind: Option<CacheKind>,
 ) -> Result<Value, AppError> {
     check_window_allowed(window.label(), WindowScope::WorkbenchOnly)?;
-    let usage = state.cache_clear(kind);
-    Ok(serde_json::json!({
-        "sources_bytes": usage.sources_bytes,
-        "proxies_bytes": usage.proxies_bytes,
-        "transcripts_bytes": usage.transcripts_bytes,
-        "ytdlp_bytes": usage.ytdlp_bytes,
-        "total_bytes": usage.total_bytes(),
-    }))
+    Ok(cache_usage_json(&state, state.cache_clear(kind)))
 }
 
 #[tauri::command]

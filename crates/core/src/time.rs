@@ -115,6 +115,33 @@ impl Speed {
     }
 }
 
+/// How long the saved file fades in at the start and out at the end.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Fade(u32);
+
+impl Fade {
+    pub const NONE: Self = Self(0);
+    pub const MS_500: Self = Self(500);
+    pub const MS_1000: Self = Self(1000);
+
+    /// `None` for a length that is not offered.
+    pub fn new(ms: u32) -> Option<Self> {
+        [Self::NONE, Self::MS_500, Self::MS_1000]
+            .into_iter()
+            .find(|fade| fade.0 == ms)
+    }
+
+    pub fn ms(self) -> u32 {
+        self.0
+    }
+
+    /// How long each end fades in a file of `output_us`: at most a third of it, so that the two
+    /// ends never meet.
+    pub fn effective_us(self, output_us: u64) -> u64 {
+        (u64::from(self.0) * 1000).min(output_us / 3)
+    }
+}
+
 /// A change of speed. The picture gets the constant frame rate of the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Retime {
@@ -306,6 +333,25 @@ mod tests {
         assert_eq!(rate((60_000, 1001)), Some((60_000, 1001)));
         assert_eq!(rate((0, 0)), Some((30, 1)));
         assert_eq!(Retime::new(Speed::NORMAL, (30, 1)), None);
+    }
+
+    #[test]
+    fn a_fade_takes_at_most_a_third_of_the_file_at_each_end() {
+        for ms in [1, 250, 499, 501, 999, 1500, u32::MAX] {
+            assert_eq!(Fade::new(ms), None, "{ms}");
+        }
+        assert_eq!(Fade::new(0), Some(Fade::NONE));
+        assert_eq!(Fade::new(500), Some(Fade::MS_500));
+        assert_eq!(Fade::new(1000), Some(Fade::MS_1000));
+        assert_eq!(Fade::default(), Fade::NONE);
+        assert_eq!(Fade::MS_500.ms(), 500);
+
+        assert_eq!(Fade::NONE.effective_us(10_000_000), 0);
+        assert_eq!(Fade::MS_500.effective_us(10_000_000), 500_000);
+        assert_eq!(Fade::MS_1000.effective_us(10_000_000), 1_000_000);
+        assert_eq!(Fade::MS_500.effective_us(500_000), 166_666);
+        assert_eq!(Fade::MS_1000.effective_us(1_500_000), 500_000);
+        assert_eq!(Fade::MS_1000.effective_us(0), 0);
     }
 
     /// 30 frames per second in ticks of 1/15360 s, from 0 to 2 seconds.

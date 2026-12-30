@@ -446,7 +446,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `fetch_storyboard` | 공통 | `{ source_key, known_only?, at_ms? }` → `StoryboardSprite[]` (SSRF 검증 거친 미디어 토큰) | L 등급 전체 타임라인 탐색·클립 목록 그림용(가용 시). 이미지 6장 안에서 영상 전체를 덮는 가장 큰 크기를 고른다. `known_only`는 이번 실행에서 조회한 결과만 쓰고(만료 무관) 없으면 조회하지 않고 `SOURCE_NOT_PROBED`. 이미지는 동시에 받고, 디스크에 있으면 다시 받지 않는다. `at_ms`를 주면 가장 큰 크기의 스토리보드에서 그 시각이 든 1장만 돌려주며 `known_only`처럼 새로 조회하지 않는다 |
 | `prepare_preview` | 공통 | `{ source_key, window?, force_proxy?, stream? }` → `job_id` | 완료 시 `preview://ready`. `stream`이 `true`면 L 등급을 받지 않고 바로 재생할 수 있는지 먼저 본다(§5.1) |
 | `quick_draft_save` / `quick_draft_get` | quick | `{ source_key, draft }` / `{ source_key }` → `{ draft? }` | 5분 메모리 초안 보관·복원(디스크 미저장, 비밀값 금지) |
-| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size?, crop?, format?, at_ms?, speed_pct? }` → `job_id` | 연타 중복 제출 방지. `at_ms`는 `format: png`에 반드시 있어야 하고 그때 `range`는 없어야 한다. 다른 형식에 있으면 `RANGE_INVALID`. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2). `crop`(`{ aspect, position }`)도 구간이 있는 정밀 컷에만 쓴다. `speed_pct`(50·75·125·150·200, 없으면 100)는 구간이 있는 정밀 컷 영상과 `m4a`·`mp3`·`gif`에만 쓰고, 그 밖의 값이나 조합은 `RANGE_INVALID`다. 작업 인자에 담겨 다시 시도해도 유지된다 |
+| `quick_export` | quick | `{ idempotency_key, source_key, range?, quality, cut, normalize_loudness?, target_size?, crop?, format?, at_ms?, speed_pct?, fade_ms? }` → `job_id` | 연타 중복 제출 방지. `at_ms`는 `format: png`에 반드시 있어야 하고 그때 `range`는 없어야 한다. 다른 형식에 있으면 `RANGE_INVALID`. `target_size`(`TargetSize`)는 구간이 있는 정밀 컷에만 쓰고, 정한 길이보다 길면 `RANGE_INVALID`(§6.2). `crop`(`{ aspect, position }`)도 구간이 있는 정밀 컷에만 쓴다. `speed_pct`(50·75·125·150·200, 없으면 100)는 구간이 있는 정밀 컷 영상과 `m4a`·`mp3`·`gif`에만 쓰고, 그 밖의 값이나 조합은 `RANGE_INVALID`다. `fade_ms`(0·500·1000, 없으면 0)는 그 밖의 값이면 `RANGE_INVALID`이고, 구간이 있는 정밀 컷 영상과 `m4a`·`mp3`에만 적용하며 다른 조합에서는 0으로 본다. 두 값은 작업 인자에 담겨 다시 시도해도 유지된다 |
 | `edl_get_board` | 공통 | → `{ rev, edl }` | 정본 손상 시 `EDL_CORRUPTED` |
 | `edl_recover_board` | workbench | `{ action: restore_backup \| start_fresh }` → `{ rev, edl }` | 손상본을 `.corrupt.<ts>`로 격리 보존 후 복구·초기화 |
 | `edl_apply_ops` | 공통 | `{ base_rev, ops[] }` → `{ rev, affected_clip_ids?, affected_source_ids? }` | 충돌 시 `EDL_REVISION_CONFLICT` |
@@ -472,7 +472,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `job_cancel` | 공통 | `{ job_id }` | |
 | `job_reveal_output` | 공통 | `{ job_id }` | OS API(`reveal_item_in_dir`, 셸 실행 금지 S1)로 출력 파일이 선택된 폴더 열기. 경로는 WebView에 주지 않음 |
 | `job_copy_output` | 공통 | `{ job_id }` | 완료된 출력 파일을 클립보드에 파일로 복사(Windows `CF_HDROP`, macOS 파일 이름 목록). 이번 실행에서 끝난 Job만 되고, 파일이 옮겨졌거나 지워졌으면 오류. 경로는 WebView에 주지 않음 |
-| `cache_get_usage` / `cache_clear` | workbench | `{ kind? }` → 사용량 | 사용 중인 파일은 지우지 않음 |
+| `cache_get_usage` / `cache_clear` | workbench | `{ kind? }` → 사용량(`output_free_bytes?` 포함) | 사용 중인 파일은 지우지 않음. `output_free_bytes`는 저장 폴더(아직 없으면 가장 가까운 상위 폴더)가 있는 드라이브의 남은 바이트이고, 알 수 없으면 `null` |
 | `doctor_scan` | workbench | → `ToolReport[]` | 네트워크 없음 |
 | `doctor_pick_tool` / `doctor_reset_tool` | workbench | `{ tool }` → `ToolReport` | 직접 지정할 실행 파일은 Rust 대화상자로 고르고 §2.2 진단을 통과해야 저장한다 |
 | `doctor_plan` | workbench | `{ action: install \| update \| switch_channel \| rollback, tool, target? }` → `{ plan_id, manager, command_preview, rollback_hint? }` | 실행하지 않음. 설치·업데이트·채널 전환·롤백 공통 |
@@ -675,6 +675,7 @@ interface AiResult {
 - **장면 저장**(`format: png`, `at_ms`): `at_ms`보다 늦지 않은 마지막 프레임(없으면 첫 프레임) 하나를 저장한다. 긴 영상은 `at_ms` 250ms 전부터 500ms(영상 끝에서는 앞으로 당김)를 `quality`의 정밀 컷용 소스로 받는다. 색 변환과 자르기는 정밀 컷과 같고, 크기는 원본(자르면 그 영역)에 화소 비율을 곱한 값이다. 디코드, 프레임 1장, 크기를 확인한다. 결과에는 `actual_in_ms`(프레임 시각)만 있다.
 - **소리와 GIF**(`quick_export`의 `format`이 `m4a`·`mp3`·`gif`): `cut`·`quality`·`target_size`는 쓰지 않는다. 구간이 없거나 GIF가 15초를 넘으면 `RANGE_INVALID`다. 화면이 필요 없거나 작아지므로 짧은 변 480 이하의 정밀 컷용 소스를 받고, S 등급은 미리보기용으로 받은 원본을 쓴다(HDR일 수 있는 영상의 GIF는 제외). 소리는 정밀 컷과 같은 필터로 구간 길이에 정확히 맞춘다. GIF는 긴 변·초당 장수를 `480·15 → 400·12 → 320·10 → 240·10` 순으로 줄이며 10,000,000바이트 이하가 되면 멈추고, 파일 크기로 보아 역시 넘을 단계는 건너뛴다.
 - **저장 속도**(`speed_pct`, 100이 아닐 때): 결과 길이는 `구간 길이 × 100 / speed_pct`(ms, 반올림)이고 프레임 수·품질 검사·진행률·크기 제한의 비트레이트·GIF 15초가 모두 이 길이를 쓴다. 보고하는 구간은 원본의 구간이다. 영상 필터는 `trim=end_frame` 뒤에 `setpts=(PTS-STARTPTS)*100/<speed_pct>`, 그다음 `fps=<원본 프레임레이트>`(보간 없이 빼거나 반복, 알 수 없으면 `30/1`), 마지막 프레임 복제와 `trim=end_frame`으로 결과 프레임 수를 고정한다. 소리는 `aresample=async=1:first_pts=0` → 원본 길이로 자르기 → `atempo=<배속>`(높낮이 유지) → 음량 정규화와 48kHz 재표본화 → 결과 길이 맞추기 순서다. `atempo`는 0.5~2배를 필터 하나로 받으며, 시작이 최대 40ms 앞당겨 들리는 오차가 있다(0.5배 실측).
+- **페이드**(`fade_ms`): 각 끝의 길이는 `min(fade_ms, 결과 길이 / 3)`이다. 결과 길이(저장 속도를 반영한 길이)의 처음과 끝에 영상은 `fade`, 소리는 `afade`를 넣는다. 크기 제한의 두 패스에도 같은 영상 필터를 쓴다. 0이면 인자가 페이드가 없을 때와 같다.
 - 실제 인자 전체는 문서 03 §3.3의 템플릿이 정본이다. 이 절은 그렇게 하는 이유와 계산 규칙을 정한다.
 - **스트림 선택과 메타데이터 제거**: 모든 출력은 첫 영상·첫 오디오만 담고(`-map 0:v:0 -map 0:a:0? -sn -dn`) 원본의 제목·챕터·태그를 지운다(`-map_metadata -1 -map_chapters -1`). 지우지 않으면 원본 제목과 잘라 낸 부분의 챕터가 결과 파일에 남는다(문서 04 §6 실측). 회전 정보는 스트림 쪽에 있어 유지된다.
 - **화질을 바꾸면 다시 받는다.** S 등급에서 캐시된 소스가 고른 상한보다 크면 재인코딩으로 줄이지 않고 그 화질의 형식을 새로 받는다. "재인코딩 없음"을 지키기 위해서다.

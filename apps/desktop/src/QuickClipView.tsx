@@ -14,8 +14,10 @@ import {
   chapterToRange,
   type ExportBlock,
   type ExportFormat,
+  estimateExportBytes,
   exportBarState,
   extractDroppedUrls,
+  formatApproxBytes,
   formatCitation,
   formatTime,
   GIF_MAX_MS,
@@ -48,13 +50,16 @@ import {
   rememberVideo,
   resolveShortcut,
   resolveTimeInput,
+  SAVED_FADES_MS,
   SAVED_SPEEDS,
+  type SavedFadeMs,
   type SavedSpeed,
   SHORT_EDGE_PRESETS,
   type ShortcutTargetKind,
   type SourceInfo,
   type StartedExport,
   type StoryboardSprite,
+  savedFade,
   savedSpeed,
   savesAsMkv,
   selectionPlaySpan,
@@ -136,6 +141,7 @@ interface SentRange {
   crop: Crop | null;
   normalizeLoudness: boolean;
   speedPct: SavedSpeed;
+  fadeMs: SavedFadeMs;
 }
 
 const MAX_SENT_RANGES = 50;
@@ -182,6 +188,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [format, setFormat] = useState<ExportFormat>('video');
   /** Of the saved clip, not of the preview. Not kept with the preferences. */
   const [speed, setSpeed] = useState<SavedSpeed>(100);
+  const [fade, setFade] = useState<SavedFadeMs>(0);
   /** The supported links that were pasted or dropped together. */
   const [links, setLinks] = useState<string[]>([]);
   const [playbackRate, setPlaybackRate] = useState<PlaybackRate>(1);
@@ -281,6 +288,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const activeTargetSize = isVideo && cut === 'precise' ? targetSize : null;
   const activeCrop = isVideo && cut === 'precise' ? crop : null;
   const activeSpeed = savedSpeed(format, cut, speed);
+  const activeFade = savedFade(format, cut, fade);
   const canNormalize = isSound || (isVideo && cut === 'precise');
   // The limits are those of the saved file.
   const clipLengthMs = rangeValid ? outputLengthMs(outMs - inMs, activeSpeed) : 0;
@@ -315,7 +323,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const chooseCut = useCallback(
     (next: Cut) => {
       persistPrefs(next, quality);
-      if (next === 'fast') resetSpeed();
+      if (next === 'fast') {
+        resetSpeed();
+        setFade(0);
+      }
     },
     [persistPrefs, quality, resetSpeed],
   );
@@ -326,6 +337,12 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     if (next !== 100 && isVideo && cut === 'fast') persistPrefs('precise', quality);
     // Once, so that another playback speed can be chosen afterwards.
     setPlaybackRate((next / 100) as PlaybackRate);
+  };
+
+  const chooseFade = (next: SavedFadeMs) => {
+    setFade(next);
+    // Only an encoded picture can fade.
+    if (next !== 0 && isVideo && cut === 'fast') persistPrefs('precise', quality);
   };
 
   const cancelPendingPreview = useCallback(() => {
@@ -533,6 +550,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       setCrop(sent.crop);
       setNormalizeLoudness(sent.normalizeLoudness);
       setSpeed(sent.speedPct);
+      setFade(sent.fadeMs);
       setStartText(formatTime(sent.inMs));
       setEndText(formatTime(sent.outMs));
     },
@@ -591,7 +609,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               sourceKey: info.source_key,
             });
         if (!isNewest()) return;
-        if (sourceRef.current?.source_key !== info.source_key) setSpeed(100);
+        if (sourceRef.current?.source_key !== info.source_key) {
+          setSpeed(100);
+          setFade(0);
+        }
         setSource(info);
         setLastExport((prev) => (prev?.sourceKey === info.source_key ? prev : null));
         // A jump in the old video during the lookup may have shown a part of it again.
@@ -761,6 +782,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           crop: fullVideo ? null : activeCrop,
           format: fullVideo ? 'video' : format,
           speedPct: fullVideo || activeSpeed === 100 ? null : activeSpeed,
+          fadeMs: fullVideo || activeFade === 0 ? null : activeFade,
         });
         if (!fullVideo && inMs !== null && outMs !== null) {
           const sent: SentRange = {
@@ -775,6 +797,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             crop: activeCrop,
             normalizeLoudness: canNormalize && normalizeLoudness,
             speedPct: activeSpeed,
+            fadeMs: activeFade,
           };
           setSentRanges((prev) => keepNewest(prev, jobId, sent, MAX_SENT_RANGES));
         }
@@ -790,6 +813,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     },
     [
       activeCrop,
+      activeFade,
       activeSpeed,
       activeTargetSize,
       canNormalize,
@@ -1263,7 +1287,21 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const qualityValue = quality === 'original' ? 'original' : String(quality.max_short_edge);
   const quickCoverage = aiResult?.coverage?.[0];
   const hasAdvancedActive =
-    activeTargetSize !== null || activeSpeed !== 100 || (canNormalize && normalizeLoudness);
+    activeTargetSize !== null ||
+    activeSpeed !== 100 ||
+    activeFade !== 0 ||
+    (canNormalize && normalizeLoudness);
+  const sizeEstimate =
+    source && rangeValid
+      ? estimateExportBytes({
+          durationMs: source.duration_ms,
+          rangeMs: outMs - inMs,
+          estSourceBytes: source.est_bytes,
+          format,
+          targetSize: activeTargetSize,
+          speedPct: activeSpeed,
+        })
+      : null;
   const activePresetId = isVideo ? matchQuickExportPreset(cut, quality, targetSize) : null;
   const presetLabel = (id: QuickExportPresetId): string => {
     switch (id) {
@@ -1279,7 +1317,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   };
   const applyPreset = (preset: QuickExportPreset) => {
     persistPrefs(preset.cut, preset.quality);
-    if (preset.cut === 'fast') resetSpeed();
+    if (preset.cut === 'fast') {
+      resetSpeed();
+      setFade(0);
+    }
     setTargetSize(preset.targetSize);
     setFormat('video');
   };
@@ -2121,6 +2162,21 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                     </button>
                   ))}
                 </div>
+                {(isVideo || isSound) && (
+                  <div className="row wrap row-tight">
+                    <span className="field-label">{t.fadeInOut}</span>
+                    {SAVED_FADES_MS.map((ms) => (
+                      <button
+                        key={ms}
+                        type="button"
+                        className={`pill-btn mono ${activeFade === ms ? 'pill-active' : ''}`}
+                        onClick={() => chooseFade(ms)}
+                      >
+                        {ms === 0 ? t.fadeOff : t.fadeSeconds.replace('{n}', String(ms / 1000))}
+                      </button>
+                    ))}
+                  </div>
+                )}
                 {canNormalize && (
                   <div className="row wrap">
                     {isVideo && (
@@ -2441,6 +2497,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           locale={bootstrap.locale}
           t={t}
           range={rangeSummary(inMs, outMs, activeSpeed, t.lengthAtSpeed)}
+          size={sizeEstimate && formatApproxBytes(sizeEstimate)}
           reason={bar.block && blockReasons[bar.block]}
           job={bar.job}
           jobLabel={bar.job ? jobLabels[bar.job.job.job_id] : undefined}

@@ -2,7 +2,7 @@
 import { boardClipParts, MAX_BOARD_CLIPS, MAX_CLIP_LABEL_CHARS } from './board';
 import type { Clip, ClipEdl, Source } from './generated/contracts';
 import type { MessageCatalog } from './i18n';
-import { MAX_BOARD_CLIP_MS, MIN_CLIP_MS } from './review';
+import { MAX_BOARD_CLIP_MS, MIN_CLIP_MS, sanitizeInlineText } from './review';
 import { formatTime } from './time';
 
 /** Clips of one video that are this close are one moment. */
@@ -262,6 +262,41 @@ export function planFit(clips: readonly AdjustClip[], targetMs: number): AdjustP
     return { ...clip, out_ms: outMs };
   });
   return plan(clips, unjoined(fitted), atEdge, reachable !== targetMs);
+}
+
+export interface BatchLabelPlan {
+  /** For one `edl_apply_ops` call. */
+  ops: Record<string, unknown>[];
+  changed: number;
+  /** The new labels of the first and the last clip that changes. */
+  sampleFirst: string;
+  sampleLast: string;
+}
+
+/**
+ * The chosen clips get the same label, or `base 1`, `base 2`, … in the order of the board. An empty
+ * label without numbers clears them.
+ */
+export function planBatchLabel(
+  clips: readonly AdjustClip[],
+  baseLabel: string,
+  numbered: boolean,
+): BatchLabelPlan {
+  const base = sanitizeInlineText(baseLabel);
+  const changes = clips
+    .filter((clip) => clip.isChosen)
+    .flatMap((clip, index) => {
+      const text = numbered ? `${base} ${index + 1}`.trim() : base;
+      // As the board keeps it: it cuts off by code points and drops a space at the end.
+      const label = Array.from(text).slice(0, MAX_CLIP_LABEL_CHARS).join('').trimEnd();
+      return label === clip.label ? [] : [{ op: 'set_clip_label', clip_id: clip.id, label }];
+    });
+  return {
+    ops: changes,
+    changed: changes.length,
+    sampleFirst: changes[0]?.label ?? '',
+    sampleLast: changes.at(-1)?.label ?? '',
+  };
 }
 
 /** `1:00` or `1:12.5`: fractions only where there are some. */

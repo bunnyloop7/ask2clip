@@ -204,6 +204,7 @@
   - 정밀 컷: `VF`나 `VF-S`의 `trim=end_frame=<N>` 바로 뒤에 `setpts=(PTS-STARTPTS)*100/<speed_pct>,fps=<fps>,tpad=stop_mode=clone:stop=5,trim=end_frame=<M>,`를 넣는다.
   - 정밀 컷과 소리의 `AF`: `aresample=async=1:first_pts=0,apad=whole_dur=<구간>,atrim=duration=<구간>,asetpts=PTS-STARTPTS,atempo=<배속>,[<음량 정규화>,aresample=48000,]apad=whole_dur=<길이>,atrim=duration=<길이>,asetpts=PTS-STARTPTS`
   - `GIF`: `fps` 앞에 `setpts=(PTS-STARTPTS)*100/<speed_pct>,`를 넣고 `N`은 결과 길이로 센다. 입력의 `-t`는 원본 구간 길이 그대로다.
+- 페이드(문서 02 §6.1)가 있으면 정밀 컷의 `VF`·`VF-S`에서 `format=yuv420p` 뒤, `<setparams>` 앞에 `fade=t=in:st=0:d=<F>,fade=t=out:st=<길이-F>:d=<F>`를 넣고, 정밀 컷과 소리의 `AF` 끝에 `,afade=t=in:st=0:d=<F>,afade=t=out:st=<길이-F>:d=<F>`를 붙인다. `<길이>`는 결과 길이, `<F>`는 `min(페이드 길이, <길이>/3)`이다.
 - `list.txt`에는 클립마다 `file 'clip_NNN.mov'`와 `duration <초, 소수 6자리>` 두 줄을 쓴다.
 - `FIT`·`POST`·`AUD`와 프레임 간격이 넓은 소스의 Stage B 변형은 문서 02 §6.2를 따른다.
 - 소리가 없는 소스의 개별 내보내기에서는 `-af`와 `-c:a` 인자를 뺀다.

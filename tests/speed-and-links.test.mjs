@@ -4,7 +4,9 @@ import {
   canonicalVideoUrl,
   outputLengthMs,
   rangeSummary,
+  SAVED_FADES_MS,
   SAVED_SPEEDS,
+  savedFade,
   savedSpeed,
   speedLabel,
   supportedLinks,
@@ -31,6 +33,14 @@ describe('speed of the saved clip', () => {
     for (const format of ['gif', 'm4a', 'mp3']) {
       expect(savedSpeed(format, 'fast', 50)).toBe(50);
     }
+  });
+
+  test('only what is encoded again can fade', () => {
+    expect(SAVED_FADES_MS).toEqual([0, 500, 1000]);
+    expect(savedFade('video', 'precise', 500)).toBe(500);
+    expect(savedFade('video', 'fast', 500)).toBe(0);
+    for (const format of ['m4a', 'mp3']) expect(savedFade(format, 'fast', 1000)).toBe(1000);
+    for (const format of ['gif', 'png']) expect(savedFade(format, 'precise', 1000)).toBe(0);
   });
 
   test('writes the length of the result at another speed', () => {

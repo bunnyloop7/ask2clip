@@ -38,7 +38,7 @@ use crate::still;
 use crate::storage::cache::{CacheKey, CacheKind, CacheLease, CacheLookup, CacheStore};
 use crate::storage::{StoragePaths, now_utc_secs};
 use crate::target_size;
-use crate::time::{PreciseCut, SourceFrame, Speed, TimeBase, precise_cut};
+use crate::time::{Fade, PreciseCut, SourceFrame, Speed, TimeBase, precise_cut};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const LOUDNESS_MEASURE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -253,6 +253,8 @@ pub struct QuickExportParams {
     pub crop: Option<Crop>,
     /// Only for precise cuts, GIFs and sound.
     pub speed: Speed,
+    /// Only for precise cuts and sound.
+    pub fade: Fade,
     pub normalize_loudness: bool,
     pub cookie_file: Option<PathBuf>,
     pub output_dir: PathBuf,
@@ -735,7 +737,8 @@ fn export_fetched(
                         .crop
                         .and_then(|crop| src.cropped(&info, crop.aspect.ratio(), crop.position))
                         .unwrap_or(src)
-                        .at_speed(&info, params.speed);
+                        .at_speed(&info, params.speed)
+                        .faded(params.fade);
                     if src.color == Color::Hdr && !params.tools.hdr_available {
                         return Err(AppError {
                             code: ErrorCode::HdrConversionUnavailable,
@@ -2457,6 +2460,7 @@ pub(crate) mod tests {
                     target_size: None,
                     crop: None,
                     speed: Speed::NORMAL,
+                    fade: Fade::NONE,
                     normalize_loudness: false,
                     cookie_file: None,
                     output_dir: output_dir.clone(),
@@ -2470,6 +2474,60 @@ pub(crate) mod tests {
             });
             assert_eq!(state, JobState::Completed);
         }
+    }
+
+    #[test]
+    fn a_faded_cut_passes_its_checks() {
+        let tools = offline_tools();
+        let source = long_source();
+        let output_dir = std::env::temp_dir()
+            .join(format!("ask2clip_faded_cut_{}", std::process::id()))
+            .join("output");
+        let state = run_job("faded_cut", |ctx, cache, paths| {
+            let file = ctx.workspace_dir().join("section.mp4");
+            make_video(&tools.ffmpeg, &file, 5);
+            let key = CacheKey {
+                platform: source.platform,
+                media_id: source.media_id.clone(),
+                format_key: quality_format_key(Pick::Encode(Quality::Original)),
+                range_ms: Some((0, 5_000)),
+            };
+            let now = now_utc_secs();
+            cache
+                .put(
+                    CacheKind::Sources,
+                    key,
+                    None,
+                    Some("mp4".into()),
+                    &file,
+                    now,
+                )
+                .unwrap();
+            let params = QuickExportParams {
+                source: source.clone(),
+                range: Some((1_000, 4_000)),
+                at_ms: None,
+                cut: Cut::Precise,
+                quality: Quality::Original,
+                format: ExportFormat::Video,
+                target_size: None,
+                crop: None,
+                speed: Speed::NORMAL,
+                fade: Fade::MS_1000,
+                normalize_loudness: false,
+                cookie_file: None,
+                output_dir: output_dir.clone(),
+                output_name: "clip.mp4".into(),
+                tools: tools.clone(),
+                paths: paths.clone(),
+            };
+            let outcome = run_quick_export(ctx, cache, &params)?;
+            let checks = outcome.qc.unwrap().checks;
+            let is_failed = |check: &QcCheck| check.result == QcResult::Fail;
+            assert!(!checks.iter().any(is_failed), "{checks:?}");
+            Ok(())
+        });
+        assert_eq!(state, JobState::Completed);
     }
 
     #[test]
@@ -2487,6 +2545,7 @@ pub(crate) mod tests {
             target_size: None,
             crop: None,
             speed: Speed::new(200).unwrap(),
+            fade: Fade::NONE,
             normalize_loudness: false,
             cookie_file: None,
             output_dir: root.clone(),
@@ -2551,6 +2610,7 @@ pub(crate) mod tests {
             target_size: None,
             crop: None,
             speed: Speed::new(200).unwrap(),
+            fade: Fade::NONE,
             normalize_loudness: false,
             cookie_file: None,
             output_dir: output_dir.clone(),

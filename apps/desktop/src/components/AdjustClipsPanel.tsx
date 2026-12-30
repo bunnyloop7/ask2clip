@@ -4,9 +4,11 @@ import {
   adjustSummary,
   type ClipEdl,
   formatClock,
+  MAX_CLIP_LABEL_CHARS,
   type MessageCatalog,
   parseTime,
   parseTimeShift,
+  planBatchLabel,
   planFit,
   planInvert,
   planJoin,
@@ -33,6 +35,8 @@ export function AdjustClipsPanel({ t, edl, selectedIds, onApply, onClose }: Adju
   const [endText, setEndText] = useState('');
   const [lengthText, setLengthText] = useState('');
   const [isJoinAfter, setIsJoinAfter] = useState(true);
+  const [labelText, setLabelText] = useState('');
+  const [isNumbered, setIsNumbered] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
   const startRef = useRef<HTMLInputElement>(null);
   const lengthRef = useRef<HTMLInputElement>(null);
@@ -97,6 +101,36 @@ export function AdjustClipsPanel({ t, edl, selectedIds, onApply, onClose }: Adju
             .replace('{from}', formatClock(invert.beforeMs))
             .replace('{to}', formatClock(invert.afterMs)),
         ];
+
+  const labels = useMemo(
+    () => planBatchLabel(clips, labelText, isNumbered),
+    [clips, labelText, isNumbered],
+  );
+  const labelPlan: AdjustPlan = {
+    ops: labels.ops,
+    changed: labels.changed,
+    beforeMs: 0,
+    afterMs: 0,
+    joinedFrom: 0,
+    joinedInto: 0,
+    atEdge: 0,
+    isOffTarget: false,
+    joinedTo: new Map(),
+  };
+  const labelPreview = () => {
+    const { changed, sampleFirst, sampleLast } = labels;
+    if (changed === 0) return t.adjustNothing;
+    // Without a sample, the labels are cleared: that happens to all of them or to none.
+    if (!sampleFirst) {
+      return changed === 1
+        ? t.batchLabelClearOne
+        : t.batchLabelClears.replace('{n}', String(changed));
+    }
+    const sample = sampleFirst === sampleLast ? sampleFirst : `${sampleFirst} \u2026 ${sampleLast}`;
+    const message = changed === 1 ? t.batchLabelChangeOne : t.batchLabelChanges;
+    // A function, so that a `$` in the label stays as it is.
+    return message.replace('{n}', String(changed)).replace('{sample}', () => sample);
+  };
 
   const apply = async (event: React.FormEvent, plan: AdjustPlan | null, after?: () => void) => {
     event.preventDefault();
@@ -236,6 +270,37 @@ export function AdjustClipsPanel({ t, edl, selectedIds, onApply, onClose }: Adju
           {t.adjustJoinBtn}
         </button>
         {preview(joinPlan, false)}
+      </form>
+
+      <form onSubmit={(event) => void apply(event, labelPlan)}>
+        <fieldset>
+          <legend>{t.batchLabelLegend}</legend>
+          <div className="row wrap row-tight">
+            <input
+              type="text"
+              className="batch-label-input"
+              placeholder={t.batchLabelPlaceholder}
+              aria-label={t.batchLabelPlaceholder}
+              maxLength={MAX_CLIP_LABEL_CHARS}
+              value={labelText}
+              onChange={(event) => setLabelText(event.target.value)}
+            />
+            <label className="row row-tight">
+              <input
+                type="checkbox"
+                checked={isNumbered}
+                onChange={(event) => setIsNumbered(event.target.checked)}
+              />
+              {t.batchLabelNumbered}
+            </label>
+            <button type="submit" className="btn-sm" disabled={!canApply(labelPlan)}>
+              {t.batchLabelApply}
+            </button>
+          </div>
+          <p className="muted adjust-preview" aria-live="polite">
+            {labelPreview()}
+          </p>
+        </fieldset>
       </form>
 
       <form onSubmit={(event) => void apply(event, invertPlan)}>

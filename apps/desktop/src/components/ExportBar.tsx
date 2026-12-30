@@ -19,6 +19,8 @@ export interface ExportBarProps {
   locale: Locale;
   t: MessageCatalog;
   range: string;
+  /** How large the file will roughly be, if that can be told. */
+  size: string | null;
   /** Why [Export] is disabled, in one short line. */
   reason: string | null;
   job: ExportBarJob | null;
@@ -125,6 +127,7 @@ export function ExportBar({
   locale,
   t,
   range,
+  size,
   reason,
   job,
   jobLabel,
@@ -164,7 +167,15 @@ export function ExportBar({
       )}
       <div className="export-bar-main">
         <div className="export-bar-range">
-          <span className="mono">{range}</span>
+          <span className="mono">
+            {range}
+            {size && (
+              <span className="muted" title={t.estimatedSize}>
+                {' \u00b7 '}
+                {size}
+              </span>
+            )}
+          </span>
           {reason && (
             <span className="warn ellipsis" title={reason}>
               {reason}
