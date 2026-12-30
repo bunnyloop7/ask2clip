@@ -73,6 +73,7 @@ export function ShortcutsModal({
     { keys: ', / .', label: t.shortcutStepFrame },
     { keys: 'Shift+, / .', label: t.shortcutSpeed },
     { keys: 'N / Shift+N', label: t.shortcutSentence },
+    { keys: 'PageUp / PageDown', label: t.shortcutChapter },
     { keys: 'L', label: t.abLoop },
     { keys: 'P', label: t.playSelectionBtn },
     { keys: 'Shift+P', label: t.shortcutPlayEdge },
@@ -82,7 +83,7 @@ export function ShortcutsModal({
     ...(scope === 'quick'
       ? [
           { keys: 'Home / End', label: t.shortcutSeekBounds },
-          { keys: 'H', label: t.shortcutHeatmapPeak },
+          { keys: 'H / Shift+H', label: t.shortcutHeatmapPeak },
         ]
       : [{ keys: 'Shift+Space', label: t.playBoardBtn }]),
   ];

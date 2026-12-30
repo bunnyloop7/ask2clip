@@ -3,6 +3,7 @@ import {
   type AiPreview,
   type AiResult,
   type AppError,
+  adjacentChapterStart,
   adjustNotice,
   adjustRangeBoundary,
   type Bootstrap,
@@ -56,6 +57,7 @@ import {
   reorderBeforeClipId,
   resolveShortcut,
   resolveTimeInput,
+  reverseOrderOps,
   type ShortcutTargetKind,
   type SourceInfo,
   type StoryboardSprite,
@@ -1272,6 +1274,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         bootstrap.os,
       );
       if (!action) return;
+      // Without chapters the page keys still scroll.
+      if (action.kind === 'jump_chapter' && !selectedSource?.chapters.length) return;
       const board = boardActionsRef.current;
       if (
         action.kind === 'select_clip' ||
@@ -1350,6 +1354,12 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         case 'jump_sentence':
           sentences.jump(shownMs(), action.direction);
           break;
+        case 'jump_chapter': {
+          const chapters = selectedSource?.chapters ?? [];
+          const target = adjacentChapterStart(chapters, shownMs(), action.direction);
+          if (target !== null) seekTo(target);
+          break;
+        }
         case 'seek':
           seekTo(currentMs + action.deltaMs);
           break;
@@ -1764,6 +1774,16 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     const ops = sortBySourceAndTimeOps(clips);
     if (ops.length === 0) return;
     void applyBoardOps(ops).then((isSorted) => isSorted && setBoardNotice(t.boardSorted));
+  };
+
+  const reverseClips = () => {
+    const ops = reverseOrderOps(clipOrder);
+    if (ops.length === 0) return;
+    if (boardPlaybackRef.current?.isRunning()) {
+      boardPlaybackRef.current.stop();
+      videoRef.current?.pause();
+    }
+    void applyBoardOps(ops).then((isReversed) => isReversed && setBoardNotice(t.boardReversed));
   };
 
   const adjustClips = async (plan: AdjustPlan) => {
@@ -3189,6 +3209,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               onUndo: () => void stepHistory('edl_undo'),
               onRedo: () => void stepHistory('edl_redo'),
               onSort: sortClips,
+              onReverse: reverseClips,
               onAdjust: adjustClips,
               onClear: clearBoard,
               onDeleteChosen: () => void removeClips(chosenClipIds),

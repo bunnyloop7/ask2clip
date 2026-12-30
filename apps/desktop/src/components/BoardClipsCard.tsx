@@ -55,6 +55,7 @@ export interface BoardClipsCardProps {
   onUndo: () => void;
   onRedo: () => void;
   onSort: () => void;
+  onReverse: () => void;
   /** Changes many clips in one step. `false` if the board has not changed. */
   onAdjust: (plan: AdjustPlan) => Promise<boolean>;
   onClear: () => void;
@@ -99,6 +100,7 @@ export function BoardClipsCard({
   onUndo,
   onRedo,
   onSort,
+  onReverse,
   onAdjust,
   onClear,
   onDeleteChosen,
@@ -150,6 +152,7 @@ export function BoardClipsCard({
     { label: t.copyChapters, disabled: !hasClips, onSelect: onCopyChapters },
     { label: t.copyMarkdownNotes, disabled: !hasClips, onSelect: onCopyNotes },
     { label: t.sortBySource, disabled: !hasClips, isSeparated: true, onSelect: onSort },
+    { label: t.reverseOrder, disabled: sequence.length < 2, onSelect: onReverse },
     {
       label: t.clearBoard,
       title: t.clearBoardHint,

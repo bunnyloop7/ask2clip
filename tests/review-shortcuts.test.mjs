@@ -1,6 +1,7 @@
 import * as fc from 'fast-check';
 import { describe, expect, test } from 'vitest';
 import {
+  adjacentChapterStart,
   adjustRangeBoundary,
   buildFixedFrame,
   chapterToRange,
@@ -26,6 +27,7 @@ import {
   nextRangeAfterSend,
   nudgeRangeEdge,
   PLAYBACK_RATES,
+  prevHeatmapPeak,
   previewWindowForTarget,
   QUICK_EXPORT_PRESETS,
   recordAcceleratorFromKey,
@@ -1049,8 +1051,49 @@ describe('heatmap peak key', () => {
 
   test('H jumps to a peak in the quick view only', () => {
     for (const os of ['windows', 'macos']) {
-      expect(key({}, 'quick', os)).toEqual({ kind: 'jump_heatmap_peak' });
+      expect(key({}, 'quick', os)).toEqual({ kind: 'jump_heatmap_peak', direction: 1 });
+      expect(key({ shiftKey: true }, 'quick', os)).toEqual({
+        kind: 'jump_heatmap_peak',
+        direction: -1,
+      });
+      expect(key({ shiftKey: true }, 'workbench', os)).toBeNull();
       expect(key({}, 'workbench', os)).toBeNull();
+    }
+  });
+
+  test('not while typing, composing or on a control, and not with a modifier', () => {
+    for (const blocked of [
+      { isComposing: true },
+      { keyCode: 229 },
+      { targetKind: 'text_input' },
+      { targetKind: 'interactive' },
+      { ctrlKey: true },
+      { metaKey: true },
+      { altKey: true },
+    ]) {
+      expect(key(blocked)).toBeNull();
+      expect(key({ ...blocked, shiftKey: true })).toBeNull();
+    }
+  });
+});
+
+describe('chapter jump keys', () => {
+  const key = (code, more = {}, scope = 'quick', os = 'windows') =>
+    resolveShortcut({ ...baseKey, code, ...more }, scope, os);
+  const keys = [
+    ['PageUp', -1],
+    ['PageDown', 1],
+  ];
+
+  test('PageUp and PageDown in both views on both systems', () => {
+    for (const os of ['windows', 'macos']) {
+      for (const scope of ['quick', 'workbench']) {
+        for (const [code, direction] of keys) {
+          const action = { kind: 'jump_chapter', direction };
+          expect(key(code, {}, scope, os)).toEqual(action);
+          expect(key(code, { targetKind: 'button' }, scope, os)).toEqual(action);
+        }
+      }
     }
   });
 
@@ -1065,7 +1108,49 @@ describe('heatmap peak key', () => {
       { metaKey: true },
       { altKey: true },
     ]) {
-      expect(key(blocked)).toBeNull();
+      for (const [code] of keys) {
+        expect(key(code, blocked)).toBeNull();
+        expect(key(code, blocked, 'workbench')).toBeNull();
+      }
     }
+  });
+});
+
+describe('the previous heatmap peak', () => {
+  const point = (start_ms, value_milli) => ({ start_ms, end_ms: start_ms + 10_000, value_milli });
+  const points = [point(0, 100), point(10_000, 900), point(20_000, 100), point(30_000, 800)];
+
+  test('goes back, past the peak just landed on, and wraps', () => {
+    expect(prevHeatmapPeak(points, 45_000)?.start_ms).toBe(30_000);
+    expect(prevHeatmapPeak(points, 30_000)?.start_ms).toBe(10_000);
+    expect(prevHeatmapPeak(points, 30_500)?.start_ms).toBe(10_000);
+    expect(prevHeatmapPeak(points, 30_501)?.start_ms).toBe(30_000);
+    expect(prevHeatmapPeak(points, 10_400)?.start_ms).toBe(30_000);
+    expect(prevHeatmapPeak(points, 0)?.start_ms).toBe(30_000);
+    expect(prevHeatmapPeak([], 0)).toBeNull();
+    expect(prevHeatmapPeak(points, Number.NaN)).toBeNull();
+  });
+});
+
+describe('the adjacent chapter', () => {
+  const chapter = (start_ms) => ({ title: 'c', start_ms, end_ms: start_ms + 10_000 });
+  const chapters = [chapter(20_000), chapter(0), chapter(10_000)];
+
+  test('forward', () => {
+    expect(adjacentChapterStart(chapters, 0, 1)).toBe(10_000);
+    expect(adjacentChapterStart(chapters, 9_749, 1)).toBe(10_000);
+    expect(adjacentChapterStart(chapters, 9_750, 1)).toBe(20_000);
+    expect(adjacentChapterStart(chapters, 20_000, 1)).toBeNull();
+  });
+
+  test('back to the start of this chapter, and within its first 1.5 s to the one before', () => {
+    expect(adjacentChapterStart(chapters, 15_000, -1)).toBe(10_000);
+    expect(adjacentChapterStart(chapters, 11_501, -1)).toBe(10_000);
+    expect(adjacentChapterStart(chapters, 11_500, -1)).toBe(0);
+    expect(adjacentChapterStart(chapters, 9_900, -1)).toBe(0);
+    expect(adjacentChapterStart(chapters, 500, -1)).toBeNull();
+    expect(adjacentChapterStart([chapter(5_000)], 1_000, -1)).toBeNull();
+    expect(adjacentChapterStart([], 1_000, -1)).toBeNull();
+    expect(adjacentChapterStart([], 1_000, 1)).toBeNull();
   });
 });

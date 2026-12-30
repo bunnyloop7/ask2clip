@@ -338,6 +338,17 @@ export function nextHeatmapPeak(
   return peaks[peaks.length - 1] ?? null;
 }
 
+const SAME_PEAK_MS = 500;
+
+/** The peak before the position, also right after landing on one. Goes on at the last peak. */
+export function prevHeatmapPeak(
+  points: readonly HeatmapPoint[],
+  currentMs: number,
+  maxPeaks = 5,
+): HeatmapPoint | null {
+  return nextHeatmapPeak(points, currentMs - SAME_PEAK_MS, -1, maxPeaks);
+}
+
 export function previewWindowForTarget(
   targetMs: number,
   durationMs: number,
@@ -522,6 +533,27 @@ export function sentenceStartFrom(
   if (current === undefined) return null;
   if (positionMs - current > RESTART_MS) return current;
   return sorted.findLast((start) => start < current - SAME_START_MS) ?? null;
+}
+
+const SAME_CHAPTER_MS = 250;
+
+/**
+ * The start of the next chapter, or going back: of the current chapter, and within its first 1.5 s
+ * of the one before. `null` if there is none.
+ */
+export function adjacentChapterStart(
+  chapters: readonly Chapter[],
+  currentMs: number,
+  direction: -1 | 1,
+): number | null {
+  const starts = chapters.map((chapter) => chapter.start_ms).sort((a, b) => a - b);
+  // A player does not land exactly on the time it was sent to.
+  const reached = currentMs + SAME_CHAPTER_MS;
+  if (direction === 1) return starts.find((start) => start > reached) ?? null;
+  const current = starts.findLast((start) => start <= reached);
+  if (current === undefined) return null;
+  if (currentMs - current > RESTART_MS) return current;
+  return starts.findLast((start) => start < current) ?? null;
 }
 
 /**

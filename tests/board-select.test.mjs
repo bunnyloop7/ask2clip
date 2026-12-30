@@ -8,6 +8,7 @@ import {
   moveBlockOps,
   NO_SELECTION,
   resolveShortcut,
+  reverseOrderOps,
   selectedClipIds,
   selectionReducer,
   sortBySourceAndTimeOps,
@@ -306,5 +307,21 @@ describe('the list of clips as text', () => {
       '1:00:00',
       '10:10:10',
     ]);
+  });
+});
+
+describe('reversing the board', () => {
+  test('nothing to do for fewer than two clips', () => {
+    expect(reverseOrderOps([])).toEqual([]);
+    expect(reverseOrderOps(['a'])).toEqual([]);
+  });
+
+  test('one move less than there are clips gives the exact reverse', () => {
+    for (const sequence of [['a', 'b'], ['a', 'b', 'c'], order]) {
+      const ops = reverseOrderOps(sequence);
+      expect(ops).toHaveLength(sequence.length - 1);
+      expect(ops.every((op) => op.op === 'move_clip')).toBe(true);
+      expect(apply(sequence, ops)).toEqual([...sequence].reverse());
+    }
   });
 });

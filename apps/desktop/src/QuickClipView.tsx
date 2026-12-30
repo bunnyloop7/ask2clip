@@ -3,6 +3,7 @@ import {
   type AiResult,
   type AppError,
   type AppStatus,
+  adjacentChapterStart,
   adjustRangeBoundary,
   type Bootstrap,
   boardRangesOfSource,
@@ -46,6 +47,7 @@ import {
   type PlaybackRate,
   type PreviewWindow,
   parseTime,
+  prevHeatmapPeak,
   previewWindowForTarget,
   pushRangeHistory,
   QUICK_EXPORT_PRESETS,
@@ -1172,11 +1174,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const jumpPeak = useCallback(
     (direction: -1 | 1) => {
       if (!source?.heatmap) return;
-      const peak = nextHeatmapPeak(source.heatmap, currentMs, direction);
+      const peak =
+        direction === 1
+          ? nextHeatmapPeak(source.heatmap, currentMs, direction)
+          : prevHeatmapPeak(source.heatmap, shownMs());
       if (!peak) return;
       seekTo(peak.start_ms);
     },
-    [currentMs, seekTo, source],
+    [currentMs, seekTo, shownMs, source],
   );
 
   useEffect(() => {
@@ -1197,6 +1202,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         bootstrap.os,
       );
       if (!action) return;
+      // Without chapters the page keys still scroll.
+      if (action.kind === 'jump_chapter' && !source?.chapters.length) return;
       event.preventDefault();
       // A held key must not export, add or save over and over.
       if (
@@ -1279,8 +1286,13 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           timelineRef.current?.zoom(action.mode);
           break;
         case 'jump_heatmap_peak':
-          jumpPeak(1);
+          jumpPeak(action.direction);
           break;
+        case 'jump_chapter': {
+          const target = adjacentChapterStart(source?.chapters ?? [], shownMs(), action.direction);
+          if (target !== null) seekTo(target);
+          break;
+        }
         case 'export_now':
           if (canExportClip) void startExport(false);
           break;

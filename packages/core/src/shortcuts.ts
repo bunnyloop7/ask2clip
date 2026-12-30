@@ -45,7 +45,8 @@ export type ShortcutAction =
   | { kind: 'toggle_mute' }
   | { kind: 'seek_bound'; to: 'start' | 'end' }
   | { kind: 'zoom_timeline'; mode: 'in' | 'out' | 'reset' }
-  | { kind: 'jump_heatmap_peak' }
+  | { kind: 'jump_heatmap_peak'; direction: -1 | 1 }
+  | { kind: 'jump_chapter'; direction: -1 | 1 }
   | { kind: 'toggle_shortcuts_help' };
 
 export function resolveShortcut(
@@ -106,7 +107,9 @@ export function resolveShortcut(
       input.code === 'ArrowUp' ||
       input.code === 'ArrowDown' ||
       input.code === 'Home' ||
-      input.code === 'End')
+      input.code === 'End' ||
+      input.code === 'PageUp' ||
+      input.code === 'PageDown')
   ) {
     return null;
   }
@@ -120,6 +123,11 @@ export function resolveShortcut(
 
   const zoom = (mode: 'in' | 'out' | 'reset'): ShortcutAction | null =>
     input.targetKind === 'interactive' ? null : { kind: 'zoom_timeline', mode };
+
+  const peak = (direction: -1 | 1): ShortcutAction | null =>
+    scope === 'quick' && input.targetKind !== 'interactive'
+      ? { kind: 'jump_heatmap_peak', direction }
+      : null;
 
   if (input.shiftKey) {
     switch (input.code) {
@@ -145,6 +153,8 @@ export function resolveShortcut(
         return { kind: 'jump_to_edge', edge: 'in' };
       case 'KeyO':
         return { kind: 'jump_to_edge', edge: 'out' };
+      case 'KeyH':
+        return peak(-1);
       case 'KeyW':
         return scope === 'quick' ? { kind: 'send_to_workbench', advance: true } : null;
       case 'Space':
@@ -190,9 +200,11 @@ export function resolveShortcut(
     case 'KeyM':
       return { kind: 'toggle_mute' };
     case 'KeyH':
-      return scope === 'quick' && input.targetKind !== 'interactive'
-        ? { kind: 'jump_heatmap_peak' }
-        : null;
+      return peak(1);
+    case 'PageUp':
+      return { kind: 'jump_chapter', direction: -1 };
+    case 'PageDown':
+      return { kind: 'jump_chapter', direction: 1 };
     case 'Equal':
       return zoom('in');
     case 'Minus':

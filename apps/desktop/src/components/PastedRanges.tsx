@@ -41,7 +41,8 @@ export function usePastedRanges(source: SourceInfo | null) {
     if (!source) return;
     const onPaste = (event: ClipboardEvent) => {
       if (event.target instanceof Element && event.target.closest(TEXT_FIELDS)) return;
-      const ranges = pastedTimeRanges(event.clipboardData?.getData('text/plain') ?? '');
+      const text = event.clipboardData?.getData('text/plain') ?? '';
+      const ranges = pastedTimeRanges(text, source.duration_ms);
       if (ranges.length === 0) return;
       event.preventDefault();
       offer(ranges);

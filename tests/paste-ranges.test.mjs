@@ -1,7 +1,9 @@
 import { describe, expect, test } from 'vitest';
 import {
   MAX_BOARD_CLIP_MS,
+  MAX_BOARD_CLIPS,
   MAX_CLIP_LABEL_CHARS,
+  parseChapterList,
   parseTimeRanges,
   pastedTimeRanges,
   rangeClips,
@@ -151,5 +153,79 @@ describe('ranges that become clips of a video', () => {
     ]);
     const parts = rangeClips([range(0, MAX_BOARD_CLIP_MS + 2000, 'long')], 4 * MAX_BOARD_CLIP_MS);
     expect(parts.map((part) => part.label)).toEqual(['long (1/2)', 'long (2/2)']);
+  });
+});
+
+describe('a chapter list with one time per line', () => {
+  const list = '0:00 Intro\n1:23 Setup\n4:50 Demo';
+  const chapters = [
+    range(0, 83_000, 'Intro'),
+    range(83_000, 290_000, 'Setup'),
+    range(290_000, 600_000, 'Demo'),
+  ];
+
+  test('each chapter ends where the next starts, the last at the end of the video', () => {
+    expect(parseChapterList(list, 600_000.9)).toEqual(chapters);
+    expect(pastedTimeRanges(list, 600_000)).toEqual(chapters);
+  });
+
+  test('full-width digits, bullets, numbering, brackets, hours and milliseconds', () => {
+    expect(parseChapterList('０：００　Intro\n１：２３：Setup\n４：５０ Demo', 600_000)).toEqual(
+      chapters,
+    );
+    expect(parseChapterList('- [0:00] Intro\n2. (1:23) - Setup\n• 4:50 | Demo', 600_000)).toEqual(
+      chapters,
+    );
+    expect(parseChapterList('Chapters\n\n00:00:00 — a\n0:10.500\n1:02:03 – c', 4_000_000)).toEqual([
+      range(0, 10_500, 'a'),
+      range(10_500, 3_723_000),
+      range(3_723_000, 4_000_000, 'c'),
+    ]);
+  });
+
+  test('explicit pairs win', () => {
+    expect(pastedTimeRanges('0:00 Intro\n1:00-2:00 x\n4:50 Demo', 600_000)).toEqual([
+      range(60_000, 120_000, 'x'),
+    ]);
+  });
+
+  test('no chapters from numbered lists, years, one line or times out of order', () => {
+    for (const text of [
+      '1. Intro\n2. Body',
+      '1 Intro\n2 Body',
+      '2024 Summary\n2025 Summary',
+      '0:00 Intro',
+      '1:00 a\n0:30 b',
+      '1:00 a\n1:00 b',
+      '0:00 a\n2:00 b\n1:00 c',
+      '2:00-1:00 a\n4:00-3:00 b',
+      'meet at 1:00\nleave at 2:00',
+      '1:00pm a\n2:00pm b',
+    ]) {
+      expect(parseChapterList(text, 600_000), text).toEqual([]);
+    }
+  });
+
+  test('only times inside the video, and only with a known length', () => {
+    expect(parseChapterList('0:00 a\n1:00 b\n20:00 c', 600_000)).toEqual([
+      range(0, 60_000, 'a'),
+      range(60_000, 600_000, 'b'),
+    ]);
+    for (const duration of [0, 499, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(parseChapterList(list, duration)).toEqual([]);
+    }
+    expect(pastedTimeRanges(list)).toEqual([]);
+    expect(parseTimeRanges(list)).toEqual([]);
+  });
+
+  test('an address wins over a chapter list', () => {
+    expect(pastedTimeRanges(`https://youtu.be/EXAMPLE0001\n${list}`, 600_000)).toEqual([]);
+  });
+
+  test('at most as many as the board holds', () => {
+    const text = Array.from({ length: 250 }, (_, i) => `${i}:00 c`).join('\n');
+    const ranges = parseChapterList(text, 20_000_000);
+    expect(ranges).toHaveLength(MAX_BOARD_CLIPS);
+    expect(ranges.at(-1)).toEqual(range(199 * 60_000, 200 * 60_000, 'c'));
   });
 });

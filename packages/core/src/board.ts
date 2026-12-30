@@ -247,3 +247,12 @@ export function boardExportSummary(
       : `${t.aspectMatchShort} ${frame.short_edge}p`,
   ].join(' \u00b7 ');
 }
+
+/** One move less than there are clips: each goes in front of the one that was before it. */
+export function reverseOrderOps(sequence: readonly string[]): Record<string, unknown>[] {
+  return sequence.slice(1).map((id, index) => ({
+    op: 'move_clip',
+    clip_id: id,
+    before_clip_id: sequence[index],
+  }));
+}
