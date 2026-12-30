@@ -5,11 +5,13 @@ export interface CropFrameProps {
   videoRef: RefObject<HTMLVideoElement | null>;
   crop: Crop;
   t: MessageCatalog;
+  /** Guides for what a player or a title may cover. */
+  showSafeZone?: boolean;
   onMove: (position: number) => void;
 }
 
 /** Shows over the player what a crop keeps. Only the handle takes the pointer. */
-export function CropFrame({ videoRef, crop, t, onMove }: CropFrameProps) {
+export function CropFrame({ videoRef, crop, t, showSafeZone = false, onMove }: CropFrameProps) {
   const [picture, setPicture] = useState<DOMRect | null>(null);
 
   useEffect(() => {
@@ -54,6 +56,18 @@ export function CropFrame({ videoRef, crop, t, onMove }: CropFrameProps) {
         className="crop-kept"
         style={{ left: area.x, top: area.y, width: area.width, height: area.height }}
       >
+        {showSafeZone &&
+          (crop.aspect === '9:16' ? (
+            <div className="crop-safe" aria-hidden="true">
+              <div className="crop-safe-zone crop-safe-top" />
+              <div className="crop-safe-zone crop-safe-bottom" />
+              <div className="crop-safe-zone crop-safe-right" />
+            </div>
+          ) : (
+            <div className="crop-safe" aria-hidden="true">
+              <div className="crop-safe-title" />
+            </div>
+          ))}
         {room > 0.5 && (
           <button
             type="button"

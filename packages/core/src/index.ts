@@ -14,6 +14,7 @@ export * from './link-list';
 export * from './links';
 export * from './occurrences';
 export * from './paste';
+export * from './range-history';
 export * from './recent';
 export * from './review';
 export * from './scene';

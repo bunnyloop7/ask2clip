@@ -22,6 +22,7 @@ import {
   matchQuickExportPreset,
   nextHeatmapPeak,
   nextPlaybackJump,
+  nextRangeAfterSend,
   nudgeRangeEdge,
   PLAYBACK_RATES,
   previewWindowForTarget,
@@ -953,5 +954,68 @@ describe('splitting, edge jumps, mute and timeline zoom keys', () => {
         }
       }
     }
+  });
+});
+
+describe('range undo and redo, and send and advance', () => {
+  const key = (code, more = {}, scope = 'quick', os = 'windows') =>
+    resolveShortcut({ ...baseKey, code, ...more }, scope, os);
+  const undoKeys = [
+    ['windows', 'KeyZ', { ctrlKey: true }, 'undo'],
+    ['windows', 'KeyZ', { ctrlKey: true, shiftKey: true }, 'redo'],
+    ['windows', 'KeyY', { ctrlKey: true }, 'redo'],
+    ['macos', 'KeyZ', { metaKey: true }, 'undo'],
+    ['macos', 'KeyZ', { metaKey: true, shiftKey: true }, 'redo'],
+  ];
+
+  test('undo and redo work in the popup', () => {
+    for (const [os, code, more, kind] of undoKeys) {
+      expect(key(code, more, 'quick', os)).toEqual({ kind });
+      expect(key(code, more, 'workbench', os)).toEqual({ kind });
+    }
+    expect(key('KeyY', { metaKey: true }, 'quick', 'macos')).toBeNull();
+  });
+
+  test('leave the undo of text fields and of input methods alone', () => {
+    for (const [os, code, more] of undoKeys) {
+      for (const blocked of [
+        { targetKind: 'text_input' },
+        { isComposing: true },
+        { keyCode: 229 },
+        { altKey: true },
+      ]) {
+        expect(key(code, { ...more, ...blocked }, 'quick', os)).toBeNull();
+      }
+    }
+  });
+
+  test('Shift+W sends and advances in the popup only', () => {
+    expect(key('KeyW', { shiftKey: true })).toEqual({ kind: 'send_to_workbench', advance: true });
+    expect(key('KeyW')).toEqual({ kind: 'send_to_workbench' });
+    expect(key('KeyW', { shiftKey: true }, 'workbench')).toBeNull();
+    for (const blocked of [
+      { targetKind: 'text_input' },
+      { isComposing: true },
+      { keyCode: 229 },
+      { ctrlKey: true },
+      { metaKey: true },
+      { altKey: true },
+    ]) {
+      expect(key('KeyW', { shiftKey: true, ...blocked })).toBeNull();
+    }
+  });
+
+  test('the next range follows the sent one with the same length', () => {
+    expect(nextRangeAfterSend(1000, 4000, 60_000)).toEqual({ inMs: 4000, outMs: 7000 });
+  });
+
+  test('the next range stops at the end of the video', () => {
+    expect(nextRangeAfterSend(0, 40_000, 60_000)).toEqual({ inMs: 40_000, outMs: 60_000 });
+    expect(nextRangeAfterSend(0, 59_500, 60_000)).toEqual({ inMs: 59_500, outMs: 60_000 });
+  });
+
+  test('there is no next range with less than 500 ms left', () => {
+    expect(nextRangeAfterSend(0, 59_501, 60_000)).toBeNull();
+    expect(nextRangeAfterSend(0, 60_000, 60_000)).toBeNull();
   });
 });

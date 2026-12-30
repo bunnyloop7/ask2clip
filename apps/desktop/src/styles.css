@@ -704,6 +704,47 @@ kbd {
   box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.6);
 }
 
+.crop-safe {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.crop-safe-zone,
+.crop-safe-title {
+  position: absolute;
+  box-sizing: border-box;
+  border: 0 dashed rgba(255, 255, 255, 0.8);
+}
+
+.crop-safe-zone {
+  background: rgba(0, 0, 0, 0.3);
+}
+
+.crop-safe-top {
+  inset: 0 0 auto 0;
+  height: 14%;
+  border-bottom-width: 1px;
+}
+
+.crop-safe-bottom {
+  inset: auto 0 0 0;
+  height: 20%;
+  border-top-width: 1px;
+}
+
+/* Between the other two, so that the shades do not add up. */
+.crop-safe-right {
+  inset: 14% 0 20% auto;
+  width: 15%;
+  border-left-width: 1px;
+}
+
+.crop-safe-title {
+  inset: 10%;
+  border-width: 1px;
+}
+
 .crop-handle {
   position: absolute;
   top: 6px;

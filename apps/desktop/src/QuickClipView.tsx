@@ -10,10 +10,13 @@ import {
   CROP_ASPECTS,
   type Crop,
   type Cut,
+  canRedoRange,
+  canUndoRange,
   chapterClips,
   chapterToRange,
   type ExportBlock,
   type ExportFormat,
+  emptyRangeHistory,
   estimateExportBytes,
   exportBarState,
   extractDroppedUrls,
@@ -22,6 +25,7 @@ import {
   formatTime,
   GIF_MAX_MS,
   type Hit,
+  initRangeHistory,
   isTargetInPreviewWindow,
   isYtDlpOutdated,
   type JobSummary,
@@ -33,6 +37,7 @@ import {
   NEXT_PREVIEW_LEAD_MS,
   nextHeatmapPeak,
   nextPlaybackJump,
+  nextRangeAfterSend,
   nudgeRangeEdge,
   outputLengthMs,
   outsideRangeClips,
@@ -41,11 +46,15 @@ import {
   type PreviewWindow,
   parseTime,
   previewWindowForTarget,
+  pushRangeHistory,
   QUICK_EXPORT_PRESETS,
   type Quality,
   type QuickExportPreset,
   type QuickExportPresetId,
+  type RangeEntry,
+  type RangeHistory,
   rangeSummary,
+  redoRangeHistory,
   rememberRange,
   rememberVideo,
   resolveShortcut,
@@ -74,6 +83,7 @@ import {
   type TargetSize,
   type ToolReport,
   targetSizeMaxMs,
+  undoRangeHistory,
   upsertJob,
 } from '@ask2clip/core';
 import { invoke } from '@tauri-apps/api/core';
@@ -180,6 +190,13 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const [startText, setStartText] = useState('0:00.000');
   const [endText, setEndText] = useState('');
   const [activeHandle, setActiveHandle] = useState<'in' | 'out'>('in');
+  const [rangeHistory, setRangeHistory] = useState(emptyRangeHistory);
+  /** The same, for callbacks that run before the next render. */
+  const rangeHistoryRef = useRef(rangeHistory);
+  /** A drag of the timeline has moved the range and not committed it yet. */
+  const rangeDraggedRef = useRef(false);
+  /** In memory only. */
+  const [showSafeZone, setShowSafeZone] = useState(false);
   const [cut, setCut] = useState<Cut>(bootstrap.quick_prefs.cut);
   const [quality, setQuality] = useState<Quality>(bootstrap.quick_prefs.quality);
   const [normalizeLoudness, setNormalizeLoudness] = useState(false);
@@ -298,6 +315,42 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const canExportClip = rangeValid && !isTooLongForTarget && !isTooLongForGif;
   const isTooLongForWorkbench = rangeValid && outMs - inMs > MAX_BOARD_CLIP_MS;
   const canSendToWorkbench = rangeValid && !isTooLongForWorkbench;
+
+  const updateRangeHistory = useCallback((next: RangeHistory) => {
+    rangeHistoryRef.current = next;
+    setRangeHistory(next);
+  }, []);
+
+  const recordRange = useCallback(
+    (entry: RangeEntry) => updateRangeHistory(pushRangeHistory(rangeHistoryRef.current, entry)),
+    [updateRangeHistory],
+  );
+
+  /** Shows a chosen range and keeps it for undo. An edge that is `null` stays as it is. */
+  const commitRange = useCallback(
+    (nextIn: number | null, nextOut: number | null) => {
+      if (nextIn !== null) setStartText(formatTime(nextIn));
+      if (nextOut !== null) setEndText(formatTime(nextOut));
+      if (nextIn !== null && nextOut !== null) recordRange({ inMs: nextIn, outMs: nextOut });
+    },
+    [recordRange],
+  );
+
+  const stepRangeHistory = useCallback(
+    (step: typeof undoRangeHistory) => {
+      const { history, entry } = step(rangeHistoryRef.current);
+      if (!entry) return;
+      updateRangeHistory(history);
+      setStartText(formatTime(entry.inMs));
+      setEndText(formatTime(entry.outMs));
+    },
+    [updateRangeHistory],
+  );
+
+  /** For a time field that is left, or confirmed with Enter. */
+  const recordShownRange = () => {
+    if (inMs !== null && outMs !== null) recordRange({ inMs, outMs });
+  };
 
   const selectionPlayback = useSelectionPlayback({
     videoRef,
@@ -471,6 +524,13 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     ],
   );
 
+  const seekToRef = useRef(seekTo);
+  const shownRangeRef = useRef({ sourceKey: source?.source_key, inMs, outMs });
+  useEffect(() => {
+    seekToRef.current = seekTo;
+    shownRangeRef.current = { sourceKey: source?.source_key, inMs, outMs };
+  }, [seekTo, source, inMs, outMs]);
+
   /** For a handle that is still moving: outside the loaded part, only the time follows. */
   const scrubTo = useCallback(
     (targetMs: number) => {
@@ -534,11 +594,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     );
     if (!snapped) return null;
     return () => {
-      setStartText(formatTime(snapped.inMs));
-      setEndText(formatTime(snapped.outMs));
+      commitRange(snapped.inMs, snapped.outMs);
       seekTo(activeHandle === 'in' ? snapped.inMs : snapped.outMs);
     };
-  }, [activeHandle, inMs, outMs, seekTo, source, waveform]);
+  }, [activeHandle, commitRange, inMs, outMs, seekTo, source, waveform]);
 
   const sentences = useSentenceJump(cues, waveform, seekTo, source?.source_key);
 
@@ -628,6 +687,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         if (restore && 'cut' in restore) applySentOptions(restore);
         setStartText(formatTime(initialStart));
         setEndText(formatTime(initialEnd));
+        updateRangeHistory(initRangeHistory({ inMs: initialStart, outMs: initialEnd }));
         setCurrentMs(initialStart);
         setRecent((prev) =>
           rememberVideo(prev, {
@@ -658,7 +718,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         if (isNewest()) setProbingId(null);
       }
     },
-    [applySentOptions, bootstrap.os, cancelPendingPreview, requestPreview, resetTranscript],
+    [
+      applySentOptions,
+      bootstrap.os,
+      cancelPendingPreview,
+      requestPreview,
+      resetTranscript,
+      updateRangeHistory,
+    ],
   );
 
   // An open panel follows the video. A running lookup still shows the video before it.
@@ -677,41 +744,54 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     }
   }, []);
 
-  const sendToWorkbench = useCallback(() => {
-    if (!source || !rangeValid || inMs === null || outMs === null) return;
-    setErrorCode(null);
-    const key = `${source.source_key} ${inMs} ${outMs}`;
-    const add = async () => {
-      const board = await invoke<{ rev: number; edl: ClipEdl }>('edl_get_board');
-      // The same range again is a slip, unless it has left the board in the meantime.
-      const isRepeat =
-        lastAddedRef.current === key &&
-        boardRangesOfSource(board.edl, source).some(
-          (range) => range.in_ms === inMs && range.out_ms === outMs,
-        );
-      if (!isRepeat) {
-        await invoke('edl_apply_ops', {
-          baseRev: board.rev,
-          ops: [
-            {
-              op: 'add_clip',
-              source: { source_key: source.source_key },
-              in_ms: inMs,
-              out_ms: outMs,
-              label: null,
-              before_clip_id: null,
-            },
-          ],
-        });
-        lastAddedRef.current = key;
-      }
-      const count = board.edl.clips.length + (isRepeat ? 0 : 1);
-      setNotice({ text: `${t.boardAdded} ${count}`, opensBoard: true });
-    };
-    addQueueRef.current = addQueueRef.current
-      .then(add)
-      .catch((err: unknown) => setErrorCode(parseAppError(err)));
-  }, [inMs, outMs, rangeValid, source, t.boardAdded]);
+  const sendToWorkbench = useCallback(
+    (advance = false) => {
+      if (!source || !rangeValid || inMs === null || outMs === null) return;
+      setErrorCode(null);
+      const key = `${source.source_key} ${inMs} ${outMs}`;
+      const add = async () => {
+        const board = await invoke<{ rev: number; edl: ClipEdl }>('edl_get_board');
+        // The same range again is a slip, unless it has left the board in the meantime.
+        const isRepeat =
+          lastAddedRef.current === key &&
+          boardRangesOfSource(board.edl, source).some(
+            (range) => range.in_ms === inMs && range.out_ms === outMs,
+          );
+        if (!isRepeat) {
+          await invoke('edl_apply_ops', {
+            baseRev: board.rev,
+            ops: [
+              {
+                op: 'add_clip',
+                source: { source_key: source.source_key },
+                in_ms: inMs,
+                out_ms: outMs,
+                label: null,
+                before_clip_id: null,
+              },
+            ],
+          });
+          lastAddedRef.current = key;
+        }
+        const count = board.edl.clips.length + (isRepeat ? 0 : 1);
+        setNotice({ text: `${t.boardAdded} ${count}`, opensBoard: true });
+        if (!advance) return;
+        // Another video, or a range that was changed meanwhile, stays.
+        const shown = shownRangeRef.current;
+        if (shown.sourceKey !== source.source_key || shown.inMs !== inMs || shown.outMs !== outMs) {
+          return;
+        }
+        const next = nextRangeAfterSend(inMs, outMs, source.duration_ms);
+        if (!next) return;
+        commitRange(next.inMs, next.outMs);
+        seekToRef.current(next.inMs);
+      };
+      addQueueRef.current = addQueueRef.current
+        .then(add)
+        .catch((err: unknown) => setErrorCode(parseAppError(err)));
+    },
+    [commitRange, inMs, outMs, rangeValid, source, t.boardAdded],
+  );
 
   const boardAdd: BoardAddHandlers = {
     onAdded: (message) => setNotice({ text: message, opensBoard: true }),
@@ -886,6 +966,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     // A running lookup has already cleared the preview and would replace the range.
     if (!probingId && source?.source_key === sent.sourceKey) {
       applySentOptions(sent);
+      updateRangeHistory(initRangeHistory({ inMs: sent.inMs, outMs: sent.outMs }));
       seekTo(sent.inMs);
     } else {
       void loadSource(sent.url, sent);
@@ -1069,11 +1150,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     (edge: 'in' | 'out', deltaMs: number) => {
       if (!source || inMs === null || outMs === null) return;
       const next = nudgeRangeEdge(inMs, outMs, edge, deltaMs, source.duration_ms);
-      setStartText(formatTime(next.inMs));
-      setEndText(formatTime(next.outMs));
+      commitRange(next.inMs, next.outMs);
       seekTo(edge === 'in' ? next.inMs : next.outMs);
     },
-    [inMs, outMs, seekTo, source],
+    [commitRange, inMs, outMs, seekTo, source],
   );
 
   const applyTimeEdit = (edge: 'in' | 'out', text: string) => {
@@ -1081,8 +1161,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     const durationMs = source.duration_ms;
     const next = resolveTimeInput(text, { edge, inMs, outMs, durationMs });
     if (!next) return;
-    setStartText(formatTime(next.inMs));
-    setEndText(formatTime(next.outMs));
+    commitRange(next.inMs, next.outMs);
     seekTo(edge === 'in' ? next.inMs : next.outMs);
   };
 
@@ -1137,11 +1216,11 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           break;
         case 'set_in':
           setActiveHandle('in');
-          setStartText(formatTime(Math.round(currentMs)));
+          commitRange(Math.round(currentMs), outMs);
           break;
         case 'set_out':
           setActiveHandle('out');
-          setEndText(formatTime(Math.round(currentMs)));
+          commitRange(inMs, Math.round(currentMs));
           break;
         case 'nudge_handle':
           nudge(activeHandle, action.deltaMs);
@@ -1189,7 +1268,13 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           if (canExportClip) void startExport(false);
           break;
         case 'send_to_workbench':
-          if (canSendToWorkbench) sendToWorkbench();
+          if (canSendToWorkbench) sendToWorkbench(action.advance);
+          break;
+        case 'undo':
+          stepRangeHistory(undoRangeHistory);
+          break;
+        case 'redo':
+          stepRangeHistory(redoRangeHistory);
           break;
         case 'save_picture':
           void savePicture();
@@ -1205,6 +1290,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     bootstrap.os,
     canExportClip,
     canSendToWorkbench,
+    commitRange,
     currentMs,
     cut,
     hideQuick,
@@ -1226,6 +1312,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     showShortcuts,
     startExport,
     stepFrame,
+    stepRangeHistory,
   ]);
 
   const copyCitation = async () => {
@@ -1338,8 +1425,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
       event,
       (nextIn, nextOut) => {
         if (!source) return;
-        setStartText(formatTime(nextIn));
-        setEndText(formatTime(Math.min(nextOut, source.duration_ms)));
+        commitRange(nextIn, Math.min(nextOut, source.duration_ms));
       },
       pastedRanges.offer,
     );
@@ -1833,6 +1919,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 videoRef={videoRef}
                 crop={activeCrop}
                 t={t}
+                showSafeZone={showSafeZone}
                 onMove={(position) => setCrop({ ...activeCrop, position })}
               />
             )}
@@ -1861,24 +1948,29 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             onSeek={seekTo}
             onScrub={scrubTo}
             onRangeChange={(nextIn, nextOut) => {
+              rangeDraggedRef.current = true;
               setStartText(formatTime(nextIn));
               setEndText(formatTime(nextOut));
             }}
+            onRangeCommit={(nextIn, nextOut) => {
+              // A click on a handle commits too, without having moved anything.
+              if (rangeDraggedRef.current) recordRange({ inMs: nextIn, outMs: nextOut });
+              rangeDraggedRef.current = false;
+            }}
             onSetIn={() => {
               setActiveHandle('in');
-              setStartText(formatTime(Math.round(currentMs)));
+              commitRange(Math.round(currentMs), outMs);
             }}
             onSetOut={() => {
               setActiveHandle('out');
-              setEndText(formatTime(Math.round(currentMs)));
+              commitRange(inMs, Math.round(currentMs));
             }}
             onStepFrame={stepFrame}
             onPlaySelection={() => playSelection(null)}
             onSnapToPauses={snapToPauses}
             keyNotice={sentences.isMissed ? t.sentenceNone : null}
             onMarkerClick={(marker) => {
-              setStartText(formatTime(marker.in_ms));
-              setEndText(formatTime(marker.out_ms));
+              commitRange(marker.in_ms, marker.out_ms);
               seekTo(marker.in_ms);
             }}
           />
@@ -1998,6 +2090,11 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                     value={startText}
                     onText={setStartText}
                     onEdit={(text) => applyTimeEdit('in', text)}
+                    onBlur={recordShownRange}
+                    onKeyUp={(event) => {
+                      if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                      if (event.keyCode !== 229) recordShownRange();
+                    }}
                     onPaste={pasteTimes}
                   />
                 </label>
@@ -2017,9 +2114,36 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                     value={endText}
                     onText={setEndText}
                     onEdit={(text) => applyTimeEdit('out', text)}
+                    onBlur={recordShownRange}
+                    onKeyUp={(event) => {
+                      if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
+                      if (event.keyCode !== 229) recordShownRange();
+                    }}
                     onPaste={pasteTimes}
                   />
                 </label>
+                <div className="row row-tight">
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    aria-label={t.rangeUndo}
+                    title={`${t.rangeUndo} (${bootstrap.os === 'macos' ? '⌘+Z' : 'Ctrl+Z'})`}
+                    disabled={!canUndoRange(rangeHistory)}
+                    onClick={() => stepRangeHistory(undoRangeHistory)}
+                  >
+                    ↶
+                  </button>
+                  <button
+                    type="button"
+                    className="pill-btn"
+                    aria-label={t.rangeRedo}
+                    title={`${t.rangeRedo} (${bootstrap.os === 'macos' ? '⌘+Shift+Z' : 'Ctrl+Y'})`}
+                    disabled={!canRedoRange(rangeHistory)}
+                    onClick={() => stepRangeHistory(redoRangeHistory)}
+                  >
+                    ↷
+                  </button>
+                </div>
               </div>
               <div className="row row-tight">
                 <select
@@ -2106,18 +2230,28 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                   ))}
                 </select>
                 {activeCrop && (
-                  <input
-                    type="range"
-                    min={0}
-                    max={1000}
-                    step={10}
-                    aria-label={t.cropPosition}
-                    title={t.cropPosition}
-                    value={activeCrop.position}
-                    onChange={(event) =>
-                      setCrop({ ...activeCrop, position: Number(event.target.value) })
-                    }
-                  />
+                  <>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1000}
+                      step={10}
+                      aria-label={t.cropPosition}
+                      title={t.cropPosition}
+                      value={activeCrop.position}
+                      onChange={(event) =>
+                        setCrop({ ...activeCrop, position: Number(event.target.value) })
+                      }
+                    />
+                    <label className="row row-tight">
+                      <input
+                        type="checkbox"
+                        checked={showSafeZone}
+                        onChange={(event) => setShowSafeZone(event.target.checked)}
+                      />
+                      <span>{t.safeZoneToggle}</span>
+                    </label>
+                  </>
                 )}
               </div>
             ) : (
@@ -2238,8 +2372,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                     onClick={() => {
                       const clamped = chapterToRange(chapter, source.duration_ms);
                       if (!clamped) return;
-                      setStartText(formatTime(clamped.inMs));
-                      setEndText(formatTime(clamped.outMs));
+                      commitRange(clamped.inMs, clamped.outMs);
                       seekTo(clamped.inMs);
                     }}
                   >
@@ -2289,16 +2422,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
               }}
               onSeek={seekTo}
               onSelectRange={(nextIn, nextOut) => {
-                setStartText(formatTime(nextIn));
-                setEndText(formatTime(nextOut));
+                commitRange(nextIn, nextOut);
                 seekTo(nextIn);
               }}
               onSetRangeStart={(nextIn) => {
                 const adjusted = adjustRangeBoundary(inMs, outMs, 'in', nextIn, source.duration_ms);
                 if (!adjusted) return;
                 setActiveHandle('in');
-                setStartText(formatTime(adjusted.inMs));
-                setEndText(formatTime(adjusted.outMs));
+                commitRange(adjusted.inMs, adjusted.outMs);
                 seekTo(adjusted.inMs);
               }}
               onSetRangeEnd={(nextOut) => {
@@ -2311,16 +2442,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 );
                 if (!adjusted) return;
                 setActiveHandle('out');
-                setStartText(formatTime(adjusted.inMs));
-                setEndText(formatTime(adjusted.outMs));
+                commitRange(adjusted.inMs, adjusted.outMs);
                 seekTo(adjusted.outMs);
               }}
               onSnapCurrentRange={() => {
                 if (inMs === null || outMs === null) return;
                 const snapped = snapRangeToCues(cues, inMs, outMs, source.duration_ms);
                 if (!snapped) return;
-                setStartText(formatTime(snapped.inMs));
-                setEndText(formatTime(snapped.outMs));
+                commitRange(snapped.inMs, snapped.outMs);
                 seekTo(snapped.inMs);
               }}
               onExportSrt={() =>
@@ -2445,8 +2574,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                           type="button"
                           className="pill-btn mono"
                           onClick={() => {
-                            setStartText(formatTime(prop.in_ms));
-                            setEndText(formatTime(prop.out_ms));
+                            commitRange(prop.in_ms, prop.out_ms);
                             seekTo(prop.in_ms);
                           }}
                         >
@@ -2508,7 +2636,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           canSendToWorkbench={canSendToWorkbench}
           isTooLongForWorkbench={isTooLongForWorkbench}
           onExport={() => void startExport(false)}
-          onSendToWorkbench={sendToWorkbench}
+          onSendToWorkbench={() => sendToWorkbench()}
           onExportFull={() => void startExport(true)}
           onCancel={cancelJob}
           onReveal={revealJob}

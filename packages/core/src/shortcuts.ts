@@ -28,7 +28,7 @@ export type ShortcutAction =
   | { kind: 'jump_sentence'; direction: -1 | 1 }
   | { kind: 'step_playback_rate'; delta: -1 | 1 }
   | { kind: 'toggle_cut_mode' }
-  | { kind: 'send_to_workbench' }
+  | { kind: 'send_to_workbench'; advance?: boolean }
   | { kind: 'save_picture' }
   | { kind: 'close_quick' }
   | { kind: 'export_now' }
@@ -75,19 +75,15 @@ export function resolveShortcut(
 
   if (input.targetKind === 'text_input') return null;
 
+  // After the text fields, which keep their own undo.
+  if (primaryMod && !input.altKey && input.code === 'KeyZ') {
+    return input.shiftKey ? { kind: 'redo' } : { kind: 'undo' };
+  }
+  if (os === 'windows' && primaryMod && !input.altKey && !input.shiftKey && input.code === 'KeyY') {
+    return { kind: 'redo' };
+  }
+
   if (scope === 'workbench') {
-    if (primaryMod && !input.altKey && input.code === 'KeyZ') {
-      return input.shiftKey ? { kind: 'redo' } : { kind: 'undo' };
-    }
-    if (
-      os === 'windows' &&
-      primaryMod &&
-      !input.altKey &&
-      !input.shiftKey &&
-      input.code === 'KeyY'
-    ) {
-      return { kind: 'redo' };
-    }
     if (primaryMod && !input.altKey && !input.shiftKey && input.code === 'KeyA') {
       return { kind: 'select_all_clips' };
     }
@@ -148,6 +144,8 @@ export function resolveShortcut(
         return { kind: 'jump_to_edge', edge: 'in' };
       case 'KeyO':
         return { kind: 'jump_to_edge', edge: 'out' };
+      case 'KeyW':
+        return scope === 'quick' ? { kind: 'send_to_workbench', advance: true } : null;
       case 'Space':
         return scope === 'workbench' ? { kind: 'play_board' } : null;
       case 'ArrowUp':

@@ -922,3 +922,17 @@ export function adjustRangeBoundary(
   }
   return { inMs, outMs };
 }
+
+/**
+ * The clip that follows a sent one, with the same length. `null` if the video has less than
+ * `MIN_CLIP_MS` left.
+ */
+export function nextRangeAfterSend(
+  inMs: number,
+  outMs: number,
+  durationMs: number,
+): { inMs: number; outMs: number } | null {
+  if (durationMs - outMs < MIN_CLIP_MS) return null;
+  const length = Math.max(MIN_CLIP_MS, outMs - inMs);
+  return { inMs: outMs, outMs: Math.min(durationMs, outMs + length) };
+}
