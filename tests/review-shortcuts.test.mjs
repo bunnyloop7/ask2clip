@@ -890,3 +890,68 @@ describe('playing the board', () => {
     }
   });
 });
+
+describe('splitting, edge jumps, mute and timeline zoom keys', () => {
+  const key = (code, more = {}, scope = 'quick') =>
+    resolveShortcut({ ...baseKey, code, ...more }, scope, 'macos');
+  const zoom = [
+    ['Equal', 'in'],
+    ['Minus', 'out'],
+    ['Digit0', 'reset'],
+  ];
+
+  test('B splits in the workbench only', () => {
+    expect(key('KeyB', {}, 'workbench')).toEqual({ kind: 'split_clip' });
+    expect(key('KeyB')).toBeNull();
+  });
+
+  test('work in both windows', () => {
+    for (const scope of ['quick', 'workbench']) {
+      expect(key('KeyI', { shiftKey: true }, scope)).toEqual({ kind: 'jump_to_edge', edge: 'in' });
+      expect(key('KeyO', { shiftKey: true }, scope)).toEqual({ kind: 'jump_to_edge', edge: 'out' });
+      expect(key('KeyM', {}, scope)).toEqual({ kind: 'toggle_mute' });
+      for (const [code, mode] of zoom) {
+        expect(key(code, {}, scope)).toEqual({ kind: 'zoom_timeline', mode });
+        expect(key(code, { targetKind: 'interactive' }, scope)).toBeNull();
+      }
+    }
+  });
+
+  test('Home and End seek in the popup and select clips in the workbench', () => {
+    expect(key('Home')).toEqual({ kind: 'seek_bound', to: 'start' });
+    expect(key('End')).toEqual({ kind: 'seek_bound', to: 'end' });
+    expect(key('Home', {}, 'workbench')).toEqual({
+      kind: 'select_clip',
+      to: 'first',
+      extend: false,
+    });
+    expect(key('End', {}, 'workbench')).toEqual({ kind: 'select_clip', to: 'last', extend: false });
+    expect(key('Home', { targetKind: 'interactive' })).toBeNull();
+  });
+
+  test('stay quiet while composing, in text fields and with modifiers', () => {
+    const keys = [
+      ['KeyB', {}],
+      ['KeyI', { shiftKey: true }],
+      ['KeyO', { shiftKey: true }],
+      ['KeyM', {}],
+      ['Home', {}],
+      ['End', {}],
+      ...zoom.map(([code]) => [code, {}]),
+    ];
+    for (const [code, more] of keys) {
+      for (const scope of ['quick', 'workbench']) {
+        for (const blocked of [
+          { isComposing: true },
+          { keyCode: 229 },
+          { targetKind: 'text_input' },
+          { metaKey: true },
+          { ctrlKey: true },
+          { altKey: true },
+        ]) {
+          expect(key(code, { ...more, ...blocked }, scope), `${code} ${scope}`).toBeNull();
+        }
+      }
+    }
+  });
+});

@@ -44,6 +44,7 @@ import {
   type PlaybackRate,
   type PreviewWindow,
   parseTime,
+  planSplitClip,
   previewWindowForTarget,
   reorderBeforeClipId,
   resolveShortcut,
@@ -82,6 +83,7 @@ import {
   mediaUrlForToken,
   type TimelineWaveform,
   TrimTimeline,
+  type TrimTimelineHandle,
   timeFieldProps,
 } from './components/TrimTimeline';
 import { AboutPage } from './pages/AboutPage';
@@ -131,6 +133,8 @@ interface WorkbenchViewProps {
 const NO_IDS: readonly string[] = [];
 /** How long a note about the board stays. */
 const BOARD_NOTICE_MS = 6_000;
+/** How long a note about a key stays, like that of a sentence jump. */
+const KEY_NOTICE_MS = 3_500;
 /** Finished videos whose clip list can still be copied. */
 const KEPT_CLIP_LISTS = 50;
 
@@ -229,6 +233,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const [dropTarget, setDropTarget] = useState<{ clipId: string; after: boolean } | null>(null);
   const [selection, setSelection] = useState<ClipSelection>(NO_SELECTION);
   const [boardNotice, setBoardNotice] = useState<string | null>(null);
+  /** A new object for every miss, so that the notice stays for its full time again. */
+  const [splitMiss, setSplitMiss] = useState<{ text: string } | null>(null);
+  const isSplittingRef = useRef(false);
   /** The clip list of each joined video that was exported since the app started. */
   const [jobClipLists, setJobClipLists] = useState<Record<string, string>>({});
   /** The export bar of the board: the job that ended last and the one whose line was closed. */
@@ -266,6 +273,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   const clipProbesRef = useRef(new Map<string, Promise<SourceInfo>>());
   usePauseOnClose(videoRef, playWhenLoadedRef);
   const playerVolume = useRememberedVolume(videoRef);
+  const timelineRef = useRef<TrimTimelineHandle | null>(null);
   const nudgeCommitTimerRef = useRef<number | null>(null);
   /** Counts the choices of what to open, so that a late lookup does not replace a newer one. */
   const openTurnRef = useRef(0);
@@ -292,6 +300,12 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     const timer = window.setTimeout(() => setBoardNotice(null), BOARD_NOTICE_MS);
     return () => window.clearTimeout(timer);
   }, [boardNotice]);
+
+  useEffect(() => {
+    if (!splitMiss) return;
+    const timer = window.setTimeout(() => setSplitMiss(null), KEY_NOTICE_MS);
+    return () => window.clearTimeout(timer);
+  }, [splitMiss]);
 
   const cancelPendingNudge = useCallback(() => {
     if (nudgeCommitTimerRef.current !== null) {
@@ -657,16 +671,16 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
   const applyBoardOps = useCallback(
     async (ops: Record<string, unknown>[]) => {
-      if (!board) return false;
+      if (!board) return null;
       cancelPendingNudge();
       try {
         await invoke('edl_apply_ops', { baseRev: board.rev, ops });
-        await loadBoard();
+        const view = await loadBoard();
         setErrorCode(null);
-        return true;
+        return view;
       } catch (err: unknown) {
         setErrorCode(parseErrorCode(err));
-        return false;
+        return null;
       }
     },
     [board, cancelPendingNudge, loadBoard],
@@ -787,6 +801,54 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
   const selectClipRef = useRef(selectClipForEdit);
   selectClipRef.current = selectClipForEdit;
+
+  const shownSource = board?.edl.sources.find((s) => s.source_id === selectedClip?.source_id);
+  /** Not while the player still shows another video than that of the selected clip. */
+  const isClipShown =
+    shownSource !== undefined &&
+    `${shownSource.platform}:${shownSource.media_id}` === selectedSourceKey;
+
+  const planSplitAt = (atMs: number) => {
+    if (!board || !selectedClip || !isClipShown) return { ok: false, reason: 'no_clip' } as const;
+    // A range that is not saved yet is split, and saved with it.
+    const clips = board.edl.clips.map((clip) =>
+      clip === selectedClip && clipDraftRange
+        ? { ...clip, in_ms: clipDraftRange.inMs, out_ms: clipDraftRange.outMs }
+        : clip,
+    );
+    return planSplitClip({ clips, sequence: board.edl.sequence }, selectedClip.clip_id, atMs);
+  };
+  const splitBlockedText = {
+    no_clip: t.splitNeedsClip,
+    too_close_to_edge: t.splitTooClose,
+    board_full: t.splitBoardFull,
+  };
+
+  const splitAtPlayhead = async () => {
+    if (isSplittingRef.current) return;
+    const plan = planSplitAt(shownMs());
+    if (!plan.ok) {
+      setSplitMiss({ text: splitBlockedText[plan.reason] });
+      return;
+    }
+    const clipId = selectedClipIdRef.current;
+    if (!clipId) return;
+    setSplitMiss(null);
+    isSplittingRef.current = true;
+    boardPlaybackRef.current?.stop();
+    try {
+      const view = await applyBoardOps(plan.ops);
+      if (!view || selectedClipIdRef.current !== clipId) return;
+      // The second part, so that the key splits again further on.
+      const restId = view.edl.sequence[view.edl.sequence.indexOf(clipId) + 1];
+      if (restId) await selectClipRef.current(restId, undefined, view.edl);
+    } finally {
+      isSplittingRef.current = false;
+    }
+  };
+  const splitCheck = planSplitAt(currentMs);
+  const splitRef = useRef(splitAtPlayhead);
+  splitRef.current = splitAtPlayhead;
 
   /** Loads what the next clip of the board will need. A failure shows when its turn comes. */
   const prepareClip = async (clipId: string, isCurrent: () => boolean) => {
@@ -1173,7 +1235,23 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         if (event.defaultPrevented || !board?.takes(action.kind)) return;
       }
       event.preventDefault();
+      // A held key must not split or mute over and over.
+      if (event.repeat && (action.kind === 'split_clip' || action.kind === 'toggle_mute')) return;
       switch (action.kind) {
+        case 'split_clip':
+          void splitRef.current();
+          break;
+        case 'jump_to_edge':
+          if (!selectedSource) break;
+          setActiveHandle(action.edge);
+          seekTo(action.edge === 'in' ? effectiveInMs : effectiveOutMs);
+          break;
+        case 'toggle_mute':
+          playerVolume.toggleMute();
+          break;
+        case 'zoom_timeline':
+          timelineRef.current?.zoom(action.mode);
+          break;
         case 'undo':
           board?.history('edl_undo');
           break;
@@ -1266,6 +1344,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     clipDraftRange,
     commitClipRange,
     currentMs,
+    effectiveInMs,
+    effectiveOutMs,
+    playerVolume.toggleMute,
     playSelection,
     seekTo,
     selectionPlayback,
@@ -2435,6 +2516,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 </div>
 
                 <TrimTimeline
+                  ref={timelineRef}
                   key={selectedSource.source_key}
                   os={bootstrap.os}
                   durationMs={selectedSource.duration_ms}
@@ -2491,7 +2573,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   onStepFrame={stepFrame}
                   onPlaySelection={() => playSelection(null)}
                   onSnapToPauses={snapToPauses}
-                  keyNotice={sentences.isMissed ? t.sentenceNone : null}
+                  keyNotice={splitMiss?.text ?? (sentences.isMissed ? t.sentenceNone : null)}
                 />
 
                 <div className="row wrap">
@@ -2562,6 +2644,21 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   >
                     {abLoop ? t.abLoopOn : t.abLoopOff}
                   </button>
+                  {selectedClip && (
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      title={
+                        splitCheck.ok
+                          ? `${t.splitClipBtn} (B)`
+                          : splitBlockedText[splitCheck.reason]
+                      }
+                      disabled={!splitCheck.ok}
+                      onClick={() => void splitAtPlayhead()}
+                    >
+                      {t.splitClipBtn}
+                    </button>
+                  )}
                   {selectedClip ? (
                     <label className="row grow">
                       <span className="field-label">{t.boardClipLabel}</span>

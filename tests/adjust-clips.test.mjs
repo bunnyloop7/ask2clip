@@ -12,6 +12,7 @@ import {
   planFit,
   planJoin,
   planShift,
+  planSplitClip,
 } from '../packages/core/src/index.ts';
 
 const t = messagesFor('en');
@@ -454,5 +455,61 @@ describe('saying what happens', () => {
     expect(adjustNotice(planJoin(clipsOf(edl)), t)).toBe(
       'Total 1:12 \u2192 1:11 \u00b7 2 clips joined into 1. One undo takes it back.',
     );
+  });
+});
+
+describe('splitting a clip at the playhead', () => {
+  const edl = board([
+    ['a', 'x', 10_000, 20_000, 'Intro'],
+    ['b', 'x', 30_000, 40_000],
+  ]);
+
+  test('shortens the clip and adds the rest before the next one', () => {
+    expect(planSplitClip(edl, 'a', 14_999.6)).toEqual({
+      ok: true,
+      splitMs: 15_000,
+      ops: [
+        { op: 'update_clip_range', clip_id: 'a', in_ms: 10_000, out_ms: 15_000 },
+        {
+          op: 'add_clip',
+          source: { source_id: 'x' },
+          in_ms: 15_000,
+          out_ms: 20_000,
+          label: 'Intro',
+          before_clip_id: 'b',
+        },
+      ],
+    });
+  });
+
+  test('adds the rest of the last clip at the end, without an empty label', () => {
+    const plan = planSplitClip(edl, 'b', 35_000);
+    expect(plan.ok && plan.ops[1]).toEqual({
+      op: 'add_clip',
+      source: { source_id: 'x' },
+      in_ms: 35_000,
+      out_ms: 40_000,
+      label: undefined,
+      before_clip_id: null,
+    });
+  });
+
+  test('leaves both parts at least the shortest clip', () => {
+    for (const atMs of [10_000 + MIN_CLIP_MS, 20_000 - MIN_CLIP_MS]) {
+      expect(planSplitClip(edl, 'a', atMs).ok, String(atMs)).toBe(true);
+    }
+    for (const atMs of [10_499, 19_501, 0, 25_000, Number.NaN]) {
+      expect(planSplitClip(edl, 'a', atMs), String(atMs)).toEqual({
+        ok: false,
+        reason: 'too_close_to_edge',
+      });
+    }
+  });
+
+  test('needs a clip of the board and room for one more', () => {
+    expect(planSplitClip(edl, 'z', 15_000)).toEqual({ ok: false, reason: 'no_clip' });
+    const rows = Array.from({ length: 200 }, (_, i) => [`c${i}`, 'x', 0, 2_000]);
+    expect(planSplitClip(board(rows), 'c0', 1_000)).toEqual({ ok: false, reason: 'board_full' });
+    expect(planSplitClip(board(rows.slice(1)), 'c1', 1_000).ok).toBe(true);
   });
 });

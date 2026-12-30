@@ -90,6 +90,7 @@ import {
   type TimelineProposalMarker,
   type TimelineWaveform,
   TrimTimeline,
+  type TrimTimelineHandle,
   timeFieldProps,
 } from './components/TrimTimeline';
 import {
@@ -251,6 +252,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const nextPreview = useNextPreview();
   usePauseOnClose(videoRef, playWhenLoadedRef);
   const playerVolume = useRememberedVolume(videoRef);
+  const timelineRef = useRef<TrimTimelineHandle | null>(null);
   useStreamWaveform(
     source,
     previewPath === 'stream' && !playing,
@@ -1071,7 +1073,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         event.repeat &&
         (action.kind === 'export_now' ||
           action.kind === 'send_to_workbench' ||
-          action.kind === 'save_picture')
+          action.kind === 'save_picture' ||
+          action.kind === 'toggle_mute')
       ) {
         return;
       }
@@ -1131,6 +1134,20 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         case 'step_frame':
           stepFrame(action.delta);
           break;
+        case 'jump_to_edge':
+          if (!source) break;
+          setActiveHandle(action.edge);
+          seekTo(action.edge === 'in' ? (inMs ?? 0) : (outMs ?? source.duration_ms));
+          break;
+        case 'seek_bound':
+          if (source) seekTo(action.to === 'start' ? 0 : source.duration_ms);
+          break;
+        case 'toggle_mute':
+          playerVolume.toggleMute();
+          break;
+        case 'zoom_timeline':
+          timelineRef.current?.zoom(action.mode);
+          break;
         case 'export_now':
           if (canExportClip) void startExport(false);
           break;
@@ -1154,8 +1171,12 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     currentMs,
     cut,
     hideQuick,
+    inMs,
     isVideo,
     nudge,
+    outMs,
+    playerVolume.toggleMute,
+    source,
     chooseCut,
     playSelection,
     seekTo,
@@ -1764,6 +1785,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           </div>
 
           <TrimTimeline
+            ref={timelineRef}
             key={source.source_key}
             os={bootstrap.os}
             durationMs={source.duration_ms}

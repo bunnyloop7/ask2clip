@@ -37,6 +37,12 @@ export function useRememberedVolume(videoRef: RefObject<HTMLVideoElement | null>
     storeVolume(store, { volume, muted });
   }, []);
 
+  // The player then reports the change, which stores it like one of its own control.
+  const toggleMute = useCallback(() => {
+    const video = videoRef.current;
+    if (video) video.muted = !video.muted;
+  }, [videoRef]);
+
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {
       if (event.key === VOLUME_STORAGE_KEY && videoRef.current) apply(videoRef.current);
@@ -45,5 +51,5 @@ export function useRememberedVolume(videoRef: RefObject<HTMLVideoElement | null>
     return () => window.removeEventListener('storage', onStorage);
   }, [apply, videoRef]);
 
-  return { playerRef, onVolumeChange };
+  return { playerRef, onVolumeChange, toggleMute };
 }

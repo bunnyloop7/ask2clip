@@ -1,6 +1,6 @@
 /** Changing many clips of the board at once. One `edl_apply_ops` call, so one undo. */
-import { MAX_CLIP_LABEL_CHARS } from './board';
-import type { Clip, Source } from './generated/contracts';
+import { MAX_BOARD_CLIPS, MAX_CLIP_LABEL_CHARS } from './board';
+import type { Clip, ClipEdl, Source } from './generated/contracts';
 import type { MessageCatalog } from './i18n';
 import { MAX_BOARD_CLIP_MS, MIN_CLIP_MS } from './review';
 import { formatTime } from './time';
@@ -269,6 +269,44 @@ function shortTime(ms: number): string {
   return formatTime(ms)
     .replace(/(\.\d*?)0+$/, '$1')
     .replace(/\.$/, '');
+}
+
+export type SplitPlan =
+  | { ok: true; splitMs: number; ops: Record<string, unknown>[] }
+  | { ok: false; reason: 'no_clip' | 'too_close_to_edge' | 'board_full' };
+
+/** One clip becomes two that meet at `atMs`. One `edl_apply_ops` call, so one undo. */
+export function planSplitClip(
+  edl: Pick<ClipEdl, 'sequence'> & {
+    clips: readonly Pick<Clip, 'clip_id' | 'source_id' | 'in_ms' | 'out_ms' | 'label'>[];
+  },
+  clipId: string,
+  atMs: number,
+): SplitPlan {
+  const clip = edl.clips.find((c) => c.clip_id === clipId);
+  const index = edl.sequence.indexOf(clipId);
+  if (!clip || index < 0) return { ok: false, reason: 'no_clip' };
+  if (edl.sequence.length >= MAX_BOARD_CLIPS) return { ok: false, reason: 'board_full' };
+  const splitMs = Math.round(atMs);
+  const { clip_id, source_id, in_ms, out_ms, label } = clip;
+  if (!(splitMs - in_ms >= MIN_CLIP_MS && out_ms - splitMs >= MIN_CLIP_MS)) {
+    return { ok: false, reason: 'too_close_to_edge' };
+  }
+  return {
+    ok: true,
+    splitMs,
+    ops: [
+      { op: 'update_clip_range', clip_id, in_ms, out_ms: splitMs },
+      {
+        op: 'add_clip',
+        source: { source_id },
+        in_ms: splitMs,
+        out_ms,
+        label: label || undefined,
+        before_clip_id: edl.sequence[index + 1] ?? null,
+      },
+    ],
+  };
 }
 
 /** What the plan does, one short statement each. Empty if there is nothing to say. */

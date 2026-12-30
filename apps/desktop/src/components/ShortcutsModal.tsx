@@ -76,13 +76,19 @@ export function ShortcutsModal({
     { keys: 'L', label: t.abLoop },
     { keys: 'P', label: t.playSelectionBtn },
     { keys: 'Shift+P', label: t.shortcutPlayEdge },
-    ...(scope === 'workbench' ? [{ keys: 'Shift+Space', label: t.playBoardBtn }] : []),
+    { keys: 'Shift+I / Shift+O', label: t.shortcutJumpEdge },
+    { keys: 'M', label: t.shortcutToggleMute },
+    { keys: '= / - / 0', label: t.shortcutZoomTimeline },
+    ...(scope === 'quick'
+      ? [{ keys: 'Home / End', label: t.shortcutSeekBounds }]
+      : [{ keys: 'Shift+Space', label: t.playBoardBtn }]),
   ];
 
   const trimRows: ShortcutRow[] = [
     { keys: 'I / O', label: `${t.markInBtn} / ${t.markOutBtn}` },
     { keys: '[ / ]', label: t.shortcutNudge },
     { keys: 'S', label: t.snapToPausesBtn },
+    ...(scope === 'workbench' ? [{ keys: 'B', label: t.splitClipBtn }] : []),
   ];
 
   const actionRows: ShortcutRow[] =

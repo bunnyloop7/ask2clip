@@ -40,6 +40,11 @@ export type ShortcutAction =
   | { kind: 'undo' }
   | { kind: 'redo' }
   | { kind: 'play_board' }
+  | { kind: 'split_clip' }
+  | { kind: 'jump_to_edge'; edge: 'in' | 'out' }
+  | { kind: 'toggle_mute' }
+  | { kind: 'seek_bound'; to: 'start' | 'end' }
+  | { kind: 'zoom_timeline'; mode: 'in' | 'out' | 'reset' }
   | { kind: 'toggle_shortcuts_help' };
 
 export function resolveShortcut(
@@ -116,6 +121,9 @@ export function resolveShortcut(
     extend = false,
   ): ShortcutAction | null => (scope === 'workbench' ? { kind: 'select_clip', to, extend } : null);
 
+  const zoom = (mode: 'in' | 'out' | 'reset'): ShortcutAction | null =>
+    input.targetKind === 'interactive' ? null : { kind: 'zoom_timeline', mode };
+
   if (input.shiftKey) {
     switch (input.code) {
       case 'ArrowLeft':
@@ -136,6 +144,10 @@ export function resolveShortcut(
         return { kind: 'play_selection', edgeOnly: true };
       case 'KeyN':
         return { kind: 'jump_sentence', direction: -1 };
+      case 'KeyI':
+        return { kind: 'jump_to_edge', edge: 'in' };
+      case 'KeyO':
+        return { kind: 'jump_to_edge', edge: 'out' };
       case 'Space':
         return scope === 'workbench' ? { kind: 'play_board' } : null;
       case 'ArrowUp':
@@ -174,6 +186,16 @@ export function resolveShortcut(
       return { kind: 'snap_to_pauses' };
     case 'KeyN':
       return { kind: 'jump_sentence', direction: 1 };
+    case 'KeyB':
+      return scope === 'workbench' ? { kind: 'split_clip' } : null;
+    case 'KeyM':
+      return { kind: 'toggle_mute' };
+    case 'Equal':
+      return zoom('in');
+    case 'Minus':
+      return zoom('out');
+    case 'Digit0':
+      return zoom('reset');
     case 'KeyC':
       return scope === 'quick' ? { kind: 'toggle_cut_mode' } : null;
     case 'KeyW':
@@ -187,9 +209,9 @@ export function resolveShortcut(
     case 'ArrowDown':
       return select('next');
     case 'Home':
-      return select('first');
+      return scope === 'quick' ? { kind: 'seek_bound', to: 'start' } : select('first');
     case 'End':
-      return select('last');
+      return scope === 'quick' ? { kind: 'seek_bound', to: 'end' } : select('last');
     case 'Escape':
       return scope === 'workbench' ? { kind: 'collapse_selection' } : null;
     case 'Delete':

@@ -19,7 +19,7 @@ import {
   timelineViewOfRange,
   zoomTimeline,
 } from '@ask2clip/core';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { type Ref, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 
 export interface TimelineProposalMarker {
   id: string;
@@ -35,7 +35,12 @@ export interface TimelineWaveform {
   silences: readonly { start_ms: number; end_ms: number }[];
 }
 
+export interface TrimTimelineHandle {
+  zoom: (mode: 'in' | 'out' | 'reset') => void;
+}
+
 export interface TrimTimelineProps {
+  ref?: Ref<TrimTimelineHandle>;
   os: Os;
   durationMs: number;
   currentMs: number;
@@ -116,6 +121,7 @@ export function timeFieldProps(
 }
 
 export function TrimTimeline({
+  ref,
   os,
   durationMs,
   currentMs,
@@ -229,6 +235,13 @@ export function TrimTimeline({
     const anchorMs = isInView(clampedCurrent) ? clampedCurrent : view.startMs + viewSpan / 2;
     setView(zoomTimeline(view, safeDuration, anchorMs, factor));
   };
+
+  useImperativeHandle(ref, () => ({
+    zoom: (mode) => {
+      if (mode === 'reset') setView(fullTimelineView(safeDuration));
+      else zoomBy(mode === 'in' ? TIMELINE_ZOOM_STEP : 1 / TIMELINE_ZOOM_STEP);
+    },
+  }));
 
   const beginHandleDrag = useCallback(
     (edge: 'in' | 'out', event: React.PointerEvent<HTMLButtonElement>) => {
@@ -475,6 +488,7 @@ export function TrimTimeline({
             type="button"
             className="pill-btn"
             aria-label={t.timelineZoomOut}
+            title={`${t.timelineZoomOut} (-)`}
             disabled={!isZoomed}
             onClick={() => zoomBy(1 / TIMELINE_ZOOM_STEP)}
           >
@@ -484,6 +498,7 @@ export function TrimTimeline({
             type="button"
             className="pill-btn"
             aria-label={t.timelineZoomIn}
+            title={`${t.timelineZoomIn} (=)`}
             onClick={() => zoomBy(TIMELINE_ZOOM_STEP)}
           >
             +
@@ -499,6 +514,7 @@ export function TrimTimeline({
             <button
               type="button"
               className="pill-btn"
+              title={`${t.timelineZoomAll} (0)`}
               onClick={() => setView(fullTimelineView(safeDuration))}
             >
               {t.timelineZoomAll}
