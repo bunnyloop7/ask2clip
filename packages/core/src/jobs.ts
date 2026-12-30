@@ -16,6 +16,18 @@ export function isJobFinished(state: JobState): boolean {
   return TERMINAL_STATES.has(state);
 }
 
+export function finishedJobIds(jobs: readonly JobSummary[]): string[] {
+  return jobs.filter((job) => isJobFinished(job.state)).map((job) => job.job_id);
+}
+
+/** Without the finished jobs that were cleared from the list. One that runs is always shown. */
+export function visibleJobs(
+  jobs: readonly JobSummary[],
+  dismissedIds: ReadonlySet<string>,
+): JobSummary[] {
+  return jobs.filter((job) => !(dismissedIds.has(job.job_id) && isJobFinished(job.state)));
+}
+
 const EXPORT_KINDS: ReadonlySet<JobKind> = new Set<JobKind>([
   'quick_export',
   'board_individual',

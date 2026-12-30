@@ -5,6 +5,7 @@ import {
   findOccurrences,
   formatQuote,
   formatTime,
+  formatTranscriptText,
   type Hit,
   isSearchablePhrase,
   type Locale,
@@ -242,6 +243,20 @@ export function TranscriptPanel({
     if (onQuoteCopied) onQuoteCopied();
     else setCopiedQuote(text);
   };
+  const transcriptText = useMemo(
+    () => formatTranscriptText(visibleEntries.map((entry) => entry.cue)),
+    [visibleEntries],
+  );
+  const [copiedTranscript, setCopiedTranscript] = useState<string | null>(null);
+  useEffect(() => {
+    if (copiedTranscript === null) return;
+    const timer = window.setTimeout(() => setCopiedTranscript(null), 2000);
+    return () => window.clearTimeout(timer);
+  }, [copiedTranscript]);
+  const copyTranscript = async () => {
+    await navigator.clipboard.writeText(transcriptText);
+    setCopiedTranscript(transcriptText);
+  };
   const hitActionText = rangeActionLabel ?? t.transcriptSelectRange;
   const isLoading = state.status === 'idle' || state.status === 'loading';
 
@@ -297,6 +312,16 @@ export function TranscriptPanel({
               onClick={() => quote !== null && void copyQuote(quote)}
             >
               {quote !== null && quote === copiedQuote ? t.quoteCopied : t.copyQuote}
+            </button>
+          )}
+          {visibleEntries.length > 0 && (
+            <button
+              type="button"
+              className="pill-btn"
+              disabled={!transcriptText}
+              onClick={() => void copyTranscript()}
+            >
+              {transcriptText === copiedTranscript ? t.transcriptCopied : t.transcriptCopyAll}
             </button>
           )}
           {onExportSrt && cues.length > 0 && (
@@ -450,6 +475,12 @@ export function TranscriptPanel({
                         setAnchor({ cue: idx, word });
                         onSeek(span.start_ms);
                       }
+                    }}
+                    onDoubleClick={(event) => {
+                      // Shift+click sets a range over two lines, which stays as it is.
+                      if (event.shiftKey) return;
+                      const range = spansToRange(cue, cue, durationMs, MAX_BOARD_CLIP_MS);
+                      if (range) onSelectRange(range.inMs, range.outMs);
                     }}
                   >
                     <span className="mono muted">{formatTime(cue.start_ms)}</span>

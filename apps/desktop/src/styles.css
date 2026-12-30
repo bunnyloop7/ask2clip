@@ -1061,6 +1061,10 @@ kbd {
   box-shadow: var(--shadow-sm);
 }
 
+.job-list-tools {
+  justify-content: flex-end;
+}
+
 .job-history > summary {
   cursor: pointer;
   color: var(--text-muted);

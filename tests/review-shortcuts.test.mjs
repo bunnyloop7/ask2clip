@@ -12,6 +12,7 @@ import {
   findHeatmapPeaks,
   formatCitation,
   formatQuote,
+  formatTranscriptText,
   hasReachedStop,
   isTargetInPreviewWindow,
   L_PREVIEW_WINDOW_MS,
@@ -1017,5 +1018,27 @@ describe('range undo and redo, and send and advance', () => {
   test('there is no next range with less than 500 ms left', () => {
     expect(nextRangeAfterSend(0, 59_501, 60_000)).toBeNull();
     expect(nextRangeAfterSend(0, 60_000, 60_000)).toBeNull();
+  });
+});
+
+describe('copying the transcript', () => {
+  const cue = (start_ms, text) => ({ start_ms, end_ms: start_ms + 1000, text });
+
+  test('writes one line per cue with its time', () => {
+    expect(
+      formatTranscriptText([cue(0, 'first'), cue(65_900, 'second'), cue(3_600_000, 'x')]),
+    ).toBe('0:00 first\n1:05 second\n1:00:00 x');
+  });
+
+  test('keeps each cue on one clean line', () => {
+    expect(formatTranscriptText([cue(1000, '  a\r\n b\tc\u202e  ')])).toBe('0:01 a b c');
+  });
+
+  test('leaves out blank cues', () => {
+    expect(formatTranscriptText([cue(0, '  '), cue(1000, 'said'), cue(2000, '\n')])).toBe(
+      '0:01 said',
+    );
+    expect(formatTranscriptText([cue(0, '')])).toBe('');
+    expect(formatTranscriptText([])).toBe('');
   });
 });

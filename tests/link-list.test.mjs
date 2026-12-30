@@ -1,11 +1,13 @@
 import { describe, expect, test } from 'vitest';
 import {
   EMPTY_LINK_LIST,
+  failedLinkCount,
   linkListEntries,
   linkListReducer,
   linkProgress,
   linksToStart,
   linkToOpen,
+  retryAllFailedLinks,
 } from '../packages/core/src';
 
 const video = (n) => `https://x.com/user/status/${n}`;
@@ -140,5 +142,43 @@ describe('a list of links', () => {
     // Ids are not used again, so a late answer cannot land on a new row.
     const next = run(cleared, { type: 'load', links: links(2) });
     expect(next.rows[0].id).not.toBe(list.rows[0].id);
+  });
+});
+
+describe('retrying all failed links', () => {
+  test('queues every failed row again and leaves the others as they are', () => {
+    let list = start(load(1, 2, 3, 4, 5));
+    list = failed(list, 1);
+    list = ready(list, 2);
+    list = start(list);
+    list = failed(list, 3, 'SOURCE_RATE_LIMITED');
+    // The limit also failed the waiting row; the other running lookup fails on its own.
+    list = failed(list, 4);
+    expect(failedLinkCount(list)).toBe(4);
+    const next = retryAllFailedLinks(list);
+    expect(next.rows.map((row) => row.url)).toEqual(list.rows.map((row) => row.url));
+    expect(states(next)).toEqual(['waiting', 'ready', 'waiting', 'waiting', 'waiting']);
+    expect(next.rows.every((row) => row.errorCode === undefined)).toBe(true);
+    expect(next.rows[1]).toEqual({ ...list.rows[1], inRun: false });
+    expect(failedLinkCount(next)).toBe(0);
+    expect(linksToStart(next)).toHaveLength(2);
+    expect(linkProgress(next)).toEqual({ running: true, loaded: 0, total: 4 });
+  });
+
+  test('leaves looking and waiting rows alone while the list still runs', () => {
+    let list = start(load(1, 2, 3, 4));
+    list = failed(list, 1);
+    list = ready(start(list), 2);
+    expect(states(list)).toEqual(['failed', 'ready', 'looking', 'waiting']);
+    const next = retryAllFailedLinks(list);
+    expect(states(next)).toEqual(['waiting', 'ready', 'looking', 'waiting']);
+    expect(next.rows.slice(1)).toEqual(list.rows.slice(1));
+  });
+
+  test('is the same list when nothing has failed', () => {
+    const list = start(load(1, 2));
+    expect(failedLinkCount(list)).toBe(0);
+    expect(retryAllFailedLinks(list)).toBe(list);
+    expect(run(list, { type: 'retry_all' })).toBe(list);
   });
 });

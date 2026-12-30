@@ -24,6 +24,7 @@ import {
   duplicateClipOps,
   extractDroppedUrls,
   filterBoardClipIds,
+  finishedJobIds,
   formatDurationSeconds,
   formatTime,
   formatViewCount,
@@ -68,6 +69,7 @@ import {
   stepFrameMs,
   stepPlaybackRate,
   upsertJob,
+  visibleJobs,
   workbenchRoute,
 } from '@ask2clip/core';
 import { invoke } from '@tauri-apps/api/core';
@@ -227,6 +229,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   >({});
 
   const [boardJobs, setBoardJobs] = useState<JobSummary[]>([]);
+  /** Cleared from the job list only. The export bar and the announcer still know them. */
+  const [dismissedJobIds, setDismissedJobIds] = useState<ReadonlySet<string>>(new Set<string>());
   const [jobProgressById, setJobProgressById] = useState<Record<string, JobProgressView>>({});
 
   const [errorCode, setErrorCode] = useState<string | null>(null);
@@ -2225,6 +2229,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                 t={t}
                 onStop={() => linkList.dispatch({ type: 'stop' })}
                 onDismiss={() => linkList.dispatch({ type: 'dismiss_left_out' })}
+                onRetryAllFailed={linkList.retryAllFailed}
               />
 
               {(candidates.length > 0 || linkList.list.rows.length > 0) && (
@@ -3202,7 +3207,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               }
             }
             jobs={{
-              jobs: boardJobs,
+              jobs: visibleJobs(boardJobs, dismissedJobIds),
+              onClearFinished: () =>
+                setDismissedJobIds((prev) => new Set([...prev, ...finishedJobIds(boardJobs)])),
               progressById: jobProgressById,
               clipLists: jobClipLists,
               locale: bootstrap.locale,

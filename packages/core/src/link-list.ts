@@ -45,6 +45,7 @@ export type LinkListAction =
   | { type: 'ready'; id: number; sourceKey: string }
   | { type: 'failed'; id: number; errorCode: ErrorCode }
   | { type: 'retry'; id: number }
+  | { type: 'retry_all' }
   | { type: 'remove'; id: number }
   | { type: 'stop' }
   | { type: 'opened' }
@@ -89,6 +90,26 @@ function loadLinks(list: LinkList, links: readonly NewLink[], alreadyLeftOut: nu
   };
 }
 
+function requeue(list: LinkList, again: (row: LinkRow) => boolean): LinkList {
+  const running = list.rows.some(isPending);
+  return {
+    ...list,
+    rows: list.rows.map((row) => {
+      if (again(row)) return { ...row, state: 'waiting', errorCode: undefined, inRun: true };
+      // A retry after the end starts a count of its own.
+      return running ? row : { ...row, inRun: false };
+    }),
+  };
+}
+
+export function failedLinkCount(list: LinkList): number {
+  return list.rows.filter((row) => row.state === 'failed').length;
+}
+
+export function retryAllFailedLinks(list: LinkList): LinkList {
+  return failedLinkCount(list) === 0 ? list : requeue(list, (row) => row.state === 'failed');
+}
+
 export function linkListReducer(list: LinkList, action: LinkListAction): LinkList {
   switch (action.type) {
     case 'load':
@@ -99,6 +120,8 @@ export function linkListReducer(list: LinkList, action: LinkListAction): LinkLis
       return { ...list, opened: true };
     case 'dismiss_left_out':
       return { ...list, leftOut: 0 };
+    case 'retry_all':
+      return retryAllFailedLinks(list);
     case 'stop':
       return { ...list, rows: list.rows.filter((row) => row.state !== 'waiting') };
     default:
@@ -132,18 +155,8 @@ export function linkListReducer(list: LinkList, action: LinkListAction): LinkLis
         ),
       };
     }
-    case 'retry': {
-      if (row.state !== 'failed') return list;
-      const running = list.rows.some(isPending);
-      return {
-        ...list,
-        rows: list.rows.map((other, i) => {
-          if (i === at) return { ...other, state: 'waiting', errorCode: undefined, inRun: true };
-          // A retry after the end starts a count of its own.
-          return running ? other : { ...other, inRun: false };
-        }),
-      };
-    }
+    case 'retry':
+      return row.state === 'failed' ? requeue(list, (other) => other === row) : list;
     case 'remove':
       return { ...list, rows: list.rows.filter((other) => other.id !== row.id) };
   }

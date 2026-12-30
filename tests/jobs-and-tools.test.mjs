@@ -2,6 +2,7 @@ import {
   ALL_ERROR_CODES,
   canRetryJob,
   errorGuidance,
+  finishedJobIds,
   formatRemaining,
   isFixedInToolDoctor,
   isYtDlpOutdated,
@@ -9,6 +10,7 @@ import {
   messagesFor,
   splitJobs,
   upsertJob,
+  visibleJobs,
 } from '@ask2clip/core';
 import { describe, expect, it } from 'vitest';
 
@@ -106,5 +108,35 @@ describe('formatRemaining', () => {
     expect(text(89)).toBe('about 1 min left');
     expect(text(90)).toBe('about 2 min left');
     expect(text(3600)).toBe('about 60 min left');
+  });
+});
+
+describe('clearing finished jobs', () => {
+  const finished = [
+    'COMPLETED',
+    'PARTIALLY_COMPLETED',
+    'FAILED',
+    'CANCELLED',
+    'ROLLBACK_INCOMPLETE',
+  ];
+  const running = ['QUEUED', 'FETCHING', 'PROCESSING'];
+  const jobs = [...finished, ...running].map((state) => job(state.toLowerCase(), state));
+
+  it('names every finished job and no other', () => {
+    expect(finishedJobIds(jobs)).toEqual(finished.map((state) => state.toLowerCase()));
+    expect(finishedJobIds([])).toEqual([]);
+  });
+
+  it('hides dismissed finished jobs, never one that still runs', () => {
+    expect(ids(visibleJobs(jobs, new Set(ids(jobs))))).toEqual(
+      running.map((state) => state.toLowerCase()),
+    );
+  });
+
+  it('keeps finished jobs that were not dismissed', () => {
+    expect(visibleJobs(jobs, new Set())).toEqual(jobs);
+    expect(ids(visibleJobs(jobs, new Set(['failed'])))).toEqual(
+      ids(jobs).filter((id) => id !== 'failed'),
+    );
   });
 });

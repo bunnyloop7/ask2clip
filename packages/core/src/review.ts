@@ -15,7 +15,7 @@ import type {
 } from './generated/contracts';
 import { outputSize } from './geometry';
 import type { MessageCatalog } from './i18n';
-import { parseTime } from './time';
+import { formatClock, parseTime } from './time';
 
 export const MIN_CLIP_MS = 500;
 export const MAX_BOARD_CLIP_MS = 30 * 60 * 1000;
@@ -109,6 +109,16 @@ export function sanitizeInlineText(text: string): string {
     .replace(UNSAFE_TEXT, '')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+/** The lines of a transcript, each with the time at which it is said. */
+export function formatTranscriptText(cues: readonly Cue[]): string {
+  return cues
+    .flatMap((cue) => {
+      const text = sanitizeInlineText(cue.text);
+      return text ? [`${formatClock(cue.start_ms)} ${text}`] : [];
+    })
+    .join('\n');
 }
 
 export function isCanonicalSourceUrl(platform: Platform, url: string): boolean {

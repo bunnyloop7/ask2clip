@@ -1,5 +1,6 @@
 import {
   errorGuidance,
+  failedLinkCount,
   type LinkList,
   type LinkRow,
   type Locale,
@@ -70,11 +71,19 @@ export interface LinkListStatusProps {
   t: MessageCatalog;
   onStop: () => void;
   onDismiss: () => void;
+  onRetryAllFailed: () => void;
 }
 
 /** How far the list is, and what of it was left out. */
-export function LinkListStatus({ list, t, onStop, onDismiss }: LinkListStatusProps) {
+export function LinkListStatus({
+  list,
+  t,
+  onStop,
+  onDismiss,
+  onRetryAllFailed,
+}: LinkListStatusProps) {
   const { running, loaded, total } = linkProgress(list);
+  const failed = failedLinkCount(list);
   return (
     <>
       {running && (
@@ -84,6 +93,13 @@ export function LinkListStatus({ list, t, onStop, onDismiss }: LinkListStatusPro
           </span>
           <button type="button" className="btn-sm" onClick={onStop}>
             {t.stopBoardBtn}
+          </button>
+        </div>
+      )}
+      {failed >= 2 && (
+        <div className="row">
+          <button type="button" className="btn-sm" onClick={onRetryAllFailed}>
+            {t.linkRetryAllFailed.replace('{n}', String(failed))}
           </button>
         </div>
       )}

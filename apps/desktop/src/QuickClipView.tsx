@@ -20,6 +20,7 @@ import {
   estimateExportBytes,
   exportBarState,
   extractDroppedUrls,
+  finishedJobIds,
   formatApproxBytes,
   formatCitation,
   formatTime,
@@ -85,6 +86,7 @@ import {
   targetSizeMaxMs,
   undoRangeHistory,
   upsertJob,
+  visibleJobs,
 } from '@ask2clip/core';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -225,6 +227,8 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   /** The newest lookup. An older one must not change anything when it ends. */
   const lookupRef = useRef('');
   const [jobs, setJobs] = useState<JobSummary[]>([]);
+  /** Cleared from the job list only. The export bar and the announcer still know them. */
+  const [dismissedJobIds, setDismissedJobIds] = useState<ReadonlySet<string>>(new Set<string>());
   const [jobProgressById, setJobProgressById] = useState<Record<string, JobProgressView>>({});
   const [jobLabels, setJobLabels] = useState<Record<string, string>>({});
   const [sentRanges, setSentRanges] = useState<Record<string, SentRange>>({});
@@ -2597,7 +2601,10 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
 
       <JobAnnouncer jobs={jobs} labels={jobLabels} locale={bootstrap.locale} t={t} />
       <JobList
-        jobs={jobs}
+        jobs={visibleJobs(jobs, dismissedJobIds)}
+        onClearFinished={() =>
+          setDismissedJobIds((prev) => new Set([...prev, ...finishedJobIds(jobs)]))
+        }
         progressById={jobProgressById}
         labels={jobLabels}
         ranges={sentRanges}

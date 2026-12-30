@@ -93,5 +93,7 @@ export function useLinkList(handlers: LinkListHandlers) {
     dispatch(action);
   }, []);
 
-  return { list, pictures, load, dispatch };
+  const retryAllFailed = useCallback(() => dispatch({ type: 'retry_all' }), []);
+
+  return { list, pictures, load, retryAllFailed, dispatch };
 }

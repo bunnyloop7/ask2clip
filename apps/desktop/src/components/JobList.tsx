@@ -1,4 +1,5 @@
 import {
+  finishedJobIds,
   type JobSummary,
   type Locale,
   type MessageCatalog,
@@ -26,6 +27,8 @@ export interface JobListProps {
   ranges?: Readonly<Record<string, { speedPct: number }>>;
   /** The job whose file the app has put on the clipboard on its own. */
   autoCopiedJobId?: string | null;
+  /** Takes the finished jobs off the list. */
+  onClearFinished?: () => void;
 }
 
 export function JobList({
@@ -37,6 +40,7 @@ export function JobList({
   onRetryFailed,
   onAdjustRange,
   autoCopiedJobId,
+  onClearFinished,
   ...actions
 }: JobListProps) {
   const { recent, older } = splitJobs(jobs);
@@ -56,6 +60,13 @@ export function JobList({
   );
   return (
     <>
+      {onClearFinished && finishedJobIds(jobs).length > 0 && (
+        <div className="row job-list-tools">
+          <button type="button" className="btn-ghost btn-sm" onClick={onClearFinished}>
+            {actions.t.jobsClearFinished}
+          </button>
+        </div>
+      )}
       {recent.map(card)}
       {older.length > 0 && (
         <details className="job-history">
