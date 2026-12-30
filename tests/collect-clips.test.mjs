@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, test } from 'vitest';
 import {
+  buildAcceptProposalsOp,
   chapterClips,
   findOccurrences,
   isSearchablePhrase,
@@ -205,5 +206,60 @@ describe('recent videos', () => {
     ]);
     expect(rememberRange(list, 'b', 0, 1000)).toBe(list);
     expect(rememberRange(list, 'z', 0, 1000)).toBe(list);
+  });
+});
+
+describe('accepting all AI proposals', () => {
+  const proposals = [
+    { proposal_id: 'p1', in_ms: 1000, out_ms: 5000 },
+    { proposal_id: 'p2', in_ms: 8000, out_ms: 12_000 },
+  ];
+  const accept = (edits = {}, count = 0, list = proposals) =>
+    buildAcceptProposalsOp('req_1', list, edits, count);
+  const rangesOf = (result) => result.op.items.map((item) => item.user_range);
+
+  test('one operation with all proposals in their order', () => {
+    const untouched = { p1: { start: '0:01.000', end: '0:05.000' } };
+    expect(accept(untouched)).toEqual({
+      ok: true,
+      count: 2,
+      op: {
+        op: 'accept_proposal',
+        request_id: 'req_1',
+        items: [
+          { proposal_id: 'p1', user_range: null },
+          { proposal_id: 'p2', user_range: null },
+        ],
+      },
+    });
+  });
+
+  test('keeps a changed range', () => {
+    expect(rangesOf(accept({ p2: { start: '0:09.000', end: '0:09.500' } }))).toEqual([
+      null,
+      { in_ms: 9000, out_ms: 9500 },
+    ]);
+  });
+
+  test('an edit that makes no clip keeps the proposed range', () => {
+    for (const [start, end] of [
+      ['0:09.000', '0:09.499'],
+      ['0:09.000', '0:08.000'],
+      ['soon', '0:12.000'],
+      ['0:09.000', ''],
+      ['0:00.000', '30:00.001'],
+    ]) {
+      expect(rangesOf(accept({ p2: { start, end } })), `${start}-${end}`).toEqual([null, null]);
+    }
+  });
+
+  test('all or nothing on a board with too little room', () => {
+    expect(accept({}, MAX_BOARD_CLIPS - 2)).toMatchObject({ ok: true, count: 2 });
+    expect(accept({}, MAX_BOARD_CLIPS - 1)).toEqual({ ok: false, reason: 'board_full' });
+  });
+
+  test('nothing to accept', () => {
+    expect(accept({}, 0, [])).toEqual({ ok: false, reason: 'empty' });
+    expect(accept({}, MAX_BOARD_CLIPS, [])).toEqual({ ok: false, reason: 'empty' });
   });
 });

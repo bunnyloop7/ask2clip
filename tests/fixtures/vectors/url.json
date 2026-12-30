@@ -42,6 +42,16 @@
     "input": "https://x.com/user/status/20/video/2",
     "canonical": "https://x.com/i/status/20/video/2"
   },
+  { "input": "https://x.com/user/statuses/20", "canonical": "https://x.com/i/status/20" },
+  {
+    "input": "https://twitter.com/user/statuses/20/video/2",
+    "canonical": "https://x.com/i/status/20/video/2"
+  },
+  { "input": "https://x.com/user/statusess/20", "canonical": null },
+  {
+    "input": "https://youtu.be/dQw4w9WgXcQ#t=90",
+    "canonical": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+  },
   { "input": "https://x.com/user", "canonical": null },
   { "input": "https://www.youtube.com:8443/watch?v=dQw4w9WgXcQ", "canonical": null },
   { "input": "https://name@www.youtube.com/watch?v=dQw4w9WgXcQ", "canonical": null },

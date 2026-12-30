@@ -81,6 +81,11 @@ describe('several links', () => {
     expect(supportedLinks('')).toEqual([]);
   });
 
+  test('takes status and statuses of one post as one video', () => {
+    const text = 'https://x.com/user/statuses/20\nhttps://x.com/user/status/20';
+    expect(supportedLinks(text)).toEqual(['https://x.com/user/statuses/20']);
+  });
+
   test('counts more links than can be handed over', () => {
     const text = Array.from({ length: 12 }, (_, i) => `https://x.com/user/status/${i + 1}`);
     expect(supportedLinks(text.join('\n'))).toHaveLength(12);

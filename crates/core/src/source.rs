@@ -187,8 +187,10 @@ pub fn normalize_url(raw: &str, origin: UrlInputOrigin) -> Result<NormalizedUrl,
         "x.com" | "www.x.com" | "mobile.x.com" | "twitter.com" | "www.twitter.com"
         | "mobile.twitter.com" => {
             let (post_id, video_index) = match segments.as_slice() {
-                [user, "status", id] if is_x_user(user) && is_number(id) => (*id, None),
-                [user, "status", id, "video", idx]
+                [user, "status" | "statuses", id] if is_x_user(user) && is_number(id) => {
+                    (*id, None)
+                }
+                [user, "status" | "statuses", id, "video", idx]
                     if is_x_user(user) && is_number(id) && is_number(idx) =>
                 {
                     (*id, Some(*idx))
@@ -275,11 +277,19 @@ pub fn parse_time_param(raw: &str) -> Option<u64> {
     total_secs.checked_mul(1000)
 }
 
+/// The query counts first, then a `#t=` fragment.
 fn extract_youtube_time(parsed: &Url) -> Option<u64> {
     parsed
         .query_pairs()
         .find_map(|(k, v)| (k == "t" || k == "start").then(|| parse_time_param(&v)))
         .flatten()
+        .or_else(|| {
+            parsed
+                .fragment()?
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("t="))
+                .and_then(parse_time_param)
+        })
 }
 
 /// The picture that YouTube keeps at an address made from the video id, so that it can be shown
@@ -1141,6 +1151,56 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn youtube_start_time_is_read_from_the_fragment_after_the_query() {
+        for (input, start) in [
+            ("https://youtu.be/EXAMPLE0001#t=90", Some(90_000)),
+            (
+                "https://www.youtube.com/watch?v=EXAMPLE0001#t=1m30s",
+                Some(90_000),
+            ),
+            (
+                "https://www.youtube.com/shorts/EXAMPLE0001#t=1h2m3s",
+                Some(3_723_000),
+            ),
+            ("https://youtu.be/EXAMPLE0001?t=5#t=90", Some(5_000)),
+            (
+                "https://www.youtube.com/watch?v=EXAMPLE0001&start=7#t=90",
+                Some(7_000),
+            ),
+            ("https://youtu.be/EXAMPLE0001?t=bad#t=90", Some(90_000)),
+            ("https://youtu.be/EXAMPLE0001#t=bad", None),
+            ("https://youtu.be/EXAMPLE0001#top", None),
+        ] {
+            let found = normalize_url(input, UrlInputOrigin::Manual).unwrap();
+            assert_eq!(found.start_hint_ms, start, "{input}");
+            assert_eq!(
+                found.canonical_url,
+                "https://www.youtube.com/watch?v=EXAMPLE0001"
+            );
+        }
+    }
+
+    #[test]
+    fn x_statuses_paths_have_the_same_canonical_address() {
+        for (input, canonical, media_id) in [
+            (
+                "https://x.com/nasa/statuses/1234567890",
+                "https://x.com/i/status/1234567890",
+                "1234567890",
+            ),
+            (
+                "https://twitter.com/nasa/statuses/1234567890/video/2",
+                "https://x.com/i/status/1234567890/video/2",
+                "1234567890_2",
+            ),
+        ] {
+            let found = normalize_url(input, UrlInputOrigin::Manual).unwrap();
+            assert_eq!(found.canonical_url, canonical);
+            assert_eq!(found.media_id.as_deref(), Some(media_id));
+        }
+    }
 
     #[test]
     fn only_youtube_has_a_picture_before_the_lookup() {

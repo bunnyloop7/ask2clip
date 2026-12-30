@@ -66,6 +66,8 @@ export interface BoardClipsCardProps {
   onLoadProject: () => void;
   onExportFcpxml: () => void;
   onExportSrt: () => void;
+  onExportCsv: () => void;
+  onExportEdl: () => void;
   onCopyList: () => void;
   onCopyChapters: () => void;
   onCopyNotes: () => void;
@@ -107,6 +109,8 @@ export function BoardClipsCard({
   onLoadProject,
   onExportFcpxml,
   onExportSrt,
+  onExportCsv,
+  onExportEdl,
   onCopyList,
   onCopyChapters,
   onCopyNotes,
@@ -140,6 +144,8 @@ export function BoardClipsCard({
     { label: t.boardImport, onSelect: onLoadProject },
     { label: t.boardExportFcpxml, disabled: !hasClips, onSelect: onExportFcpxml },
     { label: t.boardExportSrt, disabled: !hasClips, onSelect: onExportSrt },
+    { label: t.boardExportCsv, disabled: !hasClips, onSelect: onExportCsv },
+    { label: t.boardExportEdl, disabled: !hasClips, onSelect: onExportEdl },
     { label: t.copyClipList, disabled: !hasClips, onSelect: onCopyList },
     { label: t.copyChapters, disabled: !hasClips, onSelect: onCopyChapters },
     { label: t.copyMarkdownNotes, disabled: !hasClips, onSelect: onCopyNotes },

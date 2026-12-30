@@ -402,10 +402,10 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 
 | 플랫폼 | 받는 입력 | 표준 형태 (`url`) | `media_id` | 유지하는 쿼리 |
 | --- | --- | --- | --- | --- |
-| YouTube | `www.`·`m.`·`music.youtube.com`과 `youtube.com`의 `/watch?v=`, `/shorts/`, `/live/`, `/embed/`, 그리고 `youtu.be/` | `https://www.youtube.com/watch?v=<ID>` | 11자 `[A-Za-z0-9_-]` | `t`·`start`는 초기 위치로만 읽고 URL에서는 제거 |
+| YouTube | `www.`·`m.`·`music.youtube.com`과 `youtube.com`의 `/watch?v=`, `/shorts/`, `/live/`, `/embed/`, 그리고 `youtu.be/` | `https://www.youtube.com/watch?v=<ID>` | 11자 `[A-Za-z0-9_-]` | `t`·`start`(없거나 해석하지 못하면 `#t=`)는 초기 위치로만 읽고 URL에서는 제거 |
 | TikTok | `www.tiktok.com`·`tiktok.com`·`m.tiktok.com`의 `/@<사용자>/video/<숫자>` | `https://www.tiktok.com/@<사용자>/video/<숫자>` | 숫자 | 없음 |
 | TikTok 단축 | `vm.tiktok.com/<코드>`, `vt.tiktok.com/<코드>`, `www.tiktok.com/t/<코드>` | 조회 전에는 확정할 수 없다. `yt-dlp` 조회 결과의 사용자·ID로 위 표준 형태를 만들고 다시 검증한다 | 조회 결과 | 없음 |
-| X | `x.com`·`twitter.com`과 각각의 `www.`·`mobile.`의 `/<사용자>/status/<숫자>`, `/i/status/<숫자>`, 뒤에 붙는 `/video/<n>` | `https://x.com/i/status/<숫자>`, 둘째 영상부터 `/video/<n>` | `<숫자>` 또는 `<숫자>_<n>` | 없음 |
+| X | `x.com`·`twitter.com`과 각각의 `www.`·`mobile.`의 `/<사용자>/status/<숫자>`(`statuses`도 같음), `/i/status/<숫자>`, 뒤에 붙는 `/video/<n>` | `https://x.com/i/status/<숫자>`, 둘째 영상부터 `/video/<n>` | `<숫자>` 또는 `<숫자>_<n>` | 없음 |
 
 - 시간 파라미터는 `90`, `90s`, `1h2m3s`를 읽는다. 해석하지 못하면 무시한다.
 - `http://`는 거부한다. 스킴이 없는 값은 주소창 감지 경로에서만 `https://`를 붙인다(문서 01 §4.2). 직접 입력한 값에 스킴이 없으면 위 호스트로 시작할 때만 붙인다.
@@ -452,7 +452,7 @@ IDLE → GATE_CHECK → (AWAITING_CONSENT) → REQUESTING → VALIDATING → PRO
 | `edl_apply_ops` | 공통 | `{ base_rev, ops[] }` → `{ rev, affected_clip_ids?, affected_source_ids? }` | 충돌 시 `EDL_REVISION_CONFLICT` |
 | `edl_undo` / `edl_redo` | 공통 | → `{ rev }` | |
 | `edl_export_file` / `edl_import_file` | workbench | 네이티브 파일 대화상자는 Rust가 연다 | WebView에 경로 노출 없음. 불러오기는 보드 교체 |
-| `edl_export_nle` | workbench | `{ format: fcpxml \| srt }` → `boolean` | 보드 클립을 FCPXML 타임라인 또는 0초 재매핑 `.srt` 자막으로 저장(로컬 경로 비노출) |
+| `edl_export_nle` | workbench | `{ format: fcpxml \| srt \| csv \| edl }` → `boolean` | 보드 클립을 FCPXML 타임라인, 0초 재매핑 `.srt` 자막, CSV 편집 목록(RFC 4180, LF, 수식 주입 무력화), CMX 3600 EDL(논드롭 프레임)로 저장(로컬 경로 비노출) |
 | `search_sources` | workbench | `{ request_id, queries[] }` → `Candidate[]` | Mode 0 키워드 또는 AI 검색 계획. 목록 검색이라 자막·챕터 정보가 없다(문서 03 §4.2의 후보 흐름). 썸네일은 응답 뒤에 최대 4개씩 받아 `search://thumb`로 알리고, 새 검색이 시작되면 멈춘다 |
 | `request_cancel` | 공통 | `{ request_id }` | 조회·검색 취소. 프로세스 트리까지 종료 |
 | `fetch_transcripts` | 공통 | `{ items: [{ source_key, lang? }] }` → `job_id` | 영상마다 언어가 다르므로 항목별로 지정한다. `lang`이 없으면 문서 03 §3.3 규칙으로 고른다. 일부 실패는 항목별 오류로 남긴다 |

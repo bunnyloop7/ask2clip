@@ -1,7 +1,14 @@
-import type { Chapter, Clip, ExportSettings, Source, SourceInfo } from './generated/contracts';
+import type {
+  Chapter,
+  Clip,
+  ExportSettings,
+  Proposal,
+  Source,
+  SourceInfo,
+} from './generated/contracts';
 import type { MessageCatalog } from './i18n';
 import { MAX_BOARD_CLIP_MS, MIN_CLIP_MS, sanitizeInlineText } from './review';
-import { formatClock } from './time';
+import { formatClock, parseTime } from './time';
 
 /** The limits of the board document. */
 export const MAX_BOARD_CLIPS = 200;
@@ -175,6 +182,43 @@ export function planBoardAdd(
       before_clip_id: null,
     })),
     leftOut: fresh.length - fitting.length,
+  };
+}
+
+export type AcceptProposalsPlan =
+  | { ok: true; op: Record<string, unknown>; count: number }
+  | { ok: false; reason: 'empty' | 'board_full' };
+
+/**
+ * One operation that puts all proposals on the board, so that one undo removes them. A range the
+ * user changed goes with it if it makes a clip; otherwise the proposed range is taken.
+ */
+export function buildAcceptProposalsOp(
+  requestId: string,
+  proposals: readonly Pick<Proposal, 'proposal_id' | 'in_ms' | 'out_ms'>[],
+  edits: Readonly<Record<string, { start: string; end: string }>>,
+  currentBoardCount: number,
+): AcceptProposalsPlan {
+  if (proposals.length === 0) return { ok: false, reason: 'empty' };
+  if (currentBoardCount + proposals.length > MAX_BOARD_CLIPS) {
+    return { ok: false, reason: 'board_full' };
+  }
+  const items = proposals.map(({ proposal_id, in_ms, out_ms }) => {
+    const edit = edits[proposal_id];
+    const start = edit ? parseTime(edit.start) : null;
+    const end = edit ? parseTime(edit.end) : null;
+    const isChanged =
+      start !== null &&
+      end !== null &&
+      (start !== in_ms || end !== out_ms) &&
+      end - start >= MIN_CLIP_MS &&
+      end - start <= MAX_BOARD_CLIP_MS;
+    return { proposal_id, user_range: isChanged ? { in_ms: start, out_ms: end } : null };
+  });
+  return {
+    ok: true,
+    op: { op: 'accept_proposal', request_id: requestId, items },
+    count: items.length,
   };
 }
 

@@ -8,6 +8,7 @@ import {
   type Bootstrap,
   boardBarJob,
   boardClipsInOrder,
+  buildAcceptProposalsOp,
   type Candidate,
   type ClipEdl,
   type ClipLabelContext,
@@ -1955,6 +1956,15 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     (compositeSettings.frame.aspect === '9:16' || compositeSettings.frame.aspect === '4:5');
 
   const hasRemainingCoverage = Boolean(aiResult?.coverage?.some((cov) => cov.cumulative_pct < 99));
+  const acceptAll =
+    aiResult?.kind === 'segment_proposal' && (aiResult.proposals?.length ?? 0) >= 2
+      ? buildAcceptProposalsOp(
+          aiResult.request_id,
+          aiResult.proposals ?? [],
+          proposalEdits,
+          board?.edl.clips.length ?? 0,
+        )
+      : null;
 
   /** Keeps the shown time, the loop and the parts of a long video in step with the player. */
   const followPlayback = (video: HTMLVideoElement, hasEnded = false) => {
@@ -2882,6 +2892,24 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                                 {t.aiCheckMoreTranscript}
                               </button>
                             )}
+                            {acceptAll && (
+                              <button
+                                type="button"
+                                className="btn-sm"
+                                disabled={!acceptAll.ok}
+                                onClick={() => {
+                                  if (acceptAll.ok) void applyBoardOps([acceptAll.op]);
+                                }}
+                              >
+                                {t.aiAcceptAll.replace(
+                                  '{n}',
+                                  String(aiResult.proposals?.length ?? 0),
+                                )}
+                              </button>
+                            )}
+                            {acceptAll && !acceptAll.ok && (
+                              <span className="warn">{t.aiAcceptAllBoardFull}</span>
+                            )}
                           </div>
                           {!aiResult.proposals || aiResult.proposals.length === 0 ? (
                             <p className="muted">{t.aiNoProposals}</p>
@@ -3171,6 +3199,8 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               onLoadProject: () => runFileCommand('edl_import_file'),
               onExportFcpxml: () => runFileCommand('edl_export_nle', { format: 'fcpxml' }),
               onExportSrt: () => runFileCommand('edl_export_nle', { format: 'srt' }),
+              onExportCsv: () => runFileCommand('edl_export_nle', { format: 'csv' }),
+              onExportEdl: () => runFileCommand('edl_export_nle', { format: 'edl' }),
               onCopyList: () => copyBoardText(clipListFor(clipOrder), t.clipListCopied),
               onCopyChapters: () =>
                 copyBoardText(chaptersText(listEntriesFor(clipOrder)), t.chaptersCopied),

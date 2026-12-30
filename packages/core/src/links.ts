@@ -63,7 +63,9 @@ export function canonicalVideoUrl(raw: string): string | null {
     case 'twitter.com':
     case 'www.twitter.com':
     case 'mobile.twitter.com': {
-      if (!X_USER.test(first) || second !== 'status' || !NUMBER.test(third)) return null;
+      if (!X_USER.test(first) || !['status', 'statuses'].includes(second) || !NUMBER.test(third)) {
+        return null;
+      }
       const post = `https://x.com/i/status/${third}`;
       if (parts.length === 3) return post;
       if (parts.length !== 5 || fourth !== 'video' || !NUMBER.test(fifth)) return null;

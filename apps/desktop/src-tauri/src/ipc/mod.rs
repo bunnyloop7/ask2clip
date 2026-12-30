@@ -29,7 +29,10 @@ use ask2clip_core::media_pipeline::{
     extract_preview_waveform, run_prepare_preview, run_queued_export,
 };
 use ask2clip_core::net::fetch_pinned_image_blocking;
-use ask2clip_core::nle::{generate_board_fcpxml, generate_board_srt, generate_range_srt};
+use ask2clip_core::nle::{
+    generate_board_cmx_edl, generate_board_csv, generate_board_fcpxml, generate_board_srt,
+    generate_range_srt,
+};
 use ask2clip_core::preview::MediaFile;
 use ask2clip_core::process::{CancelToken, Running};
 use ask2clip_core::source::{
@@ -1419,6 +1422,8 @@ pub async fn edl_export_file(app: AppHandle, window: WebviewWindow) -> Result<bo
 pub enum NleExportFormat {
     Fcpxml,
     Srt,
+    Csv,
+    Edl,
 }
 
 #[tauri::command]
@@ -1457,6 +1462,18 @@ pub async fn edl_export_nle(
                 }
                 (srt, state.texts().file_srt, "srt", "board.srt")
             }
+            NleExportFormat::Csv => (
+                generate_board_csv(&edl),
+                state.texts().file_csv,
+                "csv",
+                "board.csv",
+            ),
+            NleExportFormat::Edl => (
+                generate_board_cmx_edl(&edl),
+                state.texts().file_edl,
+                "edl",
+                "board.edl",
+            ),
         };
         let Some(picked) = app
             .dialog()

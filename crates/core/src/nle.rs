@@ -2,16 +2,20 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use crate::dto::{Cue, Platform};
-use crate::edl::{ClipEdl, Fps, Frame};
+use crate::edl::{Clip, ClipEdl, Fps, Frame, Source};
 use crate::time::FrameRate;
 
 pub fn format_srt_timestamp(ms: u64) -> String {
+    format_timestamp(ms, ',')
+}
+
+fn format_timestamp(ms: u64, fraction_mark: char) -> String {
     let total_secs = ms / 1000;
     let millis = ms % 1000;
     let hours = total_secs / 3600;
     let minutes = (total_secs % 3600) / 60;
     let seconds = total_secs % 60;
-    format!("{hours:02}:{minutes:02}:{seconds:02},{millis:03}")
+    format!("{hours:02}:{minutes:02}:{seconds:02}{fraction_mark}{millis:03}")
 }
 
 pub fn generate_range_srt(cues: &[Cue], in_ms: u64, out_ms: u64) -> String {
@@ -88,13 +92,150 @@ pub fn generate_board_srt(edl: &ClipEdl, transcripts: &HashMap<String, Vec<Cue>>
     out
 }
 
-pub fn generate_board_fcpxml(edl: &ClipEdl) -> String {
-    let rate = match edl.export.composite.as_ref().map(|c| c.fps) {
-        Some(Fps::Fixed { num, den }) => {
-            FrameRate::new(num, den).unwrap_or_else(|| FrameRate::new(30, 1).unwrap())
-        }
-        _ => FrameRate::new(30, 1).unwrap(),
+/// The clips in playing order with their videos.
+fn board_clips(edl: &ClipEdl) -> impl Iterator<Item = (&Clip, &Source)> {
+    edl.sequence.iter().filter_map(|clip_id| {
+        let clip = edl.clips.iter().find(|c| c.clip_id == *clip_id)?;
+        let source = edl.sources.iter().find(|s| s.source_id == clip.source_id)?;
+        Some((clip, source))
+    })
+}
+
+/// The fixed frame rate of the composite, 30 frames per second otherwise.
+fn board_rate(edl: &ClipEdl) -> FrameRate {
+    let fixed = match edl.export.composite.as_ref().map(|c| c.fps) {
+        Some(Fps::Fixed { num, den }) => FrameRate::new(num, den),
+        _ => None,
     };
+    fixed
+        .or_else(|| FrameRate::new(30, 1))
+        .expect("30 fps is an allowed rate")
+}
+
+fn clip_name<'a>(clip: &'a Clip, source: &'a Source) -> &'a str {
+    if clip.label.trim().is_empty() {
+        &source.title
+    } else {
+        &clip.label
+    }
+}
+
+/// The name under which an NLE looks for the media of a video. Never a local path.
+fn media_file_name(source: &Source) -> String {
+    let safe_id = sanitize_media_token(&source.media_id);
+    format!("{}_{safe_id}.mp4", platform_slug(source.platform))
+}
+
+/// Text on one line: line breaks become a space, other control characters are removed.
+fn one_line(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .chars()
+        .filter_map(|ch| match ch {
+            '\n' => Some(' '),
+            other => (!other.is_control()).then_some(other),
+        })
+        .collect()
+}
+
+/// RFC 4180.
+fn csv_field(text: &str) -> String {
+    if text.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text.to_owned()
+    }
+}
+
+/// A cell of text that others wrote. A spreadsheet must not run it as a formula.
+fn csv_text_cell(raw: &str) -> String {
+    let text = one_line(raw);
+    let starts_formula = |text: &str| text.trim_start().starts_with(['=', '+', '-', '@']);
+    if raw.starts_with(['\t', '\r']) || starts_formula(raw) || starts_formula(&text) {
+        csv_field(&format!("'{text}"))
+    } else {
+        csv_field(&text)
+    }
+}
+
+/// The board as an edit list for spreadsheets, one row per clip.
+pub fn generate_board_csv(edl: &ClipEdl) -> String {
+    let mut out = String::from(
+        "index,label,source_title,platform,url,in_time,out_time,duration,timeline_start,timeline_end\n",
+    );
+    let time = |ms| format_timestamp(ms, '.');
+    let mut timeline_ms = 0u64;
+    for (index, (clip, source)) in board_clips(edl).enumerate() {
+        let length = clip.out_ms.saturating_sub(clip.in_ms);
+        let end = timeline_ms.saturating_add(length);
+        let _ = writeln!(
+            out,
+            "{},{},{},{},{},{},{},{},{},{}",
+            index + 1,
+            csv_text_cell(&clip.label),
+            csv_text_cell(&source.title),
+            platform_slug(source.platform),
+            csv_field(&source.url),
+            time(clip.in_ms),
+            time(clip.out_ms),
+            time(length),
+            time(timeline_ms),
+            time(end),
+        );
+        timeline_ms = end;
+    }
+    out
+}
+
+/// Non-drop-frame `HH:MM:SS:FF`. A rate such as 29.97 counts with the next whole number.
+fn timecode(frames: u64, rate: FrameRate) -> String {
+    let base = u64::from(rate.num().div_ceil(rate.den()));
+    let secs = frames / base;
+    format!(
+        "{:02}:{:02}:{:02}:{:02}",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60,
+        frames % base
+    )
+}
+
+/// The board as a CMX 3600 edit decision list. Every video has its own reel.
+pub fn generate_board_cmx_edl(edl: &ClipEdl) -> String {
+    let rate = board_rate(edl);
+    let mut out = format!("TITLE: {}\nFCM: NON-DROP FRAME\n", one_line(&edl.edl_id));
+    let mut reels: Vec<&str> = Vec::new();
+    let mut record = 0u64;
+    for (index, (clip, source)) in board_clips(edl).enumerate() {
+        let id = source.source_id.as_str();
+        let reel = reels
+            .iter()
+            .position(|seen| *seen == id)
+            .unwrap_or_else(|| {
+                reels.push(id);
+                reels.len() - 1
+            });
+        let reel = format!("SRC{:03}", reel + 1);
+        let start = ms_to_frames_floor(clip.in_ms, rate);
+        let length = rate.frames(clip.out_ms.saturating_sub(clip.in_ms));
+        let end = record.saturating_add(length);
+        let _ = writeln!(
+            out,
+            "{:03}  {reel:<8} V     C        {} {} {} {}\n* FROM CLIP NAME: {}\n* SOURCE FILE: {}",
+            index + 1,
+            timecode(start, rate),
+            timecode(start.saturating_add(length), rate),
+            timecode(record, rate),
+            timecode(end, rate),
+            one_line(clip_name(clip, source)),
+            media_file_name(source),
+        );
+        record = end;
+    }
+    out
+}
+
+pub fn generate_board_fcpxml(edl: &ClipEdl) -> String {
+    let rate = board_rate(edl);
     let (width, height) = match edl.export.composite.as_ref().map(|c| c.frame) {
         Some(Frame::Fixed { width, height, .. }) => (width, height),
         _ => (1920, 1080),
@@ -124,14 +265,11 @@ pub fn generate_board_fcpxml(edl: &ClipEdl) -> String {
         };
         let start_frames = ms_to_frames_floor(clip.in_ms, rate);
         let dur_frames = rate.frames(clip.out_ms.saturating_sub(clip.in_ms));
-        let label = if clip.label.trim().is_empty() {
-            edl.sources
-                .iter()
-                .find(|s| s.source_id == clip.source_id)
-                .map_or(clip.clip_id.as_str(), |s| s.title.as_str())
-        } else {
-            clip.label.as_str()
-        };
+        let label = edl
+            .sources
+            .iter()
+            .find(|s| s.source_id == clip.source_id)
+            .map_or(clip.clip_id.as_str(), |s| clip_name(clip, s));
         let _ = writeln!(
             spine_xml,
             "            <asset-clip ref=\"{asset_ref}\" name=\"{}\" offset=\"{}\" start=\"{}\" duration=\"{}\" format=\"r1\" tcFormat=\"NDF\"/>",
@@ -152,8 +290,7 @@ pub fn generate_board_fcpxml(edl: &ClipEdl) -> String {
     );
     for (r_id, src) in used_sources {
         let dur_frames = rate.frames(src.duration_ms);
-        let safe_id = sanitize_media_token(&src.media_id);
-        let rel_media = format!("{}_{safe_id}.mp4", platform_slug(src.platform));
+        let rel_media = media_file_name(src);
         let _ = writeln!(
             resources_xml,
             "    <asset id=\"{r_id}\" name=\"{}\" start=\"0s\" duration=\"{}\" hasVideo=\"1\" hasAudio=\"1\" format=\"r1\">\n      <media-rep kind=\"original-media\" src=\"{}\"/>\n    </asset>",
@@ -353,5 +490,116 @@ mod tests {
         assert!(!xml.contains("file:///"));
         assert_eq!(sanitize_media_token("../../evil:name?"), "______evil_name_");
         assert_eq!(sanitize_media_token("///"), "clip");
+    }
+
+    fn with_fps(mut edl: ClipEdl, fps: Fps) -> ClipEdl {
+        edl.export.composite.as_mut().unwrap().fps = fps;
+        edl
+    }
+
+    #[test]
+    fn board_csv_quotes_fields_and_accumulates_the_timeline() {
+        let mut edl = sample_edl();
+        edl.clips[0].label = "Intro, \"one\"".into();
+        edl.clips[1].label = "two\r\nlines\0\u{7}".into();
+        edl.sources[0].title = "Talk, \"Demo\"".into();
+        let row = "youtube,https://www.youtube.com/watch?v=EXAMPLE0001";
+        assert_eq!(
+            generate_board_csv(&edl),
+            format!(
+                "index,label,source_title,platform,url,in_time,out_time,duration,timeline_start,timeline_end\n\
+                 1,\"Intro, \"\"one\"\"\",\"Talk, \"\"Demo\"\"\",{row},00:00:10.000,00:00:15.000,00:00:05.000,00:00:00.000,00:00:05.000\n\
+                 2,two lines,\"Talk, \"\"Demo\"\"\",{row},00:00:30.000,00:00:34.000,00:00:04.000,00:00:05.000,00:00:09.000\n"
+            )
+        );
+        assert_eq!(csv_field("a\nb"), "\"a\nb\"");
+        assert_eq!(csv_field("a\rb"), "\"a\rb\"");
+        assert_eq!(csv_field("plain"), "plain");
+    }
+
+    #[test]
+    fn board_csv_neutralizes_spreadsheet_formulas() {
+        for (raw, cell) in [
+            ("=SUM(A1)", "'=SUM(A1)"),
+            ("+1", "'+1"),
+            ("-1", "'-1"),
+            ("@cmd", "'@cmd"),
+            ("  =1", "'  =1"),
+            ("\t1", "'1"),
+            ("\r1", "'1"),
+            ("\0=1", "'=1"),
+            ("\n=1", "' =1"),
+            (
+                "=HYPERLINK(\"u\",\"n\")",
+                "\"'=HYPERLINK(\"\"u\"\",\"\"n\"\")\"",
+            ),
+            ("a=1", "a=1"),
+        ] {
+            assert_eq!(csv_text_cell(raw), cell, "{raw:?}");
+        }
+        let mut edl = sample_edl();
+        edl.clips[0].label = "=SUM(A1)".into();
+        edl.sources[0].title = "@title".into();
+        assert!(generate_board_csv(&edl).contains("1,'=SUM(A1),'@title,youtube,"));
+    }
+
+    #[test]
+    fn board_cmx_edl_numbers_reels_and_counts_frames() {
+        let edl = with_fps(sample_edl(), Fps::Fixed { num: 24, den: 1 });
+        assert_eq!(
+            generate_board_cmx_edl(&edl),
+            "TITLE: edl_TEST01\n\
+             FCM: NON-DROP FRAME\n\
+             001  SRC001   V     C        00:00:10:00 00:00:15:00 00:00:00:00 00:00:05:00\n\
+             * FROM CLIP NAME: Intro <1>\n\
+             * SOURCE FILE: youtube_EXAMPLE0001.mp4\n\
+             002  SRC001   V     C        00:00:30:00 00:00:34:00 00:00:05:00 00:00:09:00\n\
+             * FROM CLIP NAME: Wrap\n\
+             * SOURCE FILE: youtube_EXAMPLE0001.mp4\n"
+        );
+
+        // 29.97 frames per second are counted with a base of 30, without dropped numbers.
+        let ntsc = generate_board_cmx_edl(&sample_edl());
+        assert!(ntsc.contains("00:00:09:29 00:00:14:29 00:00:00:00 00:00:05:00"));
+        assert!(ntsc.contains("00:00:29:29 00:00:33:29 00:00:05:00 00:00:09:00"));
+
+        let thirty = generate_board_cmx_edl(&with_fps(sample_edl(), Fps::MatchFirstClip));
+        assert!(thirty.contains("00:00:10:00 00:00:15:00 00:00:00:00 00:00:05:00"));
+
+        let mut late = with_fps(sample_edl(), Fps::Fixed { num: 24, den: 1 });
+        late.sources[0].duration_ms = 4_000_000;
+        late.clips[0].in_ms = 3_661_500;
+        late.clips[0].out_ms = 3_666_500;
+        assert!(generate_board_cmx_edl(&late).contains("01:01:01:12 01:01:06:12"));
+    }
+
+    #[test]
+    fn board_exports_name_each_source_once_and_hold_no_local_path() {
+        let mut edl = sample_edl();
+        let mut second = edl.sources[0].clone();
+        second.source_id = "src_2".into();
+        second.platform = Platform::X;
+        second.media_id = "20_2".into();
+        second.url = "https://x.com/i/status/20/video/2".into();
+        second.title = "Second\nsource".into();
+        edl.sources.push(second);
+        let mut third = edl.clips[0].clone();
+        third.clip_id = "clp_3".into();
+        third.source_id = "src_2".into();
+        third.label = "  ".into();
+        edl.clips.push(third);
+        edl.sequence = vec!["clp_3".into(), "clp_1".into(), "clp_3".into()];
+
+        let cmx = generate_board_cmx_edl(&edl);
+        assert!(cmx.contains("001  SRC001   V"));
+        assert!(cmx.contains("002  SRC002   V"));
+        assert!(cmx.contains("003  SRC001   V"));
+        assert!(cmx.contains("* FROM CLIP NAME: Second source\n* SOURCE FILE: x_20_2.mp4\n"));
+        let csv = generate_board_csv(&edl);
+        assert!(csv.contains("1,  ,Second source,x,https://x.com/i/status/20/video/2,"));
+        for text in [cmx, csv] {
+            assert!(!text.contains("file:") && !text.contains('\r'));
+            assert!(!text.contains("/Users/") && !text.contains(":\\"));
+        }
     }
 }

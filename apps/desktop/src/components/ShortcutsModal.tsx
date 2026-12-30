@@ -80,7 +80,10 @@ export function ShortcutsModal({
     { keys: 'M', label: t.shortcutToggleMute },
     { keys: '= / - / 0', label: t.shortcutZoomTimeline },
     ...(scope === 'quick'
-      ? [{ keys: 'Home / End', label: t.shortcutSeekBounds }]
+      ? [
+          { keys: 'Home / End', label: t.shortcutSeekBounds },
+          { keys: 'H', label: t.shortcutHeatmapPeak },
+        ]
       : [{ keys: 'Shift+Space', label: t.playBoardBtn }]),
   ];
 

@@ -45,6 +45,7 @@ export type ShortcutAction =
   | { kind: 'toggle_mute' }
   | { kind: 'seek_bound'; to: 'start' | 'end' }
   | { kind: 'zoom_timeline'; mode: 'in' | 'out' | 'reset' }
+  | { kind: 'jump_heatmap_peak' }
   | { kind: 'toggle_shortcuts_help' };
 
 export function resolveShortcut(
@@ -188,6 +189,10 @@ export function resolveShortcut(
       return scope === 'workbench' ? { kind: 'split_clip' } : null;
     case 'KeyM':
       return { kind: 'toggle_mute' };
+    case 'KeyH':
+      return scope === 'quick' && input.targetKind !== 'interactive'
+        ? { kind: 'jump_heatmap_peak' }
+        : null;
     case 'Equal':
       return zoom('in');
     case 'Minus':

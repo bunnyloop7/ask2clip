@@ -1042,3 +1042,30 @@ describe('copying the transcript', () => {
     expect(formatTranscriptText([])).toBe('');
   });
 });
+
+describe('heatmap peak key', () => {
+  const key = (more = {}, scope = 'quick', os = 'windows') =>
+    resolveShortcut({ ...baseKey, code: 'KeyH', ...more }, scope, os);
+
+  test('H jumps to a peak in the quick view only', () => {
+    for (const os of ['windows', 'macos']) {
+      expect(key({}, 'quick', os)).toEqual({ kind: 'jump_heatmap_peak' });
+      expect(key({}, 'workbench', os)).toBeNull();
+    }
+  });
+
+  test('not while typing, composing or on a control, and not with a modifier', () => {
+    for (const blocked of [
+      { isComposing: true },
+      { keyCode: 229 },
+      { targetKind: 'text_input' },
+      { targetKind: 'interactive' },
+      { shiftKey: true },
+      { ctrlKey: true },
+      { metaKey: true },
+      { altKey: true },
+    ]) {
+      expect(key(blocked)).toBeNull();
+    }
+  });
+});

@@ -1169,6 +1169,16 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     seekTo(edge === 'in' ? next.inMs : next.outMs);
   };
 
+  const jumpPeak = useCallback(
+    (direction: -1 | 1) => {
+      if (!source?.heatmap) return;
+      const peak = nextHeatmapPeak(source.heatmap, currentMs, direction);
+      if (!peak) return;
+      seekTo(peak.start_ms);
+    },
+    [currentMs, seekTo, source],
+  );
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (showShortcuts) return;
@@ -1268,6 +1278,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         case 'zoom_timeline':
           timelineRef.current?.zoom(action.mode);
           break;
+        case 'jump_heatmap_peak':
+          jumpPeak(1);
+          break;
         case 'export_now':
           if (canExportClip) void startExport(false);
           break;
@@ -1300,6 +1313,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     hideQuick,
     inMs,
     isVideo,
+    jumpPeak,
     nudge,
     outMs,
     playerVolume.toggleMute,
@@ -1325,13 +1339,6 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     if (!text) return;
     await navigator.clipboard.writeText(text);
     setNotice({ text: t.citationCopied });
-  };
-
-  const jumpPeak = (direction: -1 | 1) => {
-    if (!source?.heatmap) return;
-    const peak = nextHeatmapPeak(source.heatmap, currentMs, direction);
-    if (!peak) return;
-    seekTo(peak.start_ms);
   };
 
   const timelineMarkers: TimelineProposalMarker[] = useMemo(
@@ -2015,7 +2022,12 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 <button type="button" className="pill-btn" onClick={() => jumpPeak(-1)}>
                   {t.prevPeak}
                 </button>
-                <button type="button" className="pill-btn" onClick={() => jumpPeak(1)}>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  title={`${t.nextPeak} (H)`}
+                  onClick={() => jumpPeak(1)}
+                >
                   {t.nextPeak}
                 </button>
               </>
