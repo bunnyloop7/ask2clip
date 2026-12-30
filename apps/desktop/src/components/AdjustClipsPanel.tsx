@@ -3,12 +3,15 @@ import {
   adjustableClips,
   adjustSummary,
   type ClipEdl,
+  type ClipLabelContext,
   formatClock,
   MAX_CLIP_LABEL_CHARS,
   type MessageCatalog,
   parseTime,
   parseTimeShift,
+  planAutoLabel,
   planBatchLabel,
+  planDeduplicate,
   planFit,
   planInvert,
   planJoin,
@@ -20,6 +23,7 @@ export interface AdjustClipsPanelProps {
   t: MessageCatalog;
   edl: ClipEdl;
   selectedIds: readonly string[];
+  labelContext: Readonly<Record<string, ClipLabelContext>>;
   /** `false` if the board has not changed. */
   onApply: (plan: AdjustPlan) => Promise<boolean>;
   onClose: () => void;
@@ -30,7 +34,14 @@ const LENGTH_PRESETS_MS = [30_000, 60_000, 180_000];
 /** An empty field moves nothing. `null`: the text is not a change of a time. */
 const shiftOf = (text: string) => (text.trim() ? parseTimeShift(text) : 0);
 
-export function AdjustClipsPanel({ t, edl, selectedIds, onApply, onClose }: AdjustClipsPanelProps) {
+export function AdjustClipsPanel({
+  t,
+  edl,
+  selectedIds,
+  labelContext,
+  onApply,
+  onClose,
+}: AdjustClipsPanelProps) {
   const [startText, setStartText] = useState('');
   const [endText, setEndText] = useState('');
   const [lengthText, setLengthText] = useState('');
@@ -131,6 +142,28 @@ export function AdjustClipsPanel({ t, edl, selectedIds, onApply, onClose }: Adju
     // A function, so that a `$` in the label stays as it is.
     return message.replace('{n}', String(changed)).replace('{sample}', () => sample);
   };
+
+  const autoLabels = useMemo(() => planAutoLabel(clips, labelContext), [clips, labelContext]);
+  const autoLabelPlan: AdjustPlan = { ...labelPlan, ...autoLabels };
+  const duplicates = useMemo(() => planDeduplicate(clips), [clips]);
+  const dedupePlan: AdjustPlan = {
+    ...labelPlan,
+    ops: duplicates.ops,
+    changed: duplicates.removed,
+    beforeMs: clips.reduce(
+      (sum, clip) => (clip.isChosen ? sum + clip.out_ms - clip.in_ms : sum),
+      0,
+    ),
+    afterMs: clips.reduce(
+      (sum, clip) =>
+        clip.isChosen && !duplicates.ops.some((op) => op.clip_id === clip.id)
+          ? sum + clip.out_ms - clip.in_ms
+          : sum,
+      0,
+    ),
+  };
+  const countText = (n: number, none: string, one: string, many: string) =>
+    n === 0 ? none : n === 1 ? one : many.replace('{n}', String(n));
 
   const apply = async (event: React.FormEvent, plan: AdjustPlan | null, after?: () => void) => {
     event.preventDefault();
@@ -301,6 +334,24 @@ export function AdjustClipsPanel({ t, edl, selectedIds, onApply, onClose }: Adju
             {labelPreview()}
           </p>
         </fieldset>
+      </form>
+
+      <form onSubmit={(event) => void apply(event, autoLabelPlan)}>
+        <button type="submit" className="btn-sm" disabled={!canApply(autoLabelPlan)}>
+          {t.autoLabelBtn}
+        </button>
+        <p className="muted adjust-preview" aria-live="polite">
+          {countText(autoLabels.changed, t.autoLabelNone, t.autoLabelOne, t.autoLabelMany)}
+        </p>
+      </form>
+
+      <form onSubmit={(event) => void apply(event, dedupePlan)}>
+        <button type="submit" className="btn-sm" disabled={!canApply(dedupePlan)}>
+          {t.dedupeBtn}
+        </button>
+        <p className="muted adjust-preview" aria-live="polite">
+          {countText(duplicates.removed, t.dedupeNone, t.dedupeOne, t.dedupeMany)}
+        </p>
       </form>
 
       <form onSubmit={(event) => void apply(event, invertPlan)}>

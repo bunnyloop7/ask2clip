@@ -10,7 +10,9 @@ import {
   messagesFor,
   outsideRangeClips,
   parseTimeShift,
+  planAutoLabel,
   planBatchLabel,
+  planDeduplicate,
   planFit,
   planInvert,
   planJoin,
@@ -683,5 +685,106 @@ describe('a label for many clips', () => {
   test('leaves the clips that are not selected, and numbers only the selected ones', () => {
     const plan = planBatchLabel(clipsOf(edl, ['a', 'c']), 'Cut', true);
     expect(labels(plan)).toEqual(['Cut 1', '', 'Cut 2']);
+  });
+});
+
+describe('filling blank labels', () => {
+  const chapter = (start_ms, end_ms, title) => ({ start_ms, end_ms, title });
+  const cue = (start_ms, end_ms, text) => ({ start_ms, end_ms, text });
+
+  test('takes the chapter with the largest overlap, before the transcript', () => {
+    const edl = board([['a', 'v', 8_000, 20_000]]);
+    const found = planAutoLabel(clipsOf(edl), {
+      v: {
+        chapters: [chapter(0, 10_000, 'Intro'), chapter(10_000, 40_000, ' Main\n point ')],
+        cues: [cue(8_000, 12_000, 'spoken')],
+      },
+    });
+    expect(found.ops).toEqual([{ op: 'set_clip_label', clip_id: 'a', label: 'Main point' }]);
+    expect([found.changed, found.sampleFirst, found.sampleLast]).toEqual([
+      1,
+      'Main point',
+      'Main point',
+    ]);
+    apply(edl, found);
+  });
+
+  test('falls back to the overlapping cues where no chapter title helps', () => {
+    const edl = board([['a', 'v', 1_000, 5_000]]);
+    const found = planAutoLabel(clipsOf(edl), {
+      v: {
+        chapters: [chapter(0, 10_000, '  ')],
+        cues: [cue(0, 1_000, 'before'), cue(1_000, 3_000, 'one\ntwo'), cue(3_000, 9_000, 'three')],
+      },
+    });
+    expect(found.ops[0].label).toBe('one two three');
+  });
+
+  test('cuts a long transcript at a word, within 80 characters', () => {
+    const edl = board([['a', 'v', 0, 5_000]]);
+    const text = 'wonderful '.repeat(20);
+    const { ops } = planAutoLabel(clipsOf(edl), { v: { cues: [cue(0, 5_000, text)] } });
+    expect(ops[0].label).toBe(`${'wonderful '.repeat(8).trim()}\u2026`);
+    expect(ops[0].label.length).toBeLessThanOrEqual(80);
+  });
+
+  test('keeps a chapter title within the limit of a label', () => {
+    const edl = board([['a', 'v', 0, 5_000]]);
+    const context = { v: { chapters: [chapter(0, 5_000, 'x'.repeat(200))] } };
+    const { ops } = planAutoLabel(clipsOf(edl), context);
+    expect(ops[0].label).toHaveLength(MAX_CLIP_LABEL_CHARS);
+  });
+
+  test('never overwrites a label and only changes the chosen clips', () => {
+    const edl = board([
+      ['a', 'v', 0, 5_000, 'mine'],
+      ['b', 'v', 0, 5_000],
+      ['c', 'v', 0, 5_000, '  '],
+      ['d', 'v', 0, 5_000],
+    ]);
+    const context = { v: { chapters: [chapter(0, 5_000, 'Intro')] } };
+    const found = planAutoLabel(clipsOf(edl, ['a', 'c', 'd']), context);
+    expect(found.ops.map((op) => op.clip_id)).toEqual(['c', 'd']);
+  });
+
+  test('does nothing without chapters or cues', () => {
+    const edl = board([
+      ['a', 'v', 0, 5_000],
+      ['b', 'w', 0, 5_000],
+    ]);
+    const found = planAutoLabel(clipsOf(edl), { v: { cues: [cue(5_000, 6_000, 'after')] } });
+    expect(found).toEqual({ ops: [], changed: 0, sampleFirst: '', sampleLast: '' });
+  });
+});
+
+describe('removing duplicate clips', () => {
+  test('keeps the first of each exact range of a video', () => {
+    const edl = board([
+      ['a', 'v', 0, 5_000],
+      ['b', 'v', 0, 5_000, 'other label'],
+      ['c', 'v', 0, 6_000],
+      ['d', 'w', 0, 5_000],
+      ['e', 'v', 0, 5_000],
+    ]);
+    const found = planDeduplicate(clipsOf(edl));
+    expect(found).toEqual({
+      ops: [
+        { op: 'remove_clip', clip_id: 'b' },
+        { op: 'remove_clip', clip_id: 'e' },
+      ],
+      removed: 2,
+    });
+    apply(edl, found);
+  });
+
+  test('only looks at the chosen clips', () => {
+    const edl = board([
+      ['a', 'v', 0, 5_000],
+      ['b', 'v', 0, 5_000],
+      ['c', 'v', 0, 5_000],
+    ]);
+    expect(planDeduplicate(clipsOf(edl, ['b', 'c'])).ops).toEqual([
+      { op: 'remove_clip', clip_id: 'c' },
+    ]);
   });
 });

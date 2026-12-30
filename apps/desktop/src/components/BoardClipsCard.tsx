@@ -1,6 +1,7 @@
 import {
   type AdjustPlan,
   type ClipEdl,
+  type ClipLabelContext,
   formatClock,
   formatTime,
   type MessageCatalog,
@@ -30,6 +31,8 @@ export interface BoardClipsCardProps {
   os: Os;
   t: MessageCatalog;
   edl: ClipEdl | null;
+  /** By source id, for filling blank labels. */
+  labelContext: Readonly<Record<string, ClipLabelContext>>;
   totalMs: number;
   /** Where playing the board stands, or `null` while it does not play. */
   run: { index: number; count: number } | null;
@@ -64,6 +67,8 @@ export interface BoardClipsCardProps {
   onExportFcpxml: () => void;
   onExportSrt: () => void;
   onCopyList: () => void;
+  onCopyChapters: () => void;
+  onCopyNotes: () => void;
 }
 
 /** The clips of the board. In a wide window only the list scrolls. */
@@ -71,6 +76,7 @@ export function BoardClipsCard({
   os,
   t,
   edl,
+  labelContext,
   totalMs,
   run,
   chosenIds,
@@ -102,6 +108,8 @@ export function BoardClipsCard({
   onExportFcpxml,
   onExportSrt,
   onCopyList,
+  onCopyChapters,
+  onCopyNotes,
 }: BoardClipsCardProps) {
   const sequence = edl?.sequence ?? [];
   const hasClips = sequence.length > 0;
@@ -133,6 +141,8 @@ export function BoardClipsCard({
     { label: t.boardExportFcpxml, disabled: !hasClips, onSelect: onExportFcpxml },
     { label: t.boardExportSrt, disabled: !hasClips, onSelect: onExportSrt },
     { label: t.copyClipList, disabled: !hasClips, onSelect: onCopyList },
+    { label: t.copyChapters, disabled: !hasClips, onSelect: onCopyChapters },
+    { label: t.copyMarkdownNotes, disabled: !hasClips, onSelect: onCopyNotes },
     { label: t.sortBySource, disabled: !hasClips, isSeparated: true, onSelect: onSort },
     {
       label: t.clearBoard,
@@ -209,6 +219,7 @@ export function BoardClipsCard({
               t={t}
               edl={edl}
               selectedIds={chosenIds}
+              labelContext={labelContext}
               onApply={onAdjust}
               onClose={closeAdjust}
             />

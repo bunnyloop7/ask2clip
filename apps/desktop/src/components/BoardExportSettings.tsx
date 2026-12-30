@@ -1,9 +1,12 @@
 import {
   type Aspect,
+  boardExportPreflight,
   boardExportSummary,
   buildFixedFrame,
+  type ClipEdl,
   type Cut,
   describeCompositeOutput,
+  type ExportPreflightWarning,
   type ExportSettings,
   type Fit,
   FPS_PRESETS,
@@ -11,10 +14,31 @@ import {
   type MessageCatalog,
   type Quality,
   SHORT_EDGE_PRESETS,
+  type SourceInfo,
 } from '@ask2clip/core';
+
+function warningText(warning: ExportPreflightWarning, t: MessageCatalog): string {
+  const counted = (count: number, one: string, many: string) =>
+    count === 1 ? one : many.replace('{n}', String(count));
+  switch (warning.kind) {
+    case 'upscale':
+      return t.preflightUpscale
+        .replace('{from}', String(warning.lowestEdge))
+        .replace('{to}', String(warning.targetEdge));
+    case 'login_full_download':
+      return counted(warning.count, t.preflightLoginOne, t.preflightLoginMany);
+    case 'crop_center_clipping':
+      return t.preflightCrop;
+    case 'fast_mkv':
+      return counted(warning.count, t.preflightMkvOne, t.preflightMkvMany);
+  }
+}
 
 export interface BoardExportSettingsProps {
   t: MessageCatalog;
+  edl: ClipEdl;
+  /** The videos that were looked up, by source key. */
+  probedByKey: Readonly<Record<string, SourceInfo>>;
   value: ExportSettings;
   clipCount: number;
   totalMs: number;
@@ -27,6 +51,8 @@ export interface BoardExportSettingsProps {
 /** The mode stays in sight. The rest is folded away behind a line that says what will happen. */
 export function BoardExportSettings({
   t,
+  edl,
+  probedByKey,
   value,
   clipCount,
   totalMs,
@@ -49,6 +75,8 @@ export function BoardExportSettings({
         container: 'mp4',
       },
     });
+
+  const warnings = boardExportPreflight(edl, probedByKey);
 
   return (
     <section className="card">
@@ -294,6 +322,14 @@ export function BoardExportSettings({
               {t.outputSpecPreview}:{' '}
               {describeCompositeOutput(value.composite, t, firstClipSourceEdge)}
             </p>
+          )}
+
+          {warnings.length > 0 && (
+            <ul className="muted">
+              {warnings.map((warning) => (
+                <li key={warning.kind}>{warningText(warning, t)}</li>
+              ))}
+            </ul>
           )}
         </div>
       </details>

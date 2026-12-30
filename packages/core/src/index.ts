@@ -6,6 +6,7 @@ export * from './errors';
 export * from './errors/qc';
 export * from './estimate';
 export * from './export-bar';
+export * from './export-preflight';
 export type * from './generated/contracts';
 export * from './geometry';
 export * from './i18n';

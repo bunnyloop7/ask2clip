@@ -1,8 +1,15 @@
 /** Changing many clips of the board at once. One `edl_apply_ops` call, so one undo. */
 import { boardClipParts, MAX_BOARD_CLIPS, MAX_CLIP_LABEL_CHARS } from './board';
-import type { Clip, ClipEdl, Source } from './generated/contracts';
+import type { Chapter, Clip, ClipEdl, Cue, Source } from './generated/contracts';
 import type { MessageCatalog } from './i18n';
-import { MAX_BOARD_CLIP_MS, MIN_CLIP_MS, sanitizeInlineText } from './review';
+import {
+  joinLines,
+  MAX_BOARD_CLIP_MS,
+  MIN_CLIP_MS,
+  overlapMs,
+  sanitizeInlineText,
+  truncateAtWord,
+} from './review';
 import { formatTime } from './time';
 
 /** Clips of one video that are this close are one moment. */
@@ -297,6 +304,75 @@ export function planBatchLabel(
     sampleFirst: changes[0]?.label ?? '',
     sampleLast: changes.at(-1)?.label ?? '',
   };
+}
+
+/** A label that was taken from the transcript is this long at most. */
+const MAX_CUE_LABEL_CHARS = 80;
+
+/** What is known about a video without asking for it. */
+export interface ClipLabelContext {
+  chapters?: readonly Chapter[];
+  cues?: readonly Cue[];
+}
+
+/** The title of the chapter that shares most with the clip, or else what is said in it. */
+function foundLabel(clip: AdjustClip, context: ClipLabelContext | undefined): string {
+  const { in_ms, out_ms } = clip;
+  let chapter: Chapter | undefined;
+  let most = 0;
+  for (const candidate of context?.chapters ?? []) {
+    const shared = overlapMs(candidate, in_ms, out_ms);
+    if (shared > most) {
+      chapter = candidate;
+      most = shared;
+    }
+  }
+  const title = sanitizeInlineText(chapter?.title ?? '');
+  // As the board keeps it: it cuts off by code points and drops a space at the end.
+  if (title) return Array.from(title).slice(0, MAX_CLIP_LABEL_CHARS).join('').trimEnd();
+  const lines = (context?.cues ?? [])
+    .filter((cue) => overlapMs(cue, in_ms, out_ms) > 0)
+    .flatMap((cue) => cue.text.split(/[\r\n]+/))
+    .map(sanitizeInlineText);
+  return truncateAtWord(joinLines(lines), MAX_CUE_LABEL_CHARS);
+}
+
+/** Chosen clips without a label get one from their video. A label that is there stays. */
+export function planAutoLabel(
+  clips: readonly AdjustClip[],
+  contextBySourceId: Readonly<Record<string, ClipLabelContext>>,
+): BatchLabelPlan {
+  const changes = clips
+    .filter((clip) => clip.isChosen && clip.label.trim() === '')
+    .flatMap((clip) => {
+      const label = foundLabel(clip, contextBySourceId[clip.sourceId]);
+      return label ? [{ op: 'set_clip_label', clip_id: clip.id, label }] : [];
+    });
+  return {
+    ops: changes,
+    changed: changes.length,
+    sampleFirst: changes[0]?.label ?? '',
+    sampleLast: changes.at(-1)?.label ?? '',
+  };
+}
+
+export interface DeduplicatePlan {
+  /** For one `edl_apply_ops` call. */
+  ops: Record<string, unknown>[];
+  removed: number;
+}
+
+/** Of chosen clips with the same video and range, only the first on the board stays. */
+export function planDeduplicate(clips: readonly AdjustClip[]): DeduplicatePlan {
+  const seen = new Set<string>();
+  const ops: Record<string, unknown>[] = [];
+  for (const clip of clips) {
+    if (!clip.isChosen) continue;
+    const key = JSON.stringify([clip.sourceId, clip.in_ms, clip.out_ms]);
+    if (seen.has(key)) ops.push({ op: 'remove_clip', clip_id: clip.id });
+    else seen.add(key);
+  }
+  return { ops, removed: ops.length };
 }
 
 /** `1:00` or `1:12.5`: fractions only where there are some. */

@@ -177,18 +177,20 @@ export function joinLines(lines: readonly string[]): string {
   return text;
 }
 
-function truncateAtWord(text: string): string {
-  if (text.length <= MAX_QUOTE_CHARS) return text;
+export function truncateAtWord(text: string, maxChars = MAX_QUOTE_CHARS): string {
+  if (text.length <= maxChars) return text;
   let kept = '';
   for (const { segment } of new Intl.Segmenter(undefined, { granularity: 'word' }).segment(text)) {
-    if (kept.length + segment.length >= MAX_QUOTE_CHARS) break;
+    if (kept.length + segment.length >= maxChars) break;
     kept += segment;
   }
   // A single word can be longer than all of the limit.
-  return `${kept.trimEnd() || text.slice(0, MAX_QUOTE_CHARS - 1)}\u2026`;
+  // Without the first half of a pair that the cut has split.
+  const start = () => text.slice(0, maxChars - 1).replace(/[\ud800-\udbff]$/, '');
+  return `${kept.trimEnd() || start()}\u2026`;
 }
 
-function overlapMs(span: TimeSpan, inMs: number, outMs: number): number {
+export function overlapMs(span: TimeSpan, inMs: number, outMs: number): number {
   return Math.max(0, Math.min(span.end_ms, outMs) - Math.max(span.start_ms, inMs));
 }
 

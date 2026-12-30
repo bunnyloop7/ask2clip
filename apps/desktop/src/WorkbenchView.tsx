@@ -10,11 +10,13 @@ import {
   boardClipsInOrder,
   type Candidate,
   type ClipEdl,
+  type ClipLabelContext,
   type ClipPick,
   type ClipSelection,
   type ClipStep,
   canonicalVideoUrl,
   chapterClips,
+  chaptersText,
   clampClipRange,
   clipAfterRemoval,
   clipListEntries,
@@ -35,6 +37,7 @@ import {
   loopPositionMs,
   MAX_BOARD_CLIP_MS,
   MAX_BOARD_CLIPS,
+  markdownNotesText,
   messagesFor,
   moveBlockOps,
   NEXT_PREVIEW_LEAD_MS,
@@ -1598,6 +1601,19 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     setTypedClipRange(next.inMs, next.outMs);
   };
 
+  /** Only what is already here: looked up chapters and the captions of the open video. */
+  const labelContext = useMemo(() => {
+    const context: Record<string, ClipLabelContext> = {};
+    for (const source of board?.edl.sources ?? []) {
+      const sourceKey = `${source.platform}:${source.media_id}`;
+      context[source.source_id] = {
+        chapters: probedMap[sourceKey]?.chapters,
+        cues: sourceKey === selectedSourceKey ? cues : undefined,
+      };
+    }
+    return context;
+  }, [board, probedMap, selectedSourceKey, cues]);
+
   const clipOrder = board?.edl.sequence ?? NO_IDS;
   const clipById = useMemo(
     () => new Map((board?.edl.clips ?? []).map((clip) => [clip.clip_id, clip])),
@@ -1858,16 +1874,17 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     [],
   );
 
-  const clipListFor = (clipIds: readonly string[]): string => {
-    if (!board) return '';
+  const listEntriesFor = (clipIds: readonly string[]) => {
+    if (!board) return [];
     const channelOf = (sourceKey: string) =>
       probedMap[sourceKey]?.channel ?? candidates.find((c) => c.source_key === sourceKey)?.channel;
-    return clipListText(clipListEntries(board.edl, clipIds, channelOf));
+    return clipListEntries(board.edl, clipIds, channelOf);
   };
+  const clipListFor = (clipIds: readonly string[]) => clipListText(listEntriesFor(clipIds));
 
-  const copyClipList = () =>
-    void navigator.clipboard.writeText(clipListFor(clipOrder)).then(
-      () => setBoardNotice(t.clipListCopied),
+  const copyBoardText = (text: string, done: string) =>
+    void navigator.clipboard.writeText(text).then(
+      () => setBoardNotice(done),
       () => setErrorCode('INTERNAL_STATE_ERROR'),
     );
 
@@ -3118,6 +3135,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               os: bootstrap.os,
               t,
               edl: board?.edl ?? null,
+              labelContext,
               totalMs: totalBoardDurationMs,
               run: boardRun ? { index: boardRun.index, count: boardRun.clips.length } : null,
               chosenIds: chosenClipIds,
@@ -3148,11 +3166,17 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               onLoadProject: () => runFileCommand('edl_import_file'),
               onExportFcpxml: () => runFileCommand('edl_export_nle', { format: 'fcpxml' }),
               onExportSrt: () => runFileCommand('edl_export_nle', { format: 'srt' }),
-              onCopyList: copyClipList,
+              onCopyList: () => copyBoardText(clipListFor(clipOrder), t.clipListCopied),
+              onCopyChapters: () =>
+                copyBoardText(chaptersText(listEntriesFor(clipOrder)), t.chaptersCopied),
+              onCopyNotes: () =>
+                copyBoardText(markdownNotesText(listEntriesFor(clipOrder)), t.markdownNotesCopied),
             }}
             settings={
               board && {
                 t,
+                edl: board.edl,
+                probedByKey: probedMap,
                 value: board.edl.export,
                 clipCount: board.edl.sequence.length,
                 totalMs: totalBoardDurationMs,

@@ -65,3 +65,57 @@ export function clipListText(
     })
     .join('\n');
 }
+
+/**
+ * Timestamped lines for the chapters of a video description. As in the chapters of a joined video,
+ * clips that continue each other under one name are one chapter.
+ */
+export function chaptersText(
+  entries: readonly ClipListEntry[],
+  startsMs?: readonly number[],
+): string {
+  const lines: string[] = [];
+  let at = 0;
+  let previous: { name: string; entry: ClipListEntry } | undefined;
+  for (const [index, entry] of entries.entries()) {
+    const start = startsMs?.[index] ?? at;
+    at += entry.out_ms - entry.in_ms;
+    const name = sanitizeInlineText(entry.label) || sanitizeInlineText(entry.title);
+    const isContinued =
+      previous !== undefined &&
+      previous.name === name &&
+      previous.entry.platform === entry.platform &&
+      previous.entry.url === entry.url &&
+      previous.entry.out_ms === entry.in_ms;
+    previous = { name, entry };
+    if (!isContinued) lines.push(`${formatClock(start)} ${name}`.trimEnd());
+  }
+  return lines.join('\n');
+}
+
+/** So that a name cannot turn into a link or end the emphasis around it. */
+const escapeMarkdown = (text: string) => sanitizeInlineText(text).replace(/[\\[\]*`<]/g, '\\$&');
+
+/** One Markdown list item per clip, with its time linked to the moment in the source. */
+export function markdownNotesText(
+  entries: readonly ClipListEntry[],
+  startsMs?: readonly number[],
+): string {
+  let at = 0;
+  return entries
+    .map((entry, index) => {
+      const clock = formatClock(startsMs?.[index] ?? at);
+      at += entry.out_ms - entry.in_ms;
+      const link = sourceLink(entry, entry.in_ms);
+      const label = escapeMarkdown(entry.label);
+      const title = escapeMarkdown(entry.title);
+      const channel = escapeMarkdown(entry.channel ?? '');
+      const name = [label && label !== title ? `**${label}**` : '', title]
+        .filter(Boolean)
+        .join(' \u2014 ');
+      return ['-', link ? `[${clock}](${link})` : clock, name, channel && `(${channel})`]
+        .filter(Boolean)
+        .join(' ');
+    })
+    .join('\n');
+}
