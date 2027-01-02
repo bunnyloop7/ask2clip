@@ -509,6 +509,16 @@ export const en = {
   replaceLabelWith: 'Replace with',
   replaceLabelIgnoreCase: 'Ignore case',
   replaceLabelApply: 'Replace',
+  pinAddBtn: 'Pin moment',
+  pinAdded: 'Pinned at {time}',
+  pinRemoved: 'Removed pin at {time}',
+  pinLimitReached: 'Up to 100 pins per video',
+  pinsAddToBoard: 'Add {n} pin clips',
+  pinsClear: 'Clear pins',
+  shortcutTogglePin: 'Add or remove moment pin',
+  shortcutJumpPin: 'Next / previous moment pin',
+  shortcutCopyTimeLink: 'Copy link at current time',
+  timeLinkCopied: 'Link copied at {time}',
 } as const;
 
 export type MessageKey = keyof typeof en;

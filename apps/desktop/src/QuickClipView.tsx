@@ -4,6 +4,7 @@ import {
   type AppError,
   type AppStatus,
   adjacentChapterStart,
+  adjacentPin,
   adjustRangeBoundary,
   type Bootstrap,
   boardRangesOfSource,
@@ -48,6 +49,7 @@ import {
   type PlaybackRate,
   type PreviewWindow,
   parseTime,
+  pinsToBoardClips,
   prevHeatmapPeak,
   previewWindowForTarget,
   pushRangeHistory,
@@ -79,6 +81,7 @@ import {
   slipTimelineRange,
   snapRangeToCues,
   snapRangeToSilences,
+  sourceLink,
   speechPartsWithoutSilences,
   speedLabel,
   splitRangeIntoChunks,
@@ -89,6 +92,7 @@ import {
   type TargetSize,
   type ToolReport,
   targetSizeMaxMs,
+  togglePin,
   undoRangeHistory,
   upsertJob,
   visibleJobs,
@@ -262,6 +266,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
   const addQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [showChapters, setShowChapters] = useState(false);
+  const [pinsBySource, setPinsBySource] = useState<Record<string, number[]>>({});
   /** In memory only. */
   const [recent, setRecent] = useState<readonly RecentVideo[]>([]);
   const [showRecent, setShowRecent] = useState(false);
@@ -814,6 +819,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     () => (source ? chapterClips(source.chapters, source.duration_ms) : []),
     [source],
   );
+  const sourcePins = useMemo(
+    () => (source ? (pinsBySource[source.source_key] ?? []) : []),
+    [pinsBySource, source],
+  );
+  const pinBoardClips = useMemo(
+    () => (source ? pinsToBoardClips(sourcePins, source.duration_ms) : []),
+    [source, sourcePins],
+  );
 
   const speechPlan =
     source && waveform && rangeValid && inMs !== null && outMs !== null
@@ -1204,6 +1217,35 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     [currentMs, seekTo, shownMs, source],
   );
 
+  const toggleCurrentPin = useCallback(() => {
+    if (!source) return;
+    const result = togglePin(sourcePins, shownMs(), source.duration_ms);
+    setPinsBySource((prev) => ({ ...prev, [source.source_key]: result.pins }));
+    if (result.action === 'full') {
+      setNotice({ text: t.pinLimitReached });
+    } else {
+      const msg = result.action === 'added' ? t.pinAdded : t.pinRemoved;
+      setNotice({ text: msg.replace('{time}', formatClock(result.atMs)) });
+    }
+  }, [shownMs, source, sourcePins, t]);
+
+  const jumpToPin = useCallback(
+    (direction: -1 | 1) => {
+      const target = adjacentPin(sourcePins, shownMs(), direction);
+      if (target !== null) seekTo(target);
+    },
+    [seekTo, shownMs, sourcePins],
+  );
+
+  const copyTimeLink = useCallback(async () => {
+    if (!source) return;
+    const at = Math.round(shownMs());
+    const link = sourceLink(source, at);
+    if (!link) return;
+    await navigator.clipboard.writeText(link);
+    setNotice({ text: t.timeLinkCopied.replace('{time}', formatClock(at)) });
+  }, [shownMs, source, t]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (showShortcuts) return;
@@ -1231,7 +1273,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
         (action.kind === 'export_now' ||
           action.kind === 'send_to_workbench' ||
           action.kind === 'save_picture' ||
-          action.kind === 'toggle_mute')
+          action.kind === 'toggle_mute' ||
+          action.kind === 'toggle_pin' ||
+          action.kind === 'copy_time_link')
       ) {
         return;
       }
@@ -1316,6 +1360,15 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           if (target !== null) seekTo(target);
           break;
         }
+        case 'toggle_pin':
+          toggleCurrentPin();
+          break;
+        case 'jump_pin':
+          jumpToPin(action.direction);
+          break;
+        case 'copy_time_link':
+          void copyTimeLink();
+          break;
         case 'export_now':
           if (canExportClip) void startExport(false);
           break;
@@ -1343,12 +1396,14 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     canExportClip,
     canSendToWorkbench,
     commitRange,
+    copyTimeLink,
     currentMs,
     cut,
     hideQuick,
     inMs,
     isVideo,
     jumpPeak,
+    jumpToPin,
     nudge,
     outMs,
     playerVolume.toggleMute,
@@ -1367,6 +1422,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     startExport,
     stepFrame,
     stepRangeHistory,
+    toggleCurrentPin,
   ]);
 
   const copyCitation = async () => {
@@ -1990,6 +2046,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             storyboards={storyboards}
             markers={timelineMarkers}
             boardMarks={boardMarks}
+            pins={sourcePins}
             t={t}
             onActiveHandleChange={setActiveHandle}
             onSeek={seekTo}
@@ -2089,6 +2146,33 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
             <button type="button" className="pill-btn" onClick={() => void copyCitation()}>
               {t.copyCitation}
             </button>
+            <button
+              type="button"
+              className="pill-btn"
+              title={`${t.shortcutTogglePin} (K)`}
+              onClick={toggleCurrentPin}
+            >
+              {t.pinAddBtn}
+              {sourcePins.length > 0 ? ` (${sourcePins.length})` : ''}
+            </button>
+            {pinBoardClips.length > 0 && (
+              <>
+                <AddClipsButton
+                  {...boardAdd}
+                  source={source}
+                  clips={pinBoardClips}
+                  label={t.pinsAddToBoard.replace('{n}', String(pinBoardClips.length))}
+                  t={t}
+                />
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={() => setPinsBySource((prev) => ({ ...prev, [source.source_key]: [] }))}
+                >
+                  {t.pinsClear}
+                </button>
+              </>
+            )}
             {speechPlan && speechPlan.parts.length >= 2 && speechPlan.savedMs > 0 && (
               <AddClipsButton
                 {...boardAdd}

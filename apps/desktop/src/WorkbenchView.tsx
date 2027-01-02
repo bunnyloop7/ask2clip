@@ -4,6 +4,7 @@ import {
   type AiResult,
   type AppError,
   adjacentChapterStart,
+  adjacentPin,
   adjustNotice,
   adjustRangeBoundary,
   type Bootstrap,
@@ -29,6 +30,7 @@ import {
   extractDroppedUrls,
   filterBoardClipIds,
   finishedJobIds,
+  formatClock,
   formatDurationSeconds,
   formatTime,
   formatViewCount,
@@ -53,6 +55,7 @@ import {
   type PlaybackRate,
   type PreviewWindow,
   parseTime,
+  pinsToBoardClips,
   planRemoveSilences,
   planSplitClip,
   previewWindowForTarget,
@@ -71,10 +74,12 @@ import {
   snapRangeToSilences,
   sortByDurationOps,
   sortBySourceAndTimeOps,
+  sourceLink,
   speechPartsWithoutSilences,
   stepClipId,
   stepFrameMs,
   stepPlaybackRate,
+  togglePin,
   upsertJob,
   visibleJobs,
   workbenchRoute,
@@ -297,7 +302,16 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
   /** Counts the choices of what to open, so that a late lookup does not replace a newer one. */
   const openTurnRef = useRef(0);
 
+  const [pinsBySource, setPinsBySource] = useState<Record<string, number[]>>({});
   const selectedSource = selectedSourceKey ? (probedMap[selectedSourceKey] ?? null) : null;
+  const sourcePins = useMemo(
+    () => (selectedSource ? (pinsBySource[selectedSource.source_key] ?? []) : []),
+    [pinsBySource, selectedSource],
+  );
+  const pinBoardClips = useMemo(
+    () => (selectedSource ? pinsToBoardClips(sourcePins, selectedSource.duration_ms) : []),
+    [selectedSource, sourcePins],
+  );
   const pastedRanges = usePastedRanges(tab === 'board' ? selectedSource : null);
   useStreamWaveform(
     selectedSource,
@@ -1226,6 +1240,35 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
 
   const sentences = useSentenceJump(cues, waveform, seekTo, selectedSourceKey);
 
+  const toggleCurrentPin = useCallback(() => {
+    if (!selectedSource) return;
+    const result = togglePin(sourcePins, shownMs(), selectedSource.duration_ms);
+    setPinsBySource((prev) => ({ ...prev, [selectedSource.source_key]: result.pins }));
+    if (result.action === 'full') {
+      setBoardNotice(t.pinLimitReached);
+    } else {
+      const msg = result.action === 'added' ? t.pinAdded : t.pinRemoved;
+      setBoardNotice(msg.replace('{time}', formatClock(result.atMs)));
+    }
+  }, [selectedSource, shownMs, sourcePins, t]);
+
+  const jumpToPin = useCallback(
+    (direction: -1 | 1) => {
+      const target = adjacentPin(sourcePins, shownMs(), direction);
+      if (target !== null) seekTo(target);
+    },
+    [seekTo, shownMs, sourcePins],
+  );
+
+  const copyTimeLink = useCallback(async () => {
+    if (!selectedSource) return;
+    const at = Math.round(shownMs());
+    const link = sourceLink(selectedSource, at);
+    if (!link) return;
+    await navigator.clipboard.writeText(link);
+    setBoardNotice(t.timeLinkCopied.replace('{time}', formatClock(at)));
+  }, [selectedSource, shownMs, t]);
+
   const nudge = useCallback(
     (edge: 'in' | 'out', deltaMs: number) => {
       if (!selectedSource) return;
@@ -1322,7 +1365,15 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       }
       event.preventDefault();
       // A held key must not split or mute over and over.
-      if (event.repeat && (action.kind === 'split_clip' || action.kind === 'toggle_mute')) return;
+      if (
+        event.repeat &&
+        (action.kind === 'split_clip' ||
+          action.kind === 'toggle_mute' ||
+          action.kind === 'toggle_pin' ||
+          action.kind === 'copy_time_link')
+      ) {
+        return;
+      }
       switch (action.kind) {
         case 'split_clip':
           void splitRef.current();
@@ -1395,6 +1446,15 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
           if (target !== null) seekTo(target);
           break;
         }
+        case 'toggle_pin':
+          toggleCurrentPin();
+          break;
+        case 'jump_pin':
+          jumpToPin(action.direction);
+          break;
+        case 'copy_time_link':
+          void copyTimeLink();
+          break;
         case 'seek':
           seekTo(currentMs + action.deltaMs);
           break;
@@ -1438,9 +1498,11 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     nudge,
     clipDraftRange,
     commitClipRange,
+    copyTimeLink,
     currentMs,
     effectiveInMs,
     effectiveOutMs,
+    jumpToPin,
     playerVolume.toggleMute,
     playSelection,
     seekTo,
@@ -1456,6 +1518,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     tab,
     toggleAbLoop,
     toggleBoardPlayback,
+    toggleCurrentPin,
   ]);
 
   const runSearchQueries = async (queries: string[]) => {
@@ -2721,6 +2784,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   heatmap={selectedSource.heatmap}
                   waveform={waveform}
                   chapters={selectedSource.chapters}
+                  pins={sourcePins}
                   previewWindow={previewPath === 'stream' ? null : previewWindow}
                   storyboards={storyboards}
                   t={t}
@@ -2766,6 +2830,40 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   onSnapToPauses={snapToPauses}
                   keyNotice={splitMiss?.text ?? (sentences.isMissed ? t.sentenceNone : null)}
                 />
+
+                {sourcePins.length > 0 && (
+                  <div className="row wrap row-tight">
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      title={`${t.shortcutTogglePin} (K)`}
+                      onClick={toggleCurrentPin}
+                    >
+                      {t.pinAddBtn} ({sourcePins.length})
+                    </button>
+                    {pinBoardClips.length > 0 && (
+                      <AddClipsButton
+                        {...boardAdd}
+                        source={selectedSource}
+                        clips={pinBoardClips}
+                        label={t.pinsAddToBoard.replace('{n}', String(pinBoardClips.length))}
+                        t={t}
+                      />
+                    )}
+                    <button
+                      type="button"
+                      className="btn-ghost btn-sm"
+                      onClick={() =>
+                        setPinsBySource((prev) => ({
+                          ...prev,
+                          [selectedSource.source_key]: [],
+                        }))
+                      }
+                    >
+                      {t.pinsClear}
+                    </button>
+                  </div>
+                )}
 
                 <div className="row wrap">
                   <div className="row row-tight">

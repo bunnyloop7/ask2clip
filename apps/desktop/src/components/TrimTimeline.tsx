@@ -57,6 +57,8 @@ export interface TrimTimelineProps {
   markers?: readonly TimelineProposalMarker[];
   /** Ranges of this video that are on the board already. */
   boardMarks?: readonly TimelineProposalMarker[];
+  /** Moment pins bookmarked on this video. */
+  pins?: readonly number[];
   locale: Locale;
   t: MessageCatalog;
   onActiveHandleChange: (edge: 'in' | 'out') => void;
@@ -68,6 +70,7 @@ export interface TrimTimelineProps {
   /** An arrow key on a handle. */
   onNudge: (edge: 'in' | 'out', deltaMs: number) => void;
   onMarkerClick?: (marker: TimelineProposalMarker) => void;
+  onPinClick?: (atMs: number) => void;
   onSetIn?: () => void;
   onSetOut?: () => void;
   onStepFrame?: (delta: -1 | 1) => void;
@@ -137,6 +140,7 @@ export function TrimTimeline({
   storyboards,
   markers,
   boardMarks,
+  pins,
   locale,
   t,
   onActiveHandleChange,
@@ -146,6 +150,7 @@ export function TrimTimeline({
   onRangeCommit,
   onNudge,
   onMarkerClick,
+  onPinClick,
   onSetIn,
   onSetOut,
   onStepFrame,
@@ -691,6 +696,24 @@ export function TrimTimeline({
               className="timeline-chapter-tick"
               style={{ left: toPct(ch.start_ms) }}
               title={`${formatTime(ch.start_ms)} ${ch.title}`}
+            />
+          ))}
+
+        {pins
+          ?.filter((pinMs) => isInView(pinMs))
+          .map((pinMs) => (
+            <button
+              key={`pin-${pinMs}`}
+              type="button"
+              className="timeline-pin"
+              style={{ left: toPct(pinMs) }}
+              aria-label={`${t.pinAddBtn}: ${formatTime(pinMs)}`}
+              title={`${t.pinAddBtn}: ${formatTime(pinMs)}`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                (onPinClick ?? onSeek)(pinMs);
+              }}
             />
           ))}
 

@@ -48,6 +48,9 @@ export type ShortcutAction =
   | { kind: 'zoom_timeline'; mode: 'in' | 'out' | 'reset' }
   | { kind: 'jump_heatmap_peak'; direction: -1 | 1 }
   | { kind: 'jump_chapter'; direction: -1 | 1 }
+  | { kind: 'toggle_pin' }
+  | { kind: 'jump_pin'; direction: -1 | 1 }
+  | { kind: 'copy_time_link' }
   | { kind: 'toggle_shortcuts_help' };
 
 export function resolveShortcut(
@@ -165,6 +168,8 @@ export function resolveShortcut(
         return { kind: 'jump_to_edge', edge: 'out' };
       case 'KeyH':
         return peak(-1);
+      case 'KeyG':
+        return input.targetKind !== 'interactive' ? { kind: 'jump_pin', direction: -1 } : null;
       case 'KeyW':
         return scope === 'quick' ? { kind: 'send_to_workbench', advance: true } : null;
       case 'Space':
@@ -211,6 +216,12 @@ export function resolveShortcut(
       return { kind: 'toggle_mute' };
     case 'KeyH':
       return peak(1);
+    case 'KeyK':
+      return input.targetKind !== 'interactive' ? { kind: 'toggle_pin' } : null;
+    case 'KeyG':
+      return input.targetKind !== 'interactive' ? { kind: 'jump_pin', direction: 1 } : null;
+    case 'KeyY':
+      return input.targetKind !== 'interactive' ? { kind: 'copy_time_link' } : null;
     case 'PageUp':
       return { kind: 'jump_chapter', direction: -1 };
     case 'PageDown':
