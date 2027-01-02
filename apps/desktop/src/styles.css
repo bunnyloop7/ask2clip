@@ -781,6 +781,11 @@ kbd {
   touch-action: none;
 }
 
+.timeline-track-skimming {
+  cursor: ew-resize;
+  border-color: var(--accent);
+}
+
 .timeline-waveform {
   position: absolute;
   inset: 2px 0;

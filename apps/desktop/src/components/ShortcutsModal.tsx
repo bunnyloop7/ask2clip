@@ -80,6 +80,7 @@ export function ShortcutsModal({
     { keys: 'Shift+I / Shift+O', label: t.shortcutJumpEdge },
     { keys: 'M', label: t.shortcutToggleMute },
     { keys: '= / - / 0', label: t.shortcutZoomTimeline },
+    { keys: 'Shift+Hover', label: t.shortcutSkimTimeline },
     ...(scope === 'quick'
       ? [
           { keys: 'Home / End', label: t.shortcutSeekBounds },
@@ -91,6 +92,7 @@ export function ShortcutsModal({
   const trimRows: ShortcutRow[] = [
     { keys: 'I / O', label: `${t.markInBtn} / ${t.markOutBtn}` },
     { keys: '[ / ]', label: t.shortcutNudge },
+    { keys: `${alt}+[ / ]`, label: t.shortcutSlipRange },
     { keys: 'S', label: t.snapToPausesBtn },
     ...(scope === 'workbench' ? [{ keys: 'B', label: t.splitClipBtn }] : []),
   ];

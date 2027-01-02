@@ -24,6 +24,7 @@ import {
   finishedJobIds,
   formatApproxBytes,
   formatCitation,
+  formatClock,
   formatTime,
   GIF_MAX_MS,
   type Hit,
@@ -75,10 +76,12 @@ import {
   savedSpeed,
   savesAsMkv,
   selectionPlaySpan,
+  slipTimelineRange,
   snapRangeToCues,
   snapRangeToSilences,
   speechPartsWithoutSilences,
   speedLabel,
+  splitRangeIntoChunks,
   stepFrameMs,
   stepPlaybackRate,
   supportedLinks,
@@ -820,6 +823,12 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     source && rangeValid && inMs !== null && outMs !== null
       ? outsideRangeClips(inMs, outMs, source.duration_ms)
       : [];
+  const quickChunkStepMs =
+    rangeValid && inMs !== null && outMs !== null && outMs - inMs > 60_000 ? 60_000 : 30_000;
+  const quickChunkClips =
+    source && rangeValid && inMs !== null && outMs !== null && outMs - inMs > 30_000
+      ? splitRangeIntoChunks(inMs, outMs, { kind: 'duration', chunkMs: quickChunkStepMs })
+      : [];
   const asBoardClips = (parts: readonly { inMs: number; outMs: number }[]) =>
     parts.map((part) => ({ in_ms: part.inMs, out_ms: part.outMs, label: '' }));
 
@@ -1162,6 +1171,17 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     [commitRange, inMs, outMs, seekTo, source],
   );
 
+  const slipRange = useCallback(
+    (deltaMs: number) => {
+      if (!source || inMs === null || outMs === null) return;
+      const next = slipTimelineRange(inMs, outMs, deltaMs, source.duration_ms);
+      if (next.inMs === inMs && next.outMs === outMs) return;
+      commitRange(next.inMs, next.outMs);
+      seekTo(deltaMs < 0 ? next.inMs : next.outMs);
+    },
+    [commitRange, inMs, outMs, seekTo, source],
+  );
+
   const applyTimeEdit = (edge: 'in' | 'out', text: string) => {
     if (!source) return;
     const durationMs = source.duration_ms;
@@ -1245,6 +1265,9 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
           break;
         case 'nudge_handle':
           nudge(activeHandle, action.deltaMs);
+          break;
+        case 'slip_range':
+          slipRange(action.deltaMs);
           break;
         case 'toggle_play': {
           const el = videoRef.current;
@@ -1338,6 +1361,7 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
     sentences.jump,
     shownMs,
     savePicture,
+    slipRange,
     snapToPauses,
     showShortcuts,
     startExport,
@@ -2082,6 +2106,17 @@ export function QuickClipView({ bootstrap, status }: QuickClipViewProps) {
                 source={source}
                 clips={asBoardClips(outsideParts)}
                 label={t.addOutsideToBoard.replace('{n}', String(outsideParts.length))}
+                t={t}
+              />
+            )}
+            {quickChunkClips.length >= 2 && (
+              <AddClipsButton
+                {...boardAdd}
+                source={source}
+                clips={quickChunkClips}
+                label={t.addChunkedToBoard
+                  .replace('{n}', String(quickChunkClips.length))
+                  .replace('{len}', formatClock(quickChunkStepMs))}
                 t={t}
               />
             )}

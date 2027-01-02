@@ -75,6 +75,27 @@ export function slipTimelineRange(
   return { inMs: nextIn, outMs: nextIn + span };
 }
 
+export interface SkimPointerInput {
+  shiftKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  altKey: boolean;
+  buttons: number;
+  isDragging: boolean;
+}
+
+/** Hovering with only Shift held skims the timeline without clicking or dragging. */
+export function isSkimPointer(input: SkimPointerInput): boolean {
+  return (
+    input.shiftKey &&
+    !input.ctrlKey &&
+    !input.metaKey &&
+    !input.altKey &&
+    input.buttons === 0 &&
+    !input.isDragging
+  );
+}
+
 /** The time of the next or previous frame, in whole milliseconds that lie inside this frame. */
 export function stepFrameMs(
   currentMs: number,

@@ -4,6 +4,7 @@ import {
   formatTime,
   fullTimelineView,
   type HeatmapPoint,
+  isSkimPointer,
   type Locale,
   type MessageCatalog,
   MIN_CLIP_MS,
@@ -155,12 +156,42 @@ export function TrimTimeline({
   const trackRef = useRef<HTMLElement | null>(null);
   const isDraggingRef = useRef(false);
   const [slipping, setSlipping] = useState(false);
+  const [skimming, setSkimming] = useState(false);
+  const skimFrameRef = useRef<number | null>(null);
+  const skimPendingMsRef = useRef<number | null>(null);
+  const lastSkimMsRef = useRef<number | null>(null);
   // A drag outlives the render in which it began.
   const seekersRef = useRef({ onSeek, onScrub });
   useEffect(() => {
     seekersRef.current = { onSeek, onScrub };
   }, [onSeek, onScrub]);
   const [hoverMs, setHoverMs] = useState<number | null>(null);
+
+  const cancelSkim = useCallback(() => {
+    if (skimFrameRef.current !== null) {
+      window.cancelAnimationFrame(skimFrameRef.current);
+      skimFrameRef.current = null;
+    }
+    skimPendingMsRef.current = null;
+    lastSkimMsRef.current = null;
+    setSkimming(false);
+  }, []);
+
+  useEffect(() => () => cancelSkim(), [cancelSkim]);
+
+  useEffect(() => {
+    if (!skimming) return;
+    const onKeyUp = (event: KeyboardEvent) => {
+      if (event.key === 'Shift') cancelSkim();
+    };
+    const onBlur = () => cancelSkim();
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [cancelSkim, skimming]);
 
   const safeDuration = Math.max(1, durationMs);
   const [view, setView] = useState<TimelineView>(() => fullTimelineView(safeDuration));
@@ -247,6 +278,7 @@ export function TrimTimeline({
     (edge: 'in' | 'out', event: React.PointerEvent<HTMLButtonElement>) => {
       event.preventDefault();
       event.stopPropagation();
+      cancelSkim();
       onActiveHandleChange(edge);
       const startBound = edge === 'in' ? clampedIn : clampedOut;
       const grabDelta = msFromClientX(event.clientX) - startBound;
@@ -308,6 +340,7 @@ export function TrimTimeline({
       if (clampedOut - clampedIn >= safeDuration) return;
       event.preventDefault();
       event.stopPropagation();
+      cancelSkim();
       const startClientX = event.clientX;
       const anchorMs = msFromClientX(event.clientX);
       const origIn = clampedIn;
@@ -369,9 +402,39 @@ export function TrimTimeline({
 
   const onTrackPointerMove = useCallback(
     (event: React.PointerEvent<HTMLElement>) => {
-      if (!isDraggingRef.current) setHoverMs(msFromClientX(event.clientX));
+      if (isDraggingRef.current) return;
+      const targetMs = msFromClientX(event.clientX);
+      setHoverMs(targetMs);
+      if (
+        isSkimPointer({
+          shiftKey: event.shiftKey,
+          ctrlKey: event.ctrlKey,
+          metaKey: event.metaKey,
+          altKey: event.altKey,
+          buttons: event.buttons,
+          isDragging: isDraggingRef.current,
+        })
+      ) {
+        setSkimming(true);
+        if (targetMs !== lastSkimMsRef.current) {
+          skimPendingMsRef.current = targetMs;
+          if (skimFrameRef.current === null) {
+            skimFrameRef.current = window.requestAnimationFrame(() => {
+              skimFrameRef.current = null;
+              const pending = skimPendingMsRef.current;
+              skimPendingMsRef.current = null;
+              if (pending !== null && pending !== lastSkimMsRef.current) {
+                lastSkimMsRef.current = pending;
+                seekersRef.current.onScrub(pending);
+              }
+            });
+          }
+        }
+      } else if (skimming) {
+        cancelSkim();
+      }
     },
-    [msFromClientX],
+    [cancelSkim, msFromClientX, skimming],
   );
 
   const hoverTile =
@@ -525,11 +588,15 @@ export function TrimTimeline({
 
       <section
         ref={trackRef}
-        className="timeline-track"
+        className={`timeline-track ${skimming ? 'timeline-track-skimming' : ''}`}
         aria-label={t.timelineLabel}
+        title={t.timelineSkimHint}
         onPointerDown={onTrackPointerDown}
         onPointerMove={onTrackPointerMove}
-        onPointerLeave={() => setHoverMs(null)}
+        onPointerLeave={() => {
+          setHoverMs(null);
+          cancelSkim();
+        }}
       >
         {waveform?.silences
           .filter(

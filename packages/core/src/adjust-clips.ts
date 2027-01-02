@@ -11,6 +11,7 @@ import {
   truncateAtWord,
 } from './review';
 import { formatTime } from './time';
+import { slipTimelineRange } from './timeline';
 
 /** Clips of one video that are this close are one moment. */
 export const JOIN_GAP_MS = 100;
@@ -200,6 +201,30 @@ export function planShift(
     if (!clip.isChosen) return clip;
     if (clip.in_ms + startMs < 0 || clip.out_ms + endMs > clip.durationMs) atEdge += 1;
     return shifted(clip, startMs, endMs);
+  });
+  return plan(clips, joinAfter ? join(moved) : unjoined(moved), atEdge);
+}
+
+/**
+ * Moves every chosen clip by `deltaMs` while keeping its exact duration inside the video.
+ * `joinAfter` also joins neighbours that overlap once they have moved.
+ */
+export function planSlip(
+  clips: readonly AdjustClip[],
+  deltaMs: number,
+  joinAfter: boolean,
+): AdjustPlan {
+  if (!Number.isFinite(deltaMs) || Math.round(deltaMs) === 0) return plan(clips, unjoined(clips));
+  const step = Math.round(deltaMs);
+  let atEdge = 0;
+  const moved = clips.map((clip) => {
+    if (!clip.isChosen) return clip;
+    const span = clip.out_ms - clip.in_ms;
+    const maxStart = Math.max(0, clip.durationMs - span);
+    const wantedIn = clip.in_ms + step;
+    if (wantedIn < 0 || wantedIn > maxStart) atEdge += 1;
+    const next = slipTimelineRange(clip.in_ms, clip.out_ms, step, clip.durationMs);
+    return { ...clip, in_ms: next.inMs, out_ms: next.outMs };
   });
   return plan(clips, joinAfter ? join(moved) : unjoined(moved), atEdge);
 }

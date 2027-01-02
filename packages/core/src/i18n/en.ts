@@ -481,6 +481,20 @@ export const en = {
   toolPathSaved: 'Tool path saved',
   toolPathCleared: 'Back to automatic search',
   installStarted: 'Started. The list updates when it has finished.',
+  shortcutSlipRange: 'Move range keeping length (±0.1s / Shift ±1s)',
+  shortcutSkimTimeline: 'Skim timeline without clicking',
+  timelineSkimHint: 'Hold Shift and move over the timeline to skim',
+  adjustSlipLegend: 'Move range (keep length)',
+  adjustSlipBtn: 'Shift',
+  adjustChunkLegend: 'Split into equal parts',
+  adjustChunkByLength: 'By length',
+  adjustChunkByCount: 'Equal parts',
+  adjustChunkCountLabel: 'Parts',
+  adjustChunkBtn: 'Split clips',
+  adjustChunkClips: '{from} clips → {to} parts',
+  adjustChunkClipOne: '1 clip → {to} parts',
+  adjustChunkTooMany: 'Would exceed the 200-clip limit',
+  addChunkedToBoard: 'Split into {n}×{len} on board',
 } as const;
 
 export type MessageKey = keyof typeof en;

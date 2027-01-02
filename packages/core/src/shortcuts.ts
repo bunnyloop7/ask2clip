@@ -22,6 +22,7 @@ export type ShortcutAction =
   | { kind: 'set_in' }
   | { kind: 'set_out' }
   | { kind: 'nudge_handle'; deltaMs: number }
+  | { kind: 'slip_range'; deltaMs: number }
   | { kind: 'toggle_ab_loop' }
   | { kind: 'play_selection'; edgeOnly: boolean }
   | { kind: 'snap_to_pauses' }
@@ -92,6 +93,15 @@ export function resolveShortcut(
     if (input.altKey && !input.ctrlKey && !input.metaKey && !input.shiftKey) {
       if (input.code === 'ArrowUp') return { kind: 'move_clip', direction: -1 };
       if (input.code === 'ArrowDown') return { kind: 'move_clip', direction: 1 };
+    }
+  }
+
+  if (input.altKey && !input.ctrlKey && !input.metaKey && input.targetKind !== 'interactive') {
+    if (input.code === 'BracketLeft') {
+      return { kind: 'slip_range', deltaMs: input.shiftKey ? -1000 : -100 };
+    }
+    if (input.code === 'BracketRight') {
+      return { kind: 'slip_range', deltaMs: input.shiftKey ? 1000 : 100 };
     }
   }
 

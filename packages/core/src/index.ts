@@ -1,6 +1,7 @@
 export * from './adjust-clips';
 export * from './board';
 export * from './board-filter';
+export * from './chunk-clips';
 export * from './clip-list';
 export * from './errors';
 export * from './errors/qc';

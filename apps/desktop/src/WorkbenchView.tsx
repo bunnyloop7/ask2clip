@@ -64,6 +64,7 @@ import {
   selectedClipIds,
   selectionPlaySpan,
   selectionReducer,
+  slipTimelineRange,
   snapRangeToCues,
   snapRangeToSilences,
   sortBySourceAndTimeOps,
@@ -1255,6 +1256,37 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     ],
   );
 
+  const slipRange = useCallback(
+    (deltaMs: number) => {
+      if (!selectedSource || !selectedClip) return;
+      const next = slipTimelineRange(
+        effectiveInMs,
+        effectiveOutMs,
+        deltaMs,
+        selectedSource.duration_ms,
+      );
+      if (next.inMs === effectiveInMs && next.outMs === effectiveOutMs) return;
+      setClipDraftRange(next);
+      seekTo(deltaMs < 0 ? next.inMs : next.outMs);
+      cancelPendingNudge();
+      const clipId = selectedClip.clip_id;
+      nudgeCommitTimerRef.current = window.setTimeout(() => {
+        nudgeCommitTimerRef.current = null;
+        if (selectedClipIdRef.current !== clipId) return;
+        commitClipRange(clipId, next.inMs, next.outMs);
+      }, 300);
+    },
+    [
+      cancelPendingNudge,
+      commitClipRange,
+      effectiveInMs,
+      effectiveOutMs,
+      seekTo,
+      selectedClip,
+      selectedSource,
+    ],
+  );
+
   useEffect(() => {
     if (tab !== 'board') return;
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1388,6 +1420,9 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
         case 'nudge_handle':
           if (selectedClip) nudge(activeHandle, action.deltaMs);
           break;
+        case 'slip_range':
+          if (selectedClip) slipRange(action.deltaMs);
+          break;
         default:
           break;
       }
@@ -1413,6 +1448,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     selectedClip,
     selectedSource,
     showShortcuts,
+    slipRange,
     stepFrame,
     tab,
     toggleAbLoop,
