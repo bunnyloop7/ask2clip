@@ -804,6 +804,26 @@ mod tests {
         assert!(vtt.contains("00:00:06.000 --> 00:00:08.250\nSecond line\n"));
         assert!(!vtt.contains('\0'));
         assert!(generate_board_vtt(&edl, &HashMap::new()).is_empty());
+        // Non-overlapping or whitespace-only cues must yield empty string (no lone WEBVTT header).
+        let mut non_overlapping = HashMap::new();
+        non_overlapping.insert(
+            "youtube:EXAMPLE0001".into(),
+            vec![
+                Cue {
+                    start_ms: 0,
+                    end_ms: 5_000,
+                    text: "Outside range".into(),
+                    words: None,
+                },
+                Cue {
+                    start_ms: 10_500,
+                    end_ms: 11_000,
+                    text: "   \n\t  ".into(),
+                    words: None,
+                },
+            ],
+        );
+        assert!(generate_board_vtt(&edl, &non_overlapping).is_empty());
         assert!(
             generate_range_vtt(&map["youtube:EXAMPLE0001"], 10_000, 12_500)
                 .starts_with("WEBVTT\n\n")
@@ -832,5 +852,37 @@ mod tests {
         );
         assert_eq!(clips[1]["source_range"]["start_time"]["value"], 720.0);
         assert_eq!(clips[1]["source_range"]["duration"]["value"], 96.0);
+
+        // 29.97fps (30000/1001) keeps exact rational fps float and whole-frame counts; blank label falls back to source title.
+        let mut ntsc_edl = sample_edl();
+        ntsc_edl.clips[0].label = "   ".into();
+        let ntsc: Value = serde_json::from_str(&generate_board_otio(&ntsc_edl)).expect("valid");
+        let ntsc_clips = ntsc["tracks"]["children"][0]["children"]
+            .as_array()
+            .expect("ntsc clips");
+        let expected_rate = 30000.0 / 1001.0;
+        assert_eq!(ntsc_clips[0]["name"], "Talk & Demo <v1>");
+        assert!(
+            (ntsc_clips[0]["source_range"]["duration"]["rate"]
+                .as_f64()
+                .unwrap()
+                - expected_rate)
+                .abs()
+                < 1e-9
+        );
+        assert_eq!(
+            ntsc_clips[0]["source_range"]["start_time"]["value"]
+                .as_f64()
+                .unwrap()
+                .fract(),
+            0.0
+        );
+        assert_eq!(
+            ntsc_clips[0]["source_range"]["duration"]["value"]
+                .as_f64()
+                .unwrap()
+                .fract(),
+            0.0
+        );
     }
 }

@@ -65,6 +65,8 @@ export interface TrimTimelineProps {
   onSeek: (targetMs: number) => void;
   /** Comes for every move of a handle. `onSeek` follows once at the end. */
   onScrub: (targetMs: number) => void;
+  /** Fires when Shift+hover skimming ends without a click, so out-of-window scrub state resets. */
+  onSkimEnd?: () => void;
   onRangeChange: (inMs: number, outMs: number) => void;
   onRangeCommit?: (inMs: number, outMs: number) => void;
   /** An arrow key on a handle. */
@@ -146,6 +148,7 @@ export function TrimTimeline({
   onActiveHandleChange,
   onSeek,
   onScrub,
+  onSkimEnd,
   onRangeChange,
   onRangeCommit,
   onNudge,
@@ -162,24 +165,28 @@ export function TrimTimeline({
   const isDraggingRef = useRef(false);
   const [slipping, setSlipping] = useState(false);
   const [skimming, setSkimming] = useState(false);
+  const skimmingRef = useRef(false);
   const skimFrameRef = useRef<number | null>(null);
   const skimPendingMsRef = useRef<number | null>(null);
   const lastSkimMsRef = useRef<number | null>(null);
   // A drag outlives the render in which it began.
-  const seekersRef = useRef({ onSeek, onScrub });
+  const seekersRef = useRef({ onSeek, onScrub, onSkimEnd });
   useEffect(() => {
-    seekersRef.current = { onSeek, onScrub };
-  }, [onSeek, onScrub]);
+    seekersRef.current = { onSeek, onScrub, onSkimEnd };
+  }, [onSeek, onScrub, onSkimEnd]);
   const [hoverMs, setHoverMs] = useState<number | null>(null);
 
-  const cancelSkim = useCallback(() => {
+  const cancelSkim = useCallback((notifyEnd = true) => {
     if (skimFrameRef.current !== null) {
       window.cancelAnimationFrame(skimFrameRef.current);
       skimFrameRef.current = null;
     }
     skimPendingMsRef.current = null;
     lastSkimMsRef.current = null;
+    const wasSkimming = skimmingRef.current;
+    skimmingRef.current = false;
     setSkimming(false);
+    if (wasSkimming && notifyEnd) seekersRef.current.onSkimEnd?.();
   }, []);
 
   useEffect(() => () => cancelSkim(), [cancelSkim]);
@@ -283,7 +290,7 @@ export function TrimTimeline({
     (edge: 'in' | 'out', event: React.PointerEvent<HTMLButtonElement>) => {
       event.preventDefault();
       event.stopPropagation();
-      cancelSkim();
+      cancelSkim(false);
       onActiveHandleChange(edge);
       const startBound = edge === 'in' ? clampedIn : clampedOut;
       const grabDelta = msFromClientX(event.clientX) - startBound;
@@ -345,7 +352,7 @@ export function TrimTimeline({
       if (clampedOut - clampedIn >= safeDuration) return;
       event.preventDefault();
       event.stopPropagation();
-      cancelSkim();
+      cancelSkim(false);
       const startClientX = event.clientX;
       const anchorMs = msFromClientX(event.clientX);
       const origIn = clampedIn;
@@ -399,10 +406,11 @@ export function TrimTimeline({
 
   const onTrackPointerDown = useCallback(
     (event: React.PointerEvent<HTMLElement>) => {
+      cancelSkim(false);
       const targetMs = msFromClientX(event.clientX);
       onSeek(targetMs);
     },
-    [msFromClientX, onSeek],
+    [cancelSkim, msFromClientX, onSeek],
   );
 
   const onTrackPointerMove = useCallback(
@@ -420,6 +428,7 @@ export function TrimTimeline({
           isDragging: isDraggingRef.current,
         })
       ) {
+        skimmingRef.current = true;
         setSkimming(true);
         if (targetMs !== lastSkimMsRef.current) {
           skimPendingMsRef.current = targetMs;

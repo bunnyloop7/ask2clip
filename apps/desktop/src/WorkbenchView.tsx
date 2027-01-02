@@ -577,6 +577,15 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     [previewWindow, seekTo, selectionPlayback],
   );
 
+  const endSkim = useCallback(() => {
+    if (!isScrubbingRef.current) return;
+    isScrubbingRef.current = false;
+    const video = videoRef.current;
+    if (video && Number.isFinite(video.currentTime)) {
+      setCurrentMs(mediaOriginMs + Math.round(video.currentTime * 1000));
+    }
+  }, [mediaOriginMs]);
+
   /** The time of the picture on screen. `currentMs` lags behind a video that plays. */
   const shownMs = useCallback(() => {
     const video = videoRef.current;
@@ -2791,6 +2800,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
                   onActiveHandleChange={setActiveHandle}
                   onSeek={seekTo}
                   onScrub={scrubTo}
+                  onSkimEnd={endSkim}
                   onRangeChange={(nextIn, nextOut) =>
                     setClipDraftRange({ inMs: nextIn, outMs: nextOut })
                   }
