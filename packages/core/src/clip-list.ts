@@ -1,6 +1,6 @@
 /** The clips of a video as text, for the description of a compilation. */
-import type { Clip, Platform, Source } from './generated/contracts';
-import { sanitizeInlineText, sourceLink } from './review';
+import type { Clip, Cue, Platform, Source } from './generated/contracts';
+import { cueTextInRange, joinLines, sanitizeInlineText, sourceLink } from './review';
 import { formatClock } from './time';
 
 export interface ClipListEntry {
@@ -118,4 +118,38 @@ export function markdownNotesText(
         .join(' ');
     })
     .join('\n');
+}
+
+/**
+ * Transcript excerpts for every board clip whose source has loaded captions, in playing order.
+ * Empty when no loaded cues overlap the clips.
+ */
+export function boardTranscriptText(
+  edl: { sources: readonly Source[]; clips: readonly Clip[] },
+  clipIds: readonly string[],
+  cuesBySourceKey: Readonly<Record<string, readonly Cue[] | undefined>>,
+  startsMs?: readonly number[],
+): string {
+  const clips = new Map(edl.clips.map((clip) => [clip.clip_id, clip]));
+  const sources = new Map(edl.sources.map((source) => [source.source_id, source]));
+  const sections: string[] = [];
+  let at = 0;
+  for (const [index, id] of clipIds.entries()) {
+    const clip = clips.get(id);
+    const source = clip && sources.get(clip.source_id);
+    if (!clip || !source) continue;
+    const start = startsMs?.[index] ?? at;
+    at += clip.out_ms - clip.in_ms;
+    const cues = cuesBySourceKey[`${source.platform}:${source.media_id}`];
+    if (!cues || cues.length === 0) continue;
+    const lines = cues.flatMap((cue) =>
+      cueTextInRange(cue, clip.in_ms, clip.out_ms).split(/[\r\n]+/),
+    );
+    const speech = sanitizeInlineText(joinLines(lines));
+    if (!speech) continue;
+    const heading = sanitizeInlineText(clip.label) || sanitizeInlineText(source.title);
+    const header = heading ? `[${formatClock(start)}] ${heading}` : `[${formatClock(start)}]`;
+    sections.push(`${header}\n${speech}`);
+  }
+  return sections.join('\n\n');
 }

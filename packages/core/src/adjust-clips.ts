@@ -331,6 +331,42 @@ export function planBatchLabel(
   };
 }
 
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Replaces every literal occurrence of `findText` with `replaceText` in chosen clip labels.
+ * Safe against regex injection and replacement `$` patterns.
+ */
+export function planReplaceLabels(
+  clips: readonly AdjustClip[],
+  findText: string,
+  replaceText: string,
+  options: { ignoreCase?: boolean } = {},
+): BatchLabelPlan {
+  const needle = sanitizeInlineText(findText);
+  if (!needle) return { ops: [], changed: 0, sampleFirst: '', sampleLast: '' };
+  const replacement = sanitizeInlineText(replaceText);
+  const pattern = options.ignoreCase ? new RegExp(escapeRegExp(needle), 'giu') : null;
+  const changes = clips
+    .filter((clip) => clip.isChosen && clip.label.length > 0)
+    .flatMap((clip) => {
+      const replaced = pattern
+        ? clip.label.replace(pattern, () => replacement)
+        : clip.label.split(needle).join(replacement);
+      const clean = sanitizeInlineText(replaced);
+      const label = Array.from(clean).slice(0, MAX_CLIP_LABEL_CHARS).join('').trimEnd();
+      return label === clip.label ? [] : [{ op: 'set_clip_label', clip_id: clip.id, label }];
+    });
+  return {
+    ops: changes,
+    changed: changes.length,
+    sampleFirst: changes[0]?.label ?? '',
+    sampleLast: changes.at(-1)?.label ?? '',
+  };
+}
+
 /** A label that was taken from the transcript is this long at most. */
 const MAX_CUE_LABEL_CHARS = 80;
 

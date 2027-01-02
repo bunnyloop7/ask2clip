@@ -19,6 +19,7 @@ import {
   planFit,
   planInvert,
   planJoin,
+  planReplaceLabels,
   planShift,
   planSlip,
 } from '@ask2clip/core';
@@ -57,6 +58,9 @@ export function AdjustClipsPanel({
   const [isJoinAfter, setIsJoinAfter] = useState(true);
   const [labelText, setLabelText] = useState('');
   const [isNumbered, setIsNumbered] = useState(false);
+  const [findLabelText, setFindLabelText] = useState('');
+  const [replaceLabelText, setReplaceLabelText] = useState('');
+  const [ignoreCase, setIgnoreCase] = useState(true);
   const [isApplying, setIsApplying] = useState(false);
   const startRef = useRef<HTMLInputElement>(null);
   const slipRef = useRef<HTMLInputElement>(null);
@@ -196,6 +200,24 @@ export function AdjustClipsPanel({
 
   const autoLabels = useMemo(() => planAutoLabel(clips, labelContext), [clips, labelContext]);
   const autoLabelPlan: AdjustPlan = { ...labelPlan, ...autoLabels };
+  const replacedLabels = useMemo(
+    () => planReplaceLabels(clips, findLabelText, replaceLabelText, { ignoreCase }),
+    [clips, findLabelText, replaceLabelText, ignoreCase],
+  );
+  const replaceLabelPlan: AdjustPlan = { ...labelPlan, ...replacedLabels };
+  const replaceLabelPreview = () => {
+    const { changed, sampleFirst, sampleLast } = replacedLabels;
+    if (findLabelText.trim() === '') return '';
+    if (changed === 0) return t.adjustNothing;
+    if (!sampleFirst) {
+      return changed === 1
+        ? t.batchLabelClearOne
+        : t.batchLabelClears.replace('{n}', String(changed));
+    }
+    const sample = sampleFirst === sampleLast ? sampleFirst : `${sampleFirst} \u2026 ${sampleLast}`;
+    const message = changed === 1 ? t.batchLabelChangeOne : t.batchLabelChanges;
+    return message.replace('{n}', String(changed)).replace('{sample}', () => sample);
+  };
   const duplicates = useMemo(() => planDeduplicate(clips), [clips]);
   const dedupePlan: AdjustPlan = {
     ...labelPlan,
@@ -507,6 +529,53 @@ export function AdjustClipsPanel({
           </div>
           <p className="muted adjust-preview" aria-live="polite">
             {labelPreview()}
+          </p>
+        </fieldset>
+      </form>
+
+      <form
+        onSubmit={(event) =>
+          void apply(event, replaceLabelPlan, () => {
+            setFindLabelText('');
+            setReplaceLabelText('');
+          })
+        }
+      >
+        <fieldset>
+          <legend>{t.replaceLabelLegend}</legend>
+          <div className="row wrap row-tight">
+            <input
+              type="text"
+              className="batch-label-input"
+              placeholder={t.replaceLabelFind}
+              aria-label={t.replaceLabelFind}
+              maxLength={MAX_CLIP_LABEL_CHARS}
+              value={findLabelText}
+              onChange={(event) => setFindLabelText(event.target.value)}
+            />
+            <input
+              type="text"
+              className="batch-label-input"
+              placeholder={t.replaceLabelWith}
+              aria-label={t.replaceLabelWith}
+              maxLength={MAX_CLIP_LABEL_CHARS}
+              value={replaceLabelText}
+              onChange={(event) => setReplaceLabelText(event.target.value)}
+            />
+            <label className="row row-tight">
+              <input
+                type="checkbox"
+                checked={ignoreCase}
+                onChange={(event) => setIgnoreCase(event.target.checked)}
+              />
+              {t.replaceLabelIgnoreCase}
+            </label>
+            <button type="submit" className="btn-sm" disabled={!canApply(replaceLabelPlan)}>
+              {t.replaceLabelApply}
+            </button>
+          </div>
+          <p className="muted adjust-preview" aria-live="polite">
+            {replaceLabelPreview()}
           </p>
         </fieldset>
       </form>

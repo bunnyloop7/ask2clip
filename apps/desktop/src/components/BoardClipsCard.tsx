@@ -55,6 +55,7 @@ export interface BoardClipsCardProps {
   onUndo: () => void;
   onRedo: () => void;
   onSort: () => void;
+  onSortByDuration: () => void;
   onReverse: () => void;
   /** Changes many clips in one step. `false` if the board has not changed. */
   onAdjust: (plan: AdjustPlan) => Promise<boolean>;
@@ -67,11 +68,14 @@ export interface BoardClipsCardProps {
   onLoadProject: () => void;
   onExportFcpxml: () => void;
   onExportSrt: () => void;
+  onExportVtt: () => void;
   onExportCsv: () => void;
   onExportEdl: () => void;
+  onExportOtio: () => void;
   onCopyList: () => void;
   onCopyChapters: () => void;
   onCopyNotes: () => void;
+  onCopyBoardTranscript: () => void;
 }
 
 /** The clips of the board. In a wide window only the list scrolls. */
@@ -100,6 +104,7 @@ export function BoardClipsCard({
   onUndo,
   onRedo,
   onSort,
+  onSortByDuration,
   onReverse,
   onAdjust,
   onClear,
@@ -111,11 +116,14 @@ export function BoardClipsCard({
   onLoadProject,
   onExportFcpxml,
   onExportSrt,
+  onExportVtt,
   onExportCsv,
   onExportEdl,
+  onExportOtio,
   onCopyList,
   onCopyChapters,
   onCopyNotes,
+  onCopyBoardTranscript,
 }: BoardClipsCardProps) {
   const sequence = edl?.sequence ?? [];
   const hasClips = sequence.length > 0;
@@ -146,12 +154,16 @@ export function BoardClipsCard({
     { label: t.boardImport, onSelect: onLoadProject },
     { label: t.boardExportFcpxml, disabled: !hasClips, onSelect: onExportFcpxml },
     { label: t.boardExportSrt, disabled: !hasClips, onSelect: onExportSrt },
+    { label: t.boardExportVtt, disabled: !hasClips, onSelect: onExportVtt },
     { label: t.boardExportCsv, disabled: !hasClips, onSelect: onExportCsv },
     { label: t.boardExportEdl, disabled: !hasClips, onSelect: onExportEdl },
+    { label: t.boardExportOtio, disabled: !hasClips, onSelect: onExportOtio },
     { label: t.copyClipList, disabled: !hasClips, onSelect: onCopyList },
     { label: t.copyChapters, disabled: !hasClips, onSelect: onCopyChapters },
     { label: t.copyMarkdownNotes, disabled: !hasClips, onSelect: onCopyNotes },
+    { label: t.copyBoardTranscript, disabled: !hasClips, onSelect: onCopyBoardTranscript },
     { label: t.sortBySource, disabled: !hasClips, isSeparated: true, onSelect: onSort },
+    { label: t.sortByDuration, disabled: sequence.length < 2, onSelect: onSortByDuration },
     { label: t.reverseOrder, disabled: sequence.length < 2, onSelect: onReverse },
     {
       label: t.clearBoard,

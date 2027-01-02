@@ -111,8 +111,19 @@ export function sanitizeInlineText(text: string): string {
     .trim();
 }
 
-/** The lines of a transcript, each with the time at which it is said. */
-export function formatTranscriptText(cues: readonly Cue[]): string {
+/**
+ * The lines of a transcript, with timestamps by default or joined into clean plain prose when
+ * `includeTimestamps` is `false`.
+ */
+export function formatTranscriptText(
+  cues: readonly Cue[],
+  options: { includeTimestamps?: boolean } = {},
+): string {
+  const { includeTimestamps = true } = options;
+  if (!includeTimestamps) {
+    const lines = cues.flatMap((cue) => cue.text.split(/[\r\n]+/).map(sanitizeInlineText));
+    return sanitizeInlineText(joinLines(lines));
+  }
   return cues
     .flatMap((cue) => {
       const text = sanitizeInlineText(cue.text);
@@ -204,7 +215,7 @@ export function overlapMs(span: TimeSpan, inMs: number, outMs: number): number {
   return Math.max(0, Math.min(span.end_ms, outMs) - Math.max(span.start_ms, inMs));
 }
 
-function cueTextInRange(cue: Cue, inMs: number, outMs: number): string {
+export function cueTextInRange(cue: Cue, inMs: number, outMs: number): string {
   if (cue.words) {
     return cue.words
       .filter((word) => overlapMs(word, inMs, outMs) * 2 > word.end_ms - word.start_ms)

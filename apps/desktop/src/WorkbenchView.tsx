@@ -9,6 +9,7 @@ import {
   type Bootstrap,
   boardBarJob,
   boardClipsInOrder,
+  boardTranscriptText,
   buildAcceptProposalsOp,
   type Candidate,
   type ClipEdl,
@@ -16,6 +17,7 @@ import {
   type ClipPick,
   type ClipSelection,
   type ClipStep,
+  type Cue,
   canonicalVideoUrl,
   chapterClips,
   chaptersText,
@@ -67,6 +69,7 @@ import {
   slipTimelineRange,
   snapRangeToCues,
   snapRangeToSilences,
+  sortByDurationOps,
   sortBySourceAndTimeOps,
   speechPartsWithoutSilences,
   stepClipId,
@@ -1812,6 +1815,17 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
     void applyBoardOps(ops).then((isSorted) => isSorted && setBoardNotice(t.boardSorted));
   };
 
+  const sortClipsByDuration = () => {
+    const clips = clipOrder.flatMap((id) => clipById.get(id) ?? []);
+    const { ops, direction } = sortByDurationOps(clips);
+    if (ops.length === 0) return;
+    void applyBoardOps(ops).then(
+      (isSorted) =>
+        isSorted &&
+        setBoardNotice(direction === 'asc' ? t.boardSortedShortest : t.boardSortedLongest),
+    );
+  };
+
   const reverseClips = () => {
     const ops = reverseOrderOps(clipOrder);
     if (ops.length === 0) return;
@@ -1948,6 +1962,35 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
       () => setBoardNotice(done),
       () => setErrorCode('INTERNAL_STATE_ERROR'),
     );
+
+  const copyBoardTranscript = async () => {
+    if (!board || clipOrder.length === 0) return;
+    const cuesByKey: Record<string, readonly Cue[]> = {};
+    if (selectedSourceKey && cues.length > 0) cuesByKey[selectedSourceKey] = cues;
+    const uniqueKeys = [
+      ...new Set(board.edl.sources.map((source) => `${source.platform}:${source.media_id}`)),
+    ];
+    await Promise.all(
+      uniqueKeys.map(async (sourceKey) => {
+        if (cuesByKey[sourceKey]) return;
+        try {
+          cuesByKey[sourceKey] = await invoke<Cue[]>('transcript_get', {
+            sourceKey,
+            lang: '',
+            range: null,
+          });
+        } catch {
+          // Source has no loaded transcript cached yet.
+        }
+      }),
+    );
+    const text = boardTranscriptText(board.edl, clipOrder, cuesByKey);
+    if (!text) {
+      setBoardNotice(t.boardTranscriptEmpty);
+      return;
+    }
+    copyBoardText(text, t.boardTranscriptCopied);
+  };
 
   const startExport = async (onlyClipIds?: readonly string[]) => {
     if (!board) return;
@@ -3245,6 +3288,7 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               onUndo: () => void stepHistory('edl_undo'),
               onRedo: () => void stepHistory('edl_redo'),
               onSort: sortClips,
+              onSortByDuration: sortClipsByDuration,
               onReverse: reverseClips,
               onAdjust: adjustClips,
               onClear: clearBoard,
@@ -3256,13 +3300,16 @@ export function WorkbenchView({ bootstrap }: WorkbenchViewProps) {
               onLoadProject: () => runFileCommand('edl_import_file'),
               onExportFcpxml: () => runFileCommand('edl_export_nle', { format: 'fcpxml' }),
               onExportSrt: () => runFileCommand('edl_export_nle', { format: 'srt' }),
+              onExportVtt: () => runFileCommand('edl_export_nle', { format: 'vtt' }),
               onExportCsv: () => runFileCommand('edl_export_nle', { format: 'csv' }),
               onExportEdl: () => runFileCommand('edl_export_nle', { format: 'edl' }),
+              onExportOtio: () => runFileCommand('edl_export_nle', { format: 'otio' }),
               onCopyList: () => copyBoardText(clipListFor(clipOrder), t.clipListCopied),
               onCopyChapters: () =>
                 copyBoardText(chaptersText(listEntriesFor(clipOrder)), t.chaptersCopied),
               onCopyNotes: () =>
                 copyBoardText(markdownNotesText(listEntriesFor(clipOrder)), t.markdownNotesCopied),
+              onCopyBoardTranscript: () => void copyBoardTranscript(),
             }}
             settings={
               board && {

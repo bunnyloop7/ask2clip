@@ -30,8 +30,8 @@ use ask2clip_core::media_pipeline::{
 };
 use ask2clip_core::net::fetch_pinned_image_blocking;
 use ask2clip_core::nle::{
-    generate_board_cmx_edl, generate_board_csv, generate_board_fcpxml, generate_board_srt,
-    generate_range_srt,
+    generate_board_cmx_edl, generate_board_csv, generate_board_fcpxml, generate_board_otio,
+    generate_board_srt, generate_board_vtt, generate_range_srt,
 };
 use ask2clip_core::preview::MediaFile;
 use ask2clip_core::process::{CancelToken, Running};
@@ -1422,8 +1422,10 @@ pub async fn edl_export_file(app: AppHandle, window: WebviewWindow) -> Result<bo
 pub enum NleExportFormat {
     Fcpxml,
     Srt,
+    Vtt,
     Csv,
     Edl,
+    Otio,
 }
 
 #[tauri::command]
@@ -1462,6 +1464,18 @@ pub async fn edl_export_nle(
                 }
                 (srt, state.texts().file_srt, "srt", "board.srt")
             }
+            NleExportFormat::Vtt => {
+                let transcripts = state.all_transcripts_by_source();
+                let vtt = generate_board_vtt(&edl, &transcripts);
+                if vtt.trim().is_empty() {
+                    return Err(AppError {
+                        code: ErrorCode::TranscriptUnavailable,
+                        retryable: true,
+                        detail_redacted: "no loaded transcript cues overlap the board clips".into(),
+                    });
+                }
+                (vtt, state.texts().file_vtt, "vtt", "board.vtt")
+            }
             NleExportFormat::Csv => (
                 generate_board_csv(&edl),
                 state.texts().file_csv,
@@ -1473,6 +1487,12 @@ pub async fn edl_export_nle(
                 state.texts().file_edl,
                 "edl",
                 "board.edl",
+            ),
+            NleExportFormat::Otio => (
+                generate_board_otio(&edl),
+                state.texts().file_otio,
+                "otio",
+                "board.otio",
             ),
         };
         let Some(picked) = app

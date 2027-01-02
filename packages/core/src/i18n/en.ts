@@ -495,6 +495,20 @@ export const en = {
   adjustChunkClipOne: '1 clip → {to} parts',
   adjustChunkTooMany: 'Would exceed the 200-clip limit',
   addChunkedToBoard: 'Split into {n}×{len} on board',
+  boardExportVtt: 'Export WebVTT (.vtt)',
+  boardExportOtio: 'Export OpenTimelineIO (.otio)',
+  transcriptCopyPlain: 'Copy text only',
+  copyBoardTranscript: 'Copy board transcript',
+  boardTranscriptCopied: 'Board transcript copied',
+  boardTranscriptEmpty: 'No loaded transcript overlaps the board clips',
+  sortByDuration: 'Sort by duration',
+  boardSortedShortest: 'Sorted shortest first',
+  boardSortedLongest: 'Sorted longest first',
+  replaceLabelLegend: 'Find & replace in labels',
+  replaceLabelFind: 'Find',
+  replaceLabelWith: 'Replace with',
+  replaceLabelIgnoreCase: 'Ignore case',
+  replaceLabelApply: 'Replace',
 } as const;
 
 export type MessageKey = keyof typeof en;

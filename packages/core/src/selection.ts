@@ -138,6 +138,35 @@ export function sortBySourceAndTimeOps(
   return sorted.map((clip) => ({ op: 'move_clip', clip_id: clip.clip_id, before_clip_id: null }));
 }
 
+/**
+ * Sorts clips by duration (shortest first; if already in ascending duration order, toggles to
+ * longest first). Preserves relative order of equal-duration clips.
+ */
+export function sortByDurationOps(
+  clips: readonly Pick<Clip, 'clip_id' | 'in_ms' | 'out_ms'>[],
+  direction?: 'asc' | 'desc',
+): { ops: MoveClipOp[]; direction: 'asc' | 'desc' } {
+  const lengthOf = (clip: Pick<Clip, 'in_ms' | 'out_ms'>) => clip.out_ms - clip.in_ms;
+  const orderWith = (dir: 'asc' | 'desc') =>
+    [...clips].sort((a, b) =>
+      dir === 'asc' ? lengthOf(a) - lengthOf(b) : lengthOf(b) - lengthOf(a),
+    );
+  const initialDir = direction ?? 'asc';
+  let chosenDir = initialDir;
+  let sorted = orderWith(chosenDir);
+  if (direction === undefined && sorted.every((clip, index) => clip === clips[index])) {
+    chosenDir = 'desc';
+    sorted = orderWith('desc');
+  }
+  if (sorted.every((clip, index) => clip === clips[index])) {
+    return { ops: [], direction: chosenDir };
+  }
+  return {
+    ops: sorted.map((clip) => ({ op: 'move_clip', clip_id: clip.clip_id, before_clip_id: null })),
+    direction: chosenDir,
+  };
+}
+
 /** The current clip after a removal: the one that follows, if the current one is among them. */
 export function clipAfterRemoval(
   order: readonly string[],

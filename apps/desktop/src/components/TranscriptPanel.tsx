@@ -247,15 +247,25 @@ export function TranscriptPanel({
     () => formatTranscriptText(visibleEntries.map((entry) => entry.cue)),
     [visibleEntries],
   );
-  const [copiedTranscript, setCopiedTranscript] = useState<string | null>(null);
+  const plainTranscriptText = useMemo(
+    () =>
+      formatTranscriptText(
+        visibleEntries.map((entry) => entry.cue),
+        { includeTimestamps: false },
+      ),
+    [visibleEntries],
+  );
+  const [copiedTranscript, setCopiedTranscript] = useState<'timed' | 'plain' | null>(null);
   useEffect(() => {
     if (copiedTranscript === null) return;
     const timer = window.setTimeout(() => setCopiedTranscript(null), 2000);
     return () => window.clearTimeout(timer);
   }, [copiedTranscript]);
-  const copyTranscript = async () => {
-    await navigator.clipboard.writeText(transcriptText);
-    setCopiedTranscript(transcriptText);
+  const copyTranscript = async (kind: 'timed' | 'plain') => {
+    const text = kind === 'timed' ? transcriptText : plainTranscriptText;
+    if (!text) return;
+    await navigator.clipboard.writeText(text);
+    setCopiedTranscript(kind);
   };
   const hitActionText = rangeActionLabel ?? t.transcriptSelectRange;
   const isLoading = state.status === 'idle' || state.status === 'loading';
@@ -315,14 +325,24 @@ export function TranscriptPanel({
             </button>
           )}
           {visibleEntries.length > 0 && (
-            <button
-              type="button"
-              className="pill-btn"
-              disabled={!transcriptText}
-              onClick={() => void copyTranscript()}
-            >
-              {transcriptText === copiedTranscript ? t.transcriptCopied : t.transcriptCopyAll}
-            </button>
+            <>
+              <button
+                type="button"
+                className="pill-btn"
+                disabled={!transcriptText}
+                onClick={() => void copyTranscript('timed')}
+              >
+                {copiedTranscript === 'timed' ? t.transcriptCopied : t.transcriptCopyAll}
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                disabled={!plainTranscriptText}
+                onClick={() => void copyTranscript('plain')}
+              >
+                {copiedTranscript === 'plain' ? t.transcriptCopied : t.transcriptCopyPlain}
+              </button>
+            </>
           )}
           {onExportSrt && cues.length > 0 && (
             <button type="button" className="pill-btn" onClick={onExportSrt}>

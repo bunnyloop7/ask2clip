@@ -1,12 +1,185 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 
+use serde_json::{Value, json};
+
 use crate::dto::{Cue, Platform};
 use crate::edl::{Clip, ClipEdl, Fps, Frame, Source};
 use crate::time::FrameRate;
 
 pub fn format_srt_timestamp(ms: u64) -> String {
     format_timestamp(ms, ',')
+}
+
+pub fn format_vtt_timestamp(ms: u64) -> String {
+    format_timestamp(ms, '.')
+}
+
+/// WebVTT cues cannot contain blank lines or the timing arrow `-->`.
+fn sanitize_vtt_text(raw: &str) -> String {
+    raw.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(|line| {
+            let cleaned: String = line.chars().filter(|ch| !ch.is_control()).collect();
+            cleaned.trim().replace("-->", "-\u{200b}->")
+        })
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn generate_range_vtt(cues: &[Cue], in_ms: u64, out_ms: u64) -> String {
+    if out_ms <= in_ms {
+        return String::new();
+    }
+    let mut body = String::new();
+    for cue in cues {
+        if cue.end_ms <= in_ms || cue.start_ms >= out_ms {
+            continue;
+        }
+        let text = sanitize_vtt_text(&cue.text);
+        if text.is_empty() {
+            continue;
+        }
+        let start = cue.start_ms.max(in_ms) - in_ms;
+        let end = cue.end_ms.min(out_ms) - in_ms;
+        if end <= start {
+            continue;
+        }
+        let _ = writeln!(
+            body,
+            "{} --> {}\n{text}\n",
+            format_vtt_timestamp(start),
+            format_vtt_timestamp(end)
+        );
+    }
+    if body.is_empty() {
+        String::new()
+    } else {
+        format!("WEBVTT\n\n{body}")
+    }
+}
+
+pub fn generate_board_vtt(edl: &ClipEdl, transcripts: &HashMap<String, Vec<Cue>>) -> String {
+    let mut body = String::new();
+    let mut timeline_ms = 0u64;
+
+    for clip_id in &edl.sequence {
+        let Some(clip) = edl.clips.iter().find(|c| c.clip_id == *clip_id) else {
+            continue;
+        };
+        let clip_len = clip.out_ms.saturating_sub(clip.in_ms);
+        let Some(src) = edl.sources.iter().find(|s| s.source_id == clip.source_id) else {
+            timeline_ms = timeline_ms.saturating_add(clip_len);
+            continue;
+        };
+        let key = format!("{}:{}", platform_slug(src.platform), src.media_id);
+        if let Some(cues) = transcripts.get(&key) {
+            for cue in cues {
+                if cue.end_ms <= clip.in_ms || cue.start_ms >= clip.out_ms {
+                    continue;
+                }
+                let text = sanitize_vtt_text(&cue.text);
+                if text.is_empty() {
+                    continue;
+                }
+                let start = timeline_ms.saturating_add(cue.start_ms.max(clip.in_ms) - clip.in_ms);
+                let end = timeline_ms.saturating_add(cue.end_ms.min(clip.out_ms) - clip.in_ms);
+                if end <= start {
+                    continue;
+                }
+                let _ = writeln!(
+                    body,
+                    "{} --> {}\n{text}\n",
+                    format_vtt_timestamp(start),
+                    format_vtt_timestamp(end)
+                );
+            }
+        }
+        timeline_ms = timeline_ms.saturating_add(clip_len);
+    }
+
+    if body.is_empty() {
+        String::new()
+    } else {
+        format!("WEBVTT\n\n{body}")
+    }
+}
+
+fn otio_rational_time(frames: u64, fps: f64) -> Value {
+    json!({
+        "OTIO_SCHEMA": "RationalTime.1",
+        "rate": fps,
+        "value": frames as f64,
+    })
+}
+
+fn otio_time_range(start_frames: u64, duration_frames: u64, fps: f64) -> Value {
+    json!({
+        "OTIO_SCHEMA": "TimeRange.1",
+        "start_time": otio_rational_time(start_frames, fps),
+        "duration": otio_rational_time(duration_frames, fps),
+    })
+}
+
+/// The board as an OpenTimelineIO (`.otio`) JSON timeline. Media references use safe relative names only.
+pub fn generate_board_otio(edl: &ClipEdl) -> String {
+    let rate = board_rate(edl);
+    let fps = f64::from(rate.num()) / f64::from(rate.den());
+    let children: Vec<Value> = board_clips(edl)
+        .map(|(clip, source)| {
+            let start_frames = ms_to_frames_floor(clip.in_ms, rate);
+            let dur_frames = rate.frames(clip.out_ms.saturating_sub(clip.in_ms));
+            let avail_frames = rate.frames(source.duration_ms);
+            json!({
+                "OTIO_SCHEMA": "Clip.1",
+                "name": one_line(clip_name(clip, source)),
+                "source_range": otio_time_range(start_frames, dur_frames, fps),
+                "media_reference": {
+                    "OTIO_SCHEMA": "ExternalReference.1",
+                    "name": one_line(&source.title),
+                    "target_url": media_file_name(source),
+                    "available_range": otio_time_range(0, avail_frames, fps),
+                    "metadata": {
+                        "platform": platform_slug(source.platform),
+                        "source_url": source.url,
+                    }
+                },
+                "metadata": {},
+                "effects": [],
+                "markers": [],
+            })
+        })
+        .collect();
+
+    let timeline = json!({
+        "OTIO_SCHEMA": "Timeline.1",
+        "name": one_line(&edl.edl_id),
+        "global_start_time": otio_rational_time(0, fps),
+        "tracks": {
+            "OTIO_SCHEMA": "Stack.1",
+            "name": "tracks",
+            "children": [
+                {
+                    "OTIO_SCHEMA": "Track.1",
+                    "name": "Video 1",
+                    "kind": "Video",
+                    "children": children,
+                    "metadata": {},
+                    "effects": [],
+                    "markers": [],
+                }
+            ],
+            "metadata": {},
+            "effects": [],
+            "markers": [],
+        },
+        "metadata": {},
+    });
+    let mut out = serde_json::to_string_pretty(&timeline).unwrap_or_else(|_| "{}".into());
+    out.push('\n');
+    out
 }
 
 fn format_timestamp(ms: u64, fraction_mark: char) -> String {
@@ -597,9 +770,67 @@ mod tests {
         assert!(cmx.contains("* FROM CLIP NAME: Second source\n* SOURCE FILE: x_20_2.mp4\n"));
         let csv = generate_board_csv(&edl);
         assert!(csv.contains("1,  ,Second source,x,https://x.com/i/status/20/video/2,"));
-        for text in [cmx, csv] {
+        let otio = generate_board_otio(&edl);
+        for text in [cmx, csv, otio] {
             assert!(!text.contains("file:") && !text.contains('\r'));
             assert!(!text.contains("/Users/") && !text.contains(":\\"));
         }
+    }
+
+    #[test]
+    fn generates_remapped_board_vtt_and_neutralizes_cue_arrows() {
+        let edl = sample_edl();
+        let mut map = HashMap::new();
+        map.insert(
+            "youtube:EXAMPLE0001".into(),
+            vec![
+                Cue {
+                    start_ms: 9_000,
+                    end_ms: 12_500,
+                    text: "Line one\n\nA --> B\0".into(),
+                    words: None,
+                },
+                Cue {
+                    start_ms: 31_000,
+                    end_ms: 33_250,
+                    text: "Second line".into(),
+                    words: None,
+                },
+            ],
+        );
+        let vtt = generate_board_vtt(&edl, &map);
+        assert!(vtt.starts_with("WEBVTT\n\n"));
+        assert!(vtt.contains("00:00:00.000 --> 00:00:02.500\nLine one\nA -\u{200b}-> B\n\n"));
+        assert!(vtt.contains("00:00:06.000 --> 00:00:08.250\nSecond line\n"));
+        assert!(!vtt.contains('\0'));
+        assert!(generate_board_vtt(&edl, &HashMap::new()).is_empty());
+        assert!(
+            generate_range_vtt(&map["youtube:EXAMPLE0001"], 10_000, 12_500)
+                .starts_with("WEBVTT\n\n")
+        );
+    }
+
+    #[test]
+    fn generates_valid_otio_json_with_rational_times_and_safe_media_refs() {
+        let edl = with_fps(sample_edl(), Fps::Fixed { num: 24, den: 1 });
+        let raw = generate_board_otio(&edl);
+        let parsed: Value = serde_json::from_str(&raw).expect("valid otio json");
+        assert_eq!(parsed["OTIO_SCHEMA"], "Timeline.1");
+        assert_eq!(parsed["name"], "edl_TEST01");
+        let clips = parsed["tracks"]["children"][0]["children"]
+            .as_array()
+            .expect("track children");
+        assert_eq!(clips.len(), 2);
+        assert_eq!(clips[0]["OTIO_SCHEMA"], "Clip.1");
+        assert_eq!(clips[0]["name"], "Intro <1>");
+        assert_eq!(clips[0]["source_range"]["start_time"]["value"], 240.0);
+        assert_eq!(clips[0]["source_range"]["duration"]["value"], 120.0);
+        assert_eq!(clips[0]["source_range"]["duration"]["rate"], 24.0);
+        assert_eq!(
+            clips[0]["media_reference"]["target_url"],
+            "youtube_EXAMPLE0001.mp4"
+        );
+        assert_eq!(clips[1]["source_range"]["start_time"]["value"], 720.0);
+        assert_eq!(clips[1]["source_range"]["duration"]["value"], 96.0);
     }
 }
